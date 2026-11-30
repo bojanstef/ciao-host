@@ -140,6 +140,9 @@ enum Command {
     /// string, so renaming this re-gates every Ciao hook behind an interactive review.
     #[command(name = "__codex-hook", hide = true)]
     CodexHook,
+    /// Receive one Ciao-owned Antigravity CLI (`agy`) command-hook event
+    #[command(name = "__agy-hook", hide = true)]
+    AgyHook,
 }
 
 #[derive(Debug, Subcommand)]
@@ -245,6 +248,12 @@ pub async fn run() -> Result<()> {
             // Same contract as the Claude hook: silent and fail-open, so a local Ciao outage
             // cannot alter or add noise to the attached Codex terminal session.
             let _ = crate::codex_hook::run(&paths).await;
+            Ok(())
+        }
+        Some(Command::AgyHook) => {
+            // Fail-open and emits Antigravity's neutral JSON hook response so a local Ciao
+            // outage never breaks or adds warnings to the attached `agy` TUI session.
+            let _ = crate::agy_hook::run(&paths).await;
             Ok(())
         }
         None => interruptible_install(async move { default_command(&paths).await }).await,
@@ -505,27 +514,35 @@ fn integration_list(integrations: &[AgentIntegration]) -> String {
         .join(", ")
 }
 
+fn integration_space_list(integrations: &[AgentIntegration]) -> String {
+    integrations
+        .iter()
+        .map(|integration| integration.cli_name())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The setup step that makes the Agents tab work on this host. Installer trouble prints and
 /// never aborts setup — pairing must still happen on a host whose npm is briefly unhappy.
 async fn install_agent_integrations(paths: &CiaoPaths, yes: bool) -> Result<()> {
     println!();
+    let all = AgentIntegration::all_visible();
     let detection_paths = paths.clone();
     let detected = tokio::task::spawn_blocking(move || detect_agents(&detection_paths))
         .await
         .context("detect installed agents")?;
     if detected.is_empty() {
-        println!("No agent CLIs detected on this host (looked for claude, codex, and pi).");
+        println!(
+            "No agent CLIs detected on this host (looked for {}).",
+            integration_list(&all)
+        );
         println!("The Agents tab needs one. Install an agent, then run `ciao setup` again.");
         return Ok(());
     }
-    let missing: Vec<AgentIntegration> = [
-        AgentIntegration::Claude,
-        AgentIntegration::Codex,
-        AgentIntegration::Pi,
-    ]
-    .into_iter()
-    .filter(|integration| !detected.contains(integration))
-    .collect();
+    let missing: Vec<AgentIntegration> = all
+        .into_iter()
+        .filter(|integration| !detected.contains(integration))
+        .collect();
     if missing.is_empty() {
         println!("Detected agents: {}.", integration_list(&detected));
     } else {
@@ -557,10 +574,12 @@ async fn install_agent_integrations(paths: &CiaoPaths, yes: bool) -> Result<()> 
 }
 
 fn prompt_for_agent_selection(detected: &[AgentIntegration]) -> Result<Vec<AgentIntegration>> {
+    let available = integration_space_list(&AgentIntegration::all_visible());
     loop {
         print!(
-            "Install integrations for {}? Press Enter, or type a different list (claude codex pi, or none): ",
-            integration_list(detected)
+            "Install integrations for {}? Press Enter, or type a different list ({}, or none): ",
+            integration_list(detected),
+            available
         );
         io::stdout().flush()?;
         let mut answer = String::new();
@@ -591,12 +610,7 @@ fn parse_agent_selection(
         .split([' ', ',', '\t'])
         .filter(|token| !token.is_empty())
     {
-        let integration = match token.to_ascii_lowercase().as_str() {
-            "claude" => AgentIntegration::Claude,
-            "codex" => AgentIntegration::Codex,
-            "pi" => AgentIntegration::Pi,
-            _ => return None,
-        };
+        let integration = AgentIntegration::from_cli_name(token)?;
         if !selection.contains(&integration) {
             selection.push(integration);
         }
@@ -1807,9 +1821,10 @@ mod tests {
                 "daemon",
                 "__claude-hook",
                 "__codex-hook",
+                "__agy-hook",
             ]
         );
-        for hidden in ["__claude-hook", "__codex-hook"] {
+        for hidden in ["__claude-hook", "__codex-hook", "__agy-hook"] {
             assert!(
                 command
                     .get_subcommands()
@@ -1906,6 +1921,9 @@ mod tests {
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "claude-managed"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "codex"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "status", "codex"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "install", "agy"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "status", "agy"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "uninstall", "agy"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "install"]).is_err());
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "unknown"]).is_err());
 
@@ -1949,8 +1967,12 @@ mod tests {
         // A typed list replaces the pre-selection: spaces or commas, any case, duplicates
         // collapsed, and an undetected agent may still be chosen by name.
         assert_eq!(
-            parse_agent_selection("codex, Claude claude\n", &detected),
-            Some(vec![AgentIntegration::Codex, AgentIntegration::Claude])
+            parse_agent_selection("codex, Claude agy claude\n", &detected),
+            Some(vec![
+                AgentIntegration::Codex,
+                AgentIntegration::Claude,
+                AgentIntegration::Agy,
+            ])
         );
         // An unrecognized token rejects the whole answer so the prompt asks again, rather
         // than installing a subset of what the person meant.

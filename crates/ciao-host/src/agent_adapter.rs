@@ -5,6 +5,9 @@
 //! canonical Ciao commands. This boundary deliberately says nothing about how a future adapter
 //! observes its vendor; a long-lived extension bridge is only one possible integration topology.
 
+use std::{future::Future, pin::Pin};
+
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,13 +20,62 @@ use crate::{
     },
     agent_route::AgentSighting,
     agent_session::{
-        NormalizedRegistration, NormalizedTextDelta, NormalizedTimelineEntry,
-        RegisteredAgentSession,
+        AgentSessionSupervisor, NormalizedRegistration, NormalizedTextDelta,
+        NormalizedTimelineEntry, RegisteredAgentSession,
     },
+    host_protocol::{IntegrationAgent, IntegrationState},
+    storage::CiaoPaths,
 };
+
+/// Object-safe boxed future used by harness and adapter traits (`AgentHarness`, `AttachedAgentAdapter`).
+pub(crate) type HarnessFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Fixed capacity for a live adapter's canonical command channel.
 pub(crate) const ADAPTER_COMMAND_CHANNEL_CAPACITY: usize = 128;
+
+/// One user-facing coding harness integrated with Ciao (Claude, Codex, Pi, Antigravity).
+///
+/// Centralizes detection, opt-in installation, removal, CLI status, Spec 029 wire status probing,
+/// Spec 017 drift-ledger attribution, and daemon-startup refresh behind a single trait so CLI,
+/// setup, status probes, and daemon startup never hardcode per-vendor match arms.
+pub(crate) trait AgentHarness: Send + Sync {
+    /// Stable CLI token (`ciao agent install <this>`, `ciao setup` selection).
+    fn cli_name(&self) -> &'static str;
+
+    /// Canonical `adapter_family` token on session descriptors (`"Claude"`, `"Codex"`, `"Pi"`, `"Agy"`).
+    fn family(&self) -> &'static str;
+
+    /// Wire agent identifier for `workspace.snapshot.v3` (Spec 029).
+    fn integration_agent(&self) -> IntegrationAgent;
+
+    /// Drift-ledger vendor tokens this harness reports for in `ciao agent status`.
+    fn drift_vendors(&self) -> &'static [&'static str];
+
+    /// Whether the vendor CLI or runtime is present on this host.
+    fn detect(&self, paths: &CiaoPaths) -> bool;
+
+    /// Merge-safe opt-in installation (`ciao agent install <name>` / `ciao setup`).
+    fn install<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>>;
+
+    /// Merge-safe removal (`ciao agent uninstall <name>`).
+    fn uninstall<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>>;
+
+    /// Human-readable CLI status (`ciao agent status <name>`).
+    fn cli_status<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>>;
+
+    /// Machine-readable Spec 029 wire state, or `Ok(None)` if the vendor vanished between
+    /// detection and status inspection.
+    fn integration_state<'a>(
+        &'a self,
+        paths: &'a CiaoPaths,
+    ) -> HarnessFuture<'a, Result<Option<IntegrationState>>>;
+
+    /// Refreshes an already-installed integration on daemon startup without opting in hosts that
+    /// never installed it. Returns `Ok(true)` if files changed on disk.
+    fn refresh_installed(&self, _paths: &CiaoPaths) -> Result<bool> {
+        Ok(false)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdapterConnectionKind {
@@ -89,6 +141,9 @@ pub(crate) enum VendorRecord {
     ClaudeSessionFiles,
     /// Standalone rollout descriptors and authenticated shared-TUI status endpoints.
     CodexOpenRollout,
+    /// `<home>/.gemini/antigravity-cli/presence/<conversation-uuid>.lock`, held open by each
+    /// running Antigravity CLI process.
+    AgyPresenceLock,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +278,49 @@ pub(crate) trait AttachedAgentAdapter: Send + Sync {
 
     fn requires_tui_process(&self) -> bool {
         false
+    }
+
+    /// Process-level interactive TUI check used when `requires_tui_process()` is true.
+    /// Defaults to `false` (fail closed) so a new TUI-gated adapter must declare its policy.
+    fn is_interactive_process(&self, _pid: u32) -> HarnessFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    /// Vendor-side live process sightings for `RestartRecovery::Rediscovered`.
+    fn discover_live_sightings(&self) -> HarnessFuture<'_, Vec<AgentSighting>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Optional background history backfill started once a transient observer registers.
+    fn on_observer_registered(
+        &self,
+        _sessions: &AgentSessionSupervisor,
+        _session_id: &str,
+        _upstream_id: &str,
+        _process_generation: u64,
+        _compatible: bool,
+    ) {
+    }
+
+    /// Optional background turn reconciliation triggered when an observer reports a turn change.
+    fn on_turn_event(
+        &self,
+        _sessions: &AgentSessionSupervisor,
+        _session_id: &str,
+        _upstream_id: &str,
+        _process_generation: u64,
+        _turn: &TurnState,
+    ) {
+    }
+
+    /// Optional background history backfill started after daemon-restart re-adoption.
+    fn on_readopted(
+        &self,
+        _sessions: &AgentSessionSupervisor,
+        _session_id: &str,
+        _upstream_id: &str,
+        _process_generation: u64,
+    ) {
     }
 
     /// Temporary compatibility for a bridge registration written before explicit adapter dispatch

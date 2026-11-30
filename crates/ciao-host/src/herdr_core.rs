@@ -619,6 +619,7 @@ fn parse_terminal(row: &Value, identity: &str, version: &str) -> Option<CoreTerm
         .filter(|name| crate::host_protocol::valid_tab_agent(name))
         .map(|name| match name {
             "claude-code" => "claude".to_owned(),
+            "antigravity" | "antigravity-cli" => "agy".to_owned(),
             _ => name.to_owned(),
         });
     let status = report
@@ -2116,5 +2117,20 @@ mod tests {
         );
         assert!(!socket.exists(), "isolated endpoint must be removed");
         assert!(matches!(outcome, Ok(Ok(()))), "Core live exercise failed");
+    }
+
+    #[test]
+    fn parse_terminal_normalizes_antigravity_agent_aliases() {
+        for (raw, expected) in [
+            ("claude-code", "claude"),
+            ("antigravity", "agy"),
+            ("antigravity-cli", "agy"),
+            ("agy", "agy"),
+        ] {
+            let mut item = row("t1");
+            item["status"]["app"] = json!(raw);
+            let parsed = parse_terminal(&item, ID, "0.1.19").unwrap();
+            assert_eq!(parsed.facts.agent.as_deref(), Some(expected), "{raw}");
+        }
     }
 }

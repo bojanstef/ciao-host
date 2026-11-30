@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::{
     agent_adapter::{
         AdapterConnectionKind, AttachedAgentAdapter, AttachedHookDialect, AttachedHookOutbound,
-        AttachedHookRegister, NormalizedAdapterEvent, RestartRecovery, VendorRecord,
+        AttachedHookRegister, HarnessFuture, NormalizedAdapterEvent, RestartRecovery, VendorRecord,
         WhereaboutsDelivery, WireTimelineEntry, decode_entry_frame, decode_notification_frame,
         decode_turn_frame, decode_unit_frame, frame_type, readopted_hook_registration,
         validate_frame_header,
@@ -342,6 +342,14 @@ impl AttachedAgentAdapter for CodexAttachedAdapter {
 
     fn requires_tui_process(&self) -> bool {
         true
+    }
+
+    fn is_interactive_process(&self, pid: u32) -> HarnessFuture<'_, bool> {
+        Box::pin(process_is_interactive(pid))
+    }
+
+    fn discover_live_sightings(&self) -> HarnessFuture<'_, Vec<AgentSighting>> {
+        Box::pin(crate::codex_history::live_rollout_sightings())
     }
 
     /// Hooks, like Claude's, fire only on events. Codex keeps no per-process record, but a

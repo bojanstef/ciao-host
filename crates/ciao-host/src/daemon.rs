@@ -33,13 +33,13 @@ use tokio::{
 };
 
 use crate::{
+    agent_harness::refresh_installed_harnesses,
     agent_protocol::{
         AGENT_PROTOCOL_VERSION, AgentClientFrame, AgentLimits, AgentServerFrame, AgentStreamOpen,
         CAPABILITY_AGENT_SESSION_MANAGED_V1, bounded_session_list, decode_agent_body,
         read_agent_frame, write_agent_frame,
     },
     agent_session::AgentSessionSupervisor,
-    claude_integration::refresh_installed_claude_plugin,
     claude_managed_integration::refresh_installed_managed_worker,
     host_info,
     host_protocol::{
@@ -778,11 +778,7 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     if refresh_installed_managed_worker(&paths)? {
         tracing::info!("installed managed worker refreshed to this Ciao version");
     }
-    match refresh_installed_claude_plugin(&paths) {
-        Ok(true) => tracing::info!("installed Claude hooks refreshed to this Ciao version"),
-        Ok(false) => {}
-        Err(error) => tracing::warn!("installed Claude hooks were left as they are: {error}"),
-    }
+    refresh_installed_harnesses(&paths);
     let identity = load_identity(&paths)?.ok_or_else(|| {
         anyhow!("Ciao is not configured. Run `ciao setup --yes` before `ciao daemon`.")
     })?;

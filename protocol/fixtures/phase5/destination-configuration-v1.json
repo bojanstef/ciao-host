@@ -6,6 +6,7 @@
     "claude": "existing_process",
     "claude-managed": "destination",
     "codex": "existing_process",
+    "agy": "existing_process",
     "codex-adopted": "destination"
   },
   "rejected_sources": [

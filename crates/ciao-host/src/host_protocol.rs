@@ -1488,6 +1488,7 @@ pub enum IntegrationAgent {
     Claude,
     Codex,
     Pi,
+    Agy,
     Other(String),
 }
 
@@ -1512,6 +1513,7 @@ impl IntegrationAgent {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Agy => "agy",
             Self::Other(token) => token,
         }
     }
@@ -1541,6 +1543,7 @@ impl TryFrom<String> for IntegrationAgent {
             "claude" => Self::Claude,
             "codex" => Self::Codex,
             "pi" => Self::Pi,
+            "agy" => Self::Agy,
             _ => Self::Other(token),
         })
     }
@@ -4636,6 +4639,7 @@ mod tests {
                 (IntegrationAgent::Claude, IntegrationState::Missing),
                 (IntegrationAgent::Codex, IntegrationState::NeedsApproval),
                 (IntegrationAgent::Pi, IntegrationState::Outdated),
+                (IntegrationAgent::Agy, IntegrationState::UnsupportedVersion),
             ]
         );
         let future: WorkspaceSnapshotResponse =

@@ -15,14 +15,14 @@ use serde_json::Value;
 use crate::{
     agent_adapter::{
         AdapterConnectionKind, AttachedAgentAdapter, AttachedHookDialect, AttachedHookOutbound,
-        AttachedHookRegister, NormalizedAdapterEvent, RestartRecovery, VendorRecord,
+        AttachedHookRegister, HarnessFuture, NormalizedAdapterEvent, RestartRecovery, VendorRecord,
         WhereaboutsDelivery, WireTextDelta, WireTimelineEntry, decode_delta_frame,
         decode_entry_frame, decode_notification_frame, decode_turn_frame, decode_unit_frame,
         frame_type, readopted_hook_registration, validate_frame_header,
     },
     agent_protocol::{AgentCommand, AgentProtocolError, TurnState},
     agent_route::AgentSighting,
-    agent_session::{NormalizedRegistration, RegisteredAgentSession},
+    agent_session::{AgentSessionSupervisor, NormalizedRegistration, RegisteredAgentSession},
 };
 
 /// The **floor** for the user's own Claude Code: the oldest build whose hook payloads this
@@ -179,6 +179,78 @@ impl AttachedAgentAdapter for ClaudeAttachedAdapter {
 
     fn requires_tui_process(&self) -> bool {
         true
+    }
+
+    fn is_interactive_process(&self, pid: u32) -> HarnessFuture<'_, bool> {
+        Box::pin(process_is_interactive(pid))
+    }
+
+    fn discover_live_sightings(&self) -> HarnessFuture<'_, Vec<AgentSighting>> {
+        Box::pin(async {
+            tokio::task::spawn_blocking(crate::claude_transcript::live_session_sightings)
+                .await
+                .unwrap_or_default()
+        })
+    }
+
+    fn on_observer_registered(
+        &self,
+        sessions: &AgentSessionSupervisor,
+        session_id: &str,
+        upstream_id: &str,
+        process_generation: u64,
+        compatible: bool,
+    ) {
+        // A build whose hook payloads are unestablished reports nothing but its own existence,
+        // and its transcript is no better established than its hooks.
+        if !compatible {
+            return;
+        }
+        crate::claude_history::spawn_backfill(
+            sessions.clone(),
+            session_id.to_owned(),
+            upstream_id.to_owned(),
+            process_generation,
+            crate::claude_history::SourceScheme::Attached,
+        );
+    }
+
+    fn on_turn_event(
+        &self,
+        sessions: &AgentSessionSupervisor,
+        session_id: &str,
+        upstream_id: &str,
+        process_generation: u64,
+        turn: &TurnState,
+    ) {
+        // A finished Claude turn is on disk in full, so the record repairs whatever of it
+        // the best-effort hooks lost.
+        if let TurnState::Completed { run_id } = turn {
+            crate::claude_history::spawn_turn_reconcile(
+                sessions.clone(),
+                session_id.to_owned(),
+                upstream_id.to_owned(),
+                process_generation,
+                run_id.clone(),
+                sessions.turn_mark(session_id),
+            );
+        }
+    }
+
+    fn on_readopted(
+        &self,
+        sessions: &AgentSessionSupervisor,
+        session_id: &str,
+        upstream_id: &str,
+        process_generation: u64,
+    ) {
+        crate::claude_history::spawn_backfill(
+            sessions.clone(),
+            session_id.to_owned(),
+            upstream_id.to_owned(),
+            process_generation,
+            crate::claude_history::SourceScheme::Attached,
+        );
     }
 
     /// A hook fires only on an event, so a restart would forget every idle Claude; Claude's own

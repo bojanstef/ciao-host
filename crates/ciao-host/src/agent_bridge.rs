@@ -16,7 +16,7 @@ use tokio::{
 use crate::{
     agent_adapter::{
         ADAPTER_COMMAND_CHANNEL_CAPACITY, AdapterConnectionKind, AttachedAgentAdapter,
-        NormalizedAdapterEvent, RestartRecovery, VendorRecord, WhereaboutsDelivery,
+        NormalizedAdapterEvent, RestartRecovery, WhereaboutsDelivery,
     },
     agent_attention::{attention_kind_for_turn, push_attention},
     agent_protocol::{
@@ -28,6 +28,7 @@ use crate::{
         AgentSessionSupervisor, AttentionKind, NormalizedTimelineEntry, RegisteredAgentSession,
         unix_now,
     },
+    agy_adapter::AgyAttachedAdapter,
     claude_adapter::ClaudeAttachedAdapter,
     claude_managed_adapter::ClaudeManagedAdapter,
     codex_adapter::CodexAttachedAdapter,
@@ -46,11 +47,13 @@ static PI_ADAPTER: PiAttachedAdapter = PiAttachedAdapter;
 static CLAUDE_ADAPTER: ClaudeAttachedAdapter = ClaudeAttachedAdapter;
 static CLAUDE_MANAGED_ADAPTER: ClaudeManagedAdapter = ClaudeManagedAdapter;
 static CODEX_ADAPTER: CodexAttachedAdapter = CodexAttachedAdapter;
-pub(crate) static PRODUCTION_ADAPTERS: [&'static dyn AttachedAgentAdapter; 4] = [
+static AGY_ADAPTER: AgyAttachedAdapter = AgyAttachedAdapter;
+pub(crate) static PRODUCTION_ADAPTERS: [&'static dyn AttachedAgentAdapter; 5] = [
     &PI_ADAPTER,
     &CLAUDE_ADAPTER,
     &CLAUDE_MANAGED_ADAPTER,
     &CODEX_ADAPTER,
+    &AGY_ADAPTER,
 ];
 
 #[derive(Clone, Copy)]
@@ -188,18 +191,13 @@ async fn apply_turn(
             ctx.registered.process_generation,
         );
     }
-    // A finished Claude turn is on disk in full, so the record repairs whatever of it
-    // the best-effort hooks lost. Only a hook connection names the conversation.
-    if ctx.codec.id() == "claude"
-        && let (Some(agent), TurnState::Completed { run_id }) = (ctx.agent, &turn)
-    {
-        crate::claude_history::spawn_turn_reconcile(
-            ctx.sessions.clone(),
-            session_id.clone(),
-            agent.thread_id.clone(),
+    if let Some(agent) = ctx.agent {
+        ctx.codec.on_turn_event(
+            ctx.sessions,
+            session_id,
+            &agent.thread_id,
             ctx.registered.process_generation,
-            run_id.clone(),
-            ctx.sessions.turn_mark(session_id),
+            &turn,
         );
     }
     // The turn edge is the alert, for every adapter alike. Only on an actual edge: an
@@ -425,13 +423,16 @@ async fn apply_adapter_event(
     Ok(EventOutcome::Continue)
 }
 
-/// Both hook registration and rediscovery consult the attached dialect's process policy.
+/// Both hook registration and rediscovery consult the registered adapter's own process policy.
 async fn process_looks_like_tui(pid: u32, adapter: &str) -> bool {
-    match adapter {
-        "claude" => crate::claude_adapter::process_is_interactive(pid).await,
-        "codex" => crate::codex_adapter::process_is_interactive(pid).await,
-        _ => false,
-    }
+    let Some(codec) = PRODUCTION_ADAPTERS
+        .iter()
+        .copied()
+        .find(|candidate| candidate.id() == adapter)
+    else {
+        return false;
+    };
+    codec.is_interactive_process(pid).await
 }
 
 pub(crate) async fn handle_agent_bridge(
@@ -557,9 +558,7 @@ pub(crate) async fn handle_agent_bridge(
         if selected.codec.id() == "codex" {
             adoptions.note_hook_event(&thread_id, agent_process_id);
         }
-        // A build whose hook payloads are unestablished reports nothing but its own existence,
-        // and its transcript is no better established than its hooks.
-        let backfill_claude = selected.codec.id() == "claude" && selected.registration.compatible;
+        let compatible = selected.registration.compatible;
         let terminal_binding = selected.registration.terminal_binding.clone();
         let codex_home = if selected.codec.id() == "codex" {
             codex_terminal_status_directory(&first)?
@@ -594,17 +593,15 @@ pub(crate) async fn handle_agent_bridge(
             tracing::debug!("Codex terminal recovery directory could not be retained");
         }
         log_registration("observer", &adapter_family, &adapter_version, &registered);
-        // Claude's transcript is the conversation of record; hooks only ever saw what happened
-        // while they were watching. Read once per process incarnation (the claim is inside).
-        if backfill_claude {
-            crate::claude_history::spawn_backfill(
-                sessions.clone(),
-                registered.session_id.clone(),
-                thread_id.clone(),
-                registered.process_generation,
-                crate::claude_history::SourceScheme::Attached,
-            );
-        }
+        // Adapters whose transcript is the conversation of record (Claude, Antigravity) backfill
+        // once per process incarnation via their trait hook.
+        selected.codec.on_observer_registered(
+            &sessions,
+            &registered.session_id,
+            &thread_id,
+            registered.process_generation,
+            compatible,
+        );
         let registered_frame = granting_frame_bound(
             selected.codec.registered_frame(&registered)?,
             selected.codec.frame_grant(&first),
@@ -847,17 +844,10 @@ pub(crate) async fn readopt_attached(
 ) -> Vec<RegisteredAgentSession> {
     let mut readopted = Vec::new();
     for adapter in PRODUCTION_ADAPTERS.iter().copied() {
-        let RestartRecovery::Rediscovered(record) = adapter.restart_recovery() else {
+        let RestartRecovery::Rediscovered(_) = adapter.restart_recovery() else {
             continue;
         };
-        let mut sightings = match record {
-            VendorRecord::ClaudeSessionFiles => {
-                tokio::task::spawn_blocking(crate::claude_transcript::live_session_sightings)
-                    .await
-                    .unwrap_or_default()
-            }
-            VendorRecord::CodexOpenRollout => crate::codex_history::live_rollout_sightings().await,
-        };
+        let mut sightings = adapter.discover_live_sightings().await;
         // Shared observations recover independently on the one-second status cadence.
         sightings.extend(sessions.herdr_agent_sightings(adapter.id()).await);
         let mut seen = std::collections::HashSet::new();
@@ -1112,29 +1102,26 @@ async fn readopt_one(
     let read_history = registration.compatible;
     let registered = sessions.rediscover_observer(registration).await.ok()?;
     if read_history {
-        match adapter.id() {
-            "claude" => crate::claude_history::spawn_backfill(
+        if adapter.id() == "codex" {
+            crate::codex_history::spawn_history_read(
                 sessions.clone(),
+                adoptions.clone(),
                 registered.session_id.clone(),
                 sighting.vendor_session_id.clone(),
+                crate::codex_history::NO_LIVE_RUN.into(),
+                crate::codex_history::HistorySource {
+                    process_id: history_process_id,
+                    codex_home,
+                },
                 registered.process_generation,
-                crate::claude_history::SourceScheme::Attached,
-            ),
-            "codex" => {
-                crate::codex_history::spawn_history_read(
-                    sessions.clone(),
-                    adoptions.clone(),
-                    registered.session_id.clone(),
-                    sighting.vendor_session_id.clone(),
-                    crate::codex_history::NO_LIVE_RUN.into(),
-                    crate::codex_history::HistorySource {
-                        process_id: history_process_id,
-                        codex_home,
-                    },
-                    registered.process_generation,
-                );
-            }
-            _ => {}
+            );
+        } else {
+            adapter.on_readopted(
+                sessions,
+                &registered.session_id,
+                &sighting.vendor_session_id,
+                registered.process_generation,
+            );
         }
     }
     Some(registered)
@@ -1519,7 +1506,7 @@ mod tests {
                 matches!(adapter.restart_recovery(), RestartRecovery::Rediscovered(_))
             })
             .collect();
-        assert_eq!(rediscovered.len(), 2, "claude and codex rediscover");
+        assert_eq!(rediscovered.len(), 3, "claude, codex, and agy rediscover");
         for adapter in rediscovered {
             let id = adapter.id();
             let temporary = tempdir().unwrap();
@@ -1531,6 +1518,7 @@ mod tests {
             let adoptions = std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default());
             let version = match id {
                 "claude" => crate::claude_adapter::PINNED_CLAUDE_VERSION,
+                "agy" => crate::agy_adapter::PINNED_AGY_VERSION,
                 _ => crate::codex_adapter::PINNED_CODEX_VERSION,
             };
             let pid = 4242;
@@ -2517,6 +2505,161 @@ mod tests {
         assert_eq!(
             sessions.whereabouts().observe().await.location(),
             Some(crate::whereabouts::Location::Away)
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_agy_connection_registers_applies_whereabouts_and_completes_turn() {
+        use crate::agy_adapter::PINNED_AGY_VERSION;
+        use crate::whereabouts::HostInput;
+
+        // A native test runner is not an interactive `agy` binary, so the TUI route guard
+        // refuses it (matching Codex's fail-closed native argument policy).
+        assert!(!process_looks_like_tui(std::process::id(), "agy").await);
+
+        let temporary = tempdir().unwrap();
+        let sessions = AgentSessionSupervisor::load(
+            &temporary.path().join("agent-metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap();
+        sessions
+            .whereabouts()
+            .set_host_input(HostInput::IdleFor(std::time::Duration::from_secs(600)));
+        sessions.whereabouts().note_device_input();
+        let managed = crate::managed_session::ManagedSessionDirectory::load(
+            &temporary.path().join("agent-managed.json"),
+            temporary.path(),
+            crate::managed_session::ManagedLauncher::Fake(Default::default()),
+        )
+        .unwrap();
+        let notifier = Notifier::new(
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::storage::PairedDeviceStore::load(temporary.path().join("paired.json"))
+                    .unwrap(),
+            )),
+            "fixture-host".into(),
+        );
+        let adoptions = std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default());
+
+        let register_body = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "type": "register",
+            "adapter": "agy",
+            "adapter_version": PINNED_AGY_VERSION,
+            "mode": "tui_hook",
+            "session_id": "11111111-2222-4333-8444-555555555555",
+            "process_nonce": "0123456789abcdef0123456789abcdef",
+            "process_id": std::process::id(),
+            "workspace_display": "Fixture workspace",
+            "workspace_path": "/private/synthetic/Fixture workspace"
+        }))
+        .unwrap();
+        let selected = AgentAdapterRegistry::production()
+            .select(&register_body, Some(std::process::id()))
+            .unwrap();
+        assert_eq!(selected.codec.id(), "agy");
+        assert_eq!(
+            selected.codec.connection_kind(),
+            AdapterConnectionKind::TransientEvent
+        );
+
+        let registered = sessions
+            .register_observer(selected.registration)
+            .await
+            .unwrap();
+        let session_id = registered.session_id.clone();
+
+        let send_event = |event: Value| {
+            let sessions = sessions.clone();
+            let managed = managed.clone();
+            let notifier = notifier.clone();
+            let adoptions = adoptions.clone();
+            let registered = registered.clone();
+            async move {
+                let (server, mut client) = UnixStream::pair().unwrap();
+                let (_shutdown_sender, shutdown) = watch::channel(false);
+                let agent = AgentProcessIdentity {
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    process_id: std::process::id(),
+                    codex_home: None,
+                    shared_hook: None,
+                };
+                let task = tokio::spawn(async move {
+                    handle_transient_agent_event(
+                        server,
+                        sessions,
+                        adoptions,
+                        notifier,
+                        &managed,
+                        shutdown,
+                        selected.codec,
+                        registered,
+                        None,
+                        agent,
+                    )
+                    .await
+                });
+                write_agent_frame(&mut client, &event).await.unwrap();
+                let applied: Value =
+                    decode_agent_body(&read_agent_frame(&mut client).await.unwrap()).unwrap();
+                assert_eq!(applied["type"], "event_applied");
+                task.await.unwrap().unwrap();
+                applied
+            }
+        };
+
+        let prompt_ack = send_event(serde_json::json!({
+            "v": 1,
+            "type": "upsert_entry",
+            "entry": {
+                "source_id": "agy.step.0",
+                "source_revision": 1,
+                "timestamp": 1,
+                "state": "complete",
+                "kind": "user_message",
+                "body": { "type": "text", "text": "Inspect the repo" },
+                "truncation": { "truncated": false, "reason_code": null, "original_bytes": null }
+            }
+        }))
+        .await;
+        assert!(
+            prompt_ack["additional_context"]
+                .as_str()
+                .is_some_and(|note| note.contains("away from this Mac")),
+            "expected Spec 025 whereabouts note on agy user prompt: {prompt_ack:?}"
+        );
+
+        let running_ack = send_event(serde_json::json!({
+            "v": 1,
+            "type": "turn",
+            "turn": { "state": "running", "run_id": "agy-run-1", "activity": "responding" }
+        }))
+        .await;
+        assert!(running_ack.get("additional_context").is_none());
+
+        let _ = send_event(serde_json::json!({
+            "v": 1,
+            "type": "turn",
+            "turn": { "state": "completed", "run_id": "agy-run-1" }
+        }))
+        .await;
+
+        let snapshot = sessions.snapshot(&session_id).unwrap();
+        assert_eq!(snapshot.adapter.family, "Agy");
+        assert_eq!(snapshot.capabilities.history, "live_tail");
+        assert_eq!(snapshot.timeline_window.entries.len(), 1);
+        assert_eq!(
+            snapshot.timeline_window.entries[0].body,
+            TimelineBody::Text {
+                text: "Inspect the repo".into()
+            }
+        );
+        assert_eq!(
+            snapshot.turn,
+            TurnState::Completed {
+                run_id: Some("agy-run-1".into())
+            }
         );
     }
 }

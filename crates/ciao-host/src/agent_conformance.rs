@@ -668,10 +668,53 @@ fn claude_managed_events() -> Vec<(EventKind, Vec<u8>)> {
     ]
 }
 
+fn agy_registration() -> Vec<u8> {
+    frame(json!({
+        "v": 1,
+        "type": "register",
+        "adapter": "agy",
+        "adapter_version": crate::agy_adapter::PINNED_AGY_VERSION,
+        "mode": "tui_hook",
+        "session_id": "conformance-agy-session",
+        "process_nonce": "0123456789abcdef0123456789abcdef",
+        "process_id": CONFORMANCE_PROCESS,
+        "workspace_display": "Conformance workspace",
+        "workspace_path": "/private/synthetic/conformance"
+    }))
+}
+
+fn agy_events() -> Vec<(EventKind, Vec<u8>)> {
+    vec![
+        (
+            EventKind::Heartbeat,
+            frame(json!({ "v": 1, "type": "heartbeat" })),
+        ),
+        (
+            EventKind::ContextReset,
+            frame(json!({ "v": 1, "type": "heartbeat", "context_reset": true })),
+        ),
+        (
+            EventKind::UpsertEntry,
+            frame(json!({ "v": 1, "type": "upsert_entry", "entry": entry_payload() })),
+        ),
+        (
+            EventKind::Turn,
+            frame(json!({
+                "v": 1, "type": "turn",
+                "turn": { "state": "running", "run_id": "conformance-run-a", "activity": "responding" }
+            })),
+        ),
+        (
+            EventKind::SessionEnded,
+            frame(json!({ "v": 1, "type": "session_end" })),
+        ),
+    ]
+}
+
 /// The ledger. One row per production adapter, in `PRODUCTION_ADAPTERS` order; the adopted-Codex
 /// path is registration-only and has its own test below because it does not implement the trait —
 /// itself a `GAP(parity):` recorded in the audit.
-fn contracts() -> [ParityContract; 4] {
+fn contracts() -> [ParityContract; 5] {
     [
         ParityContract {
             id: "pi",
@@ -884,6 +927,39 @@ fn contracts() -> [ParityContract; 4] {
             whereabouts: WhereaboutsDelivery::HookAcknowledgement,
             registration: codex_registration,
             events: codex_events,
+        },
+        ParityContract {
+            id: "agy",
+            configuration_source: ConfigurationSource::ExistingProcess,
+            // Antigravity CLI (`agy`) attached read-only hooks, grounded at `PINNED_AGY_VERSION`.
+            family: "Agy",
+            topology: "attached",
+            connection: AdapterConnectionKind::TransientEvent,
+            restart_recovery: RestartRecovery::Rediscovered(VendorRecord::AgyPresenceLock),
+            requires_tui: true,
+            accepts_legacy: false,
+            coverage: "partial",
+            control_owner: "terminal",
+            history: "live_tail",
+            pending_rehydration: "none",
+            reports_workspace_path: true,
+            takeover: None,
+            commands: CommandCapabilities::none(),
+            interactions: &[],
+            encodes: &[],
+            // GAP(parity): Antigravity hooks do not stream assistant prose or emit separate
+            // notification/subagent hooks; completed assistant replies are reconciled from the
+            // session transcript on turn closure.
+            speaks: &[
+                EventKind::Heartbeat,
+                EventKind::ContextReset,
+                EventKind::UpsertEntry,
+                EventKind::Turn,
+                EventKind::SessionEnded,
+            ],
+            whereabouts: WhereaboutsDelivery::HookAcknowledgement,
+            registration: agy_registration,
+            events: agy_events,
         },
     ]
 }
@@ -1580,6 +1656,15 @@ fn drift_reports_are_tallied_and_invisible_for_every_dialect_that_carries_one() 
                 "name": "ConformanceFutureStreamMessage",
             })),
             "ConformanceFutureStreamMessage",
+        ),
+        (
+            "agy",
+            frame(json!({
+                "v": 1,
+                "type": "heartbeat",
+                "unrecognized_event": "ConformanceFutureAgyHookEvent",
+            })),
+            "ConformanceFutureAgyHookEvent",
         ),
     ];
     for (id, bytes, name) in carriers {

@@ -3,10 +3,15 @@ mod agent_attention;
 pub(crate) mod agent_bridge;
 #[cfg(test)]
 mod agent_conformance;
+pub(crate) mod agent_harness;
 pub(crate) mod agent_integration;
 pub mod agent_protocol;
 pub(crate) mod agent_route;
 pub(crate) mod agent_session;
+pub(crate) mod agy_adapter;
+pub(crate) mod agy_history;
+pub(crate) mod agy_hook;
+pub mod agy_integration;
 mod child_activity;
 pub(crate) mod claude_adapter;
 pub(crate) mod claude_code_mode;
