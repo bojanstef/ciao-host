@@ -10,11 +10,14 @@
 //! store stays metadata-only because Ciao reads Claude's copy instead of keeping one.
 
 use std::{
+    collections::{HashMap, VecDeque},
     env, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::agent_protocol::valid_opaque_id;
@@ -25,6 +28,62 @@ use crate::agent_protocol::valid_opaque_id;
 /// ponytail: tail-only scan. A session whose last megabyte holds no human prompt reads as
 /// unnamed, exactly as it does today — scan the whole file if that ever shows up in practice.
 const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 1024 * 1024;
+const MAX_RECENT_PROMPT_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RecentPromptCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    limit: usize,
+}
+
+#[derive(Default)]
+struct RecentPromptCache {
+    entries: HashMap<RecentPromptCacheKey, Option<String>>,
+    order: VecDeque<RecentPromptCacheKey>,
+}
+
+impl RecentPromptCache {
+    fn get(&self, key: &RecentPromptCacheKey) -> Option<Option<String>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: RecentPromptCacheKey, value: Option<String>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= MAX_RECENT_PROMPT_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+static RECENT_PROMPT_CACHE: LazyLock<Mutex<RecentPromptCache>> =
+    LazyLock::new(|| Mutex::new(RecentPromptCache::default()));
+
+fn prompt_cache_key(path: &Path, limit: usize) -> Option<RecentPromptCacheKey> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(RecentPromptCacheKey {
+        path: path.to_owned(),
+        len: metadata.len(),
+        mtime_secs: modified.as_secs() as i64,
+        mtime_nanos: modified.subsec_nanos(),
+        limit,
+    })
+}
 
 /// The newest human prompt in `vendor_session_id`'s transcript, first line only, bounded to
 /// `limit` bytes. `None` whenever the conversation cannot be named from disk, which is not an
@@ -37,89 +96,86 @@ pub(crate) fn recent_prompt(vendor_session_id: &str, limit: usize) -> Option<Str
 /// forbids the `unsafe` block that would require.
 fn recent_prompt_in(projects: &Path, vendor_session_id: &str, limit: usize) -> Option<String> {
     let path = transcript_path(projects, vendor_session_id)?;
+    let key = prompt_cache_key(&path, limit);
+    if let Some(key) = key.as_ref()
+        && let Some(cached) = RECENT_PROMPT_CACHE.lock().get(key)
+    {
+        return cached;
+    }
     let text = read_tail(&path)?;
     // Reverse: the newest prompt wins, and a transcript is append-ordered. The first line is
     // skipped unread — a tail cuts mid-line, and half a JSON object parses as nothing anyway.
-    text.lines()
+    let prompt = text
+        .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|entry| human_prompt(&entry))
-        .and_then(|prompt| first_line_bounded(&prompt, limit))
+        .and_then(|prompt| first_line_bounded(&prompt, limit));
+    if let Some(key) = key {
+        RECENT_PROMPT_CACHE.lock().insert(key, prompt.clone());
+    }
+    prompt
+}
+
+/// Reads both `permissionMode` and `message.model` from one bounded tail scan so resume/takeover
+/// never reads and parses 1 MiB of JSONL twice.
+pub(crate) fn recent_permission_mode_and_model(
+    vendor_session_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(projects) = claude_projects_dir() else {
+        return (None, None);
+    };
+    recent_permission_mode_and_model_in(&projects, vendor_session_id)
+}
+
+fn recent_permission_mode_and_model_in(
+    projects: &Path,
+    vendor_session_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(path) = transcript_path(projects, vendor_session_id) else {
+        return (None, None);
+    };
+    let Some(text) = read_tail(&path) else {
+        return (None, None);
+    };
+    let mut mode = None;
+    let mut model = None;
+    for line in text.lines().rev() {
+        if mode.is_some() && model.is_some() {
+            break;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if mode.is_none()
+            && let Some(candidate) = entry.get("permissionMode").and_then(Value::as_str)
+        {
+            if crate::agent_protocol::valid_permission_mode(candidate) {
+                mode = Some(candidate.to_owned());
+            } else {
+                crate::drift::note("claude", "transcript", "unknown_enum", candidate, None);
+            }
+        }
+        if model.is_none()
+            && let Some(candidate) = entry
+                .get("message")
+                .and_then(|msg| msg.get("model"))
+                .and_then(Value::as_str)
+        {
+            if crate::agent_protocol::valid_model_id(candidate).is_ok() {
+                model = Some(candidate.to_owned());
+            } else {
+                crate::drift::note("claude", "transcript", "invalid", "model_id", None);
+            }
+        }
+    }
+    (mode, model)
 }
 
 /// The permission mode `vendor_session_id`'s conversation was last running under.
-///
-/// A takeover spawns a Ciao-owned worker for a conversation the terminal was already holding,
-/// and the worker used to start in `default` no matter what the terminal was in. Someone running
-/// `bypassPermissions` at a desk therefore got a session that stopped to ask about every tool
-/// call the moment they picked up the phone — the same conversation, behaving differently for no
-/// reason the person could see.
-///
-/// Claude records the mode in the transcript twice over: a dedicated `permission-mode` record
-/// when it changes, and inline on every user record. Both are read the same way — newest wins —
-/// so this needs no hook plumbing and no new frame, only the file Ciao already opens to name
-/// these rows.
-pub(crate) fn recent_permission_mode(vendor_session_id: &str) -> Option<String> {
-    recent_permission_mode_in(&claude_projects_dir()?, vendor_session_id)
-}
-
+#[cfg(test)]
 fn recent_permission_mode_in(projects: &Path, vendor_session_id: &str) -> Option<String> {
-    let path = transcript_path(projects, vendor_session_id)?;
-    let text = read_tail(&path)?;
-    text.lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|entry| {
-            let mode = entry.get("permissionMode")?.as_str()?;
-            if !crate::agent_protocol::valid_permission_mode(mode) {
-                // A mode outside the pinned union is skipped (an older record wins), and that
-                // skip is drift worth tallying: a takeover resumed under it would behave
-                // differently than the terminal did (Spec 017 §4.2).
-                crate::drift::note("claude", "transcript", "unknown_enum", mode, None);
-                return None;
-            }
-            Some(mode.to_owned())
-        })
-}
-
-/// The model `vendor_session_id`'s conversation was last answered by.
-///
-/// Same problem as the mode above and the same fix: a takeover used to drop the conversation
-/// onto whatever model the worker defaulted to, so picking the phone up could silently change
-/// which model was answering mid-conversation. Claude records the model on every assistant
-/// record — `message.model` — so newest-wins over the same tail read already being done says
-/// what to resume into, with no hook plumbing and no extra file.
-///
-/// Validated as a *grammar*, not against a list. A transcript can name a model this build has
-/// never heard of — it was written by a newer Claude, or by one the account has since been
-/// given — and refusing those would resume the conversation onto a different model than the one
-/// it was having, which is the exact bug this exists to prevent.
-///
-/// Effort is deliberately not read back, though the transcript does record it. The persistable
-/// settings union excludes `max`, so an inherited `max` could not be expressed the same way it
-/// was set, and a resume that silently downgraded effort would be a quieter version of this
-/// same bug. Carrying it needs a decision about that asymmetry, not just a second reader.
-pub(crate) fn recent_model(vendor_session_id: &str) -> Option<String> {
-    recent_model_in(&claude_projects_dir()?, vendor_session_id)
-}
-
-fn recent_model_in(projects: &Path, vendor_session_id: &str) -> Option<String> {
-    let path = transcript_path(projects, vendor_session_id)?;
-    let text = read_tail(&path)?;
-    text.lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|entry| {
-            let model = entry.get("message")?.get("model")?.as_str()?;
-            if crate::agent_protocol::valid_model_id(model).is_err() {
-                // Models are grammar-checked, never list-checked, so failing the *grammar*
-                // means the vendor changed what a model id looks like. The id itself is not
-                // repeated: a string that failed validation is not trusted as a name.
-                crate::drift::note("claude", "transcript", "invalid", "model_id", None);
-                return None;
-            }
-            Some(model.to_owned())
-        })
+    recent_permission_mode_and_model_in(projects, vendor_session_id).0
 }
 
 /// The newest Code Mode marker governs a resume. Markers can be separated by megabytes of
@@ -549,5 +605,48 @@ mod tests {
             recent_prompt_in(&projects, "session-five", 200).as_deref(),
             Some("within the tail")
         );
+    }
+
+    #[test]
+    fn recent_prompt_cache_reuses_unchanged_files_invalidates_on_write_and_is_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = write_transcript(root.path(), "cached-session", &transcript());
+        assert_eq!(
+            recent_prompt_in(&projects, "cached-session", 200).as_deref(),
+            Some("asked in blocks")
+        );
+        // Second call hits the cache for the unchanged (path, len, mtime, limit).
+        let file = projects.join("-Users-someone-work/cached-session.jsonl");
+        let key = prompt_cache_key(&file, 200).unwrap();
+        assert_eq!(
+            RECENT_PROMPT_CACHE.lock().get(&key),
+            Some(Some("asked in blocks".to_owned()))
+        );
+        // Appending a newer prompt changes len/mtime and invalidates the cache.
+        let mut updated = fs::read_to_string(&file).unwrap();
+        updated.push_str(
+            "\n{\"type\":\"user\",\"promptSource\":\"typed\",\"message\":{\"role\":\"user\",\"content\":\"brand new prompt\"}}",
+        );
+        fs::write(&file, updated).unwrap();
+        assert_eq!(
+            recent_prompt_in(&projects, "cached-session", 200).as_deref(),
+            Some("brand new prompt")
+        );
+
+        let mut cache = RecentPromptCache::default();
+        for index in 0..(MAX_RECENT_PROMPT_CACHE_ENTRIES + 32) {
+            cache.insert(
+                RecentPromptCacheKey {
+                    path: PathBuf::from(format!("/tmp/session-{index}.jsonl")),
+                    len: 10,
+                    mtime_secs: index as i64,
+                    mtime_nanos: 0,
+                    limit: 200,
+                },
+                Some(format!("p-{index}")),
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_RECENT_PROMPT_CACHE_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_RECENT_PROMPT_CACHE_ENTRIES);
     }
 }

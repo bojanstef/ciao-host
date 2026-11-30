@@ -107,6 +107,8 @@ pub const MAX_CAPABILITY_BYTES: usize = 64;
 pub const MAX_PROVIDER_VERSION_BYTES: usize = 64;
 pub const MAX_HOST_DISPLAY_NAME_BYTES: usize = 64;
 pub const MAX_HOST_METADATA_TOKEN_BYTES: usize = 32;
+/// Longest path token accepted, matching the practical `PATH_MAX` on both host platforms.
+pub const MAX_PATH_BYTES: usize = 4096;
 
 pub const CAPABILITY_TERMINAL_SHELL: &str = "terminal.shell";
 pub const CAPABILITY_HOST_INFO: &str = "host.info";
@@ -840,13 +842,56 @@ pub struct CreatedTerminalTab {
     pub tab: String,
 }
 
+/// Bounds on what may reach a phone. The owner's own machine reports 136 commands, so the
+/// ceiling is set above the real world rather than at it, and an overshoot is truncated with a
+/// drift note rather than refused whole.
+pub(crate) const MAX_SLASH_COMMANDS: usize = 256;
+pub(crate) const MAX_COMMAND_NAME_BYTES: usize = 64;
+/// Per command. The vendor ships at most two today (`/usage` carries `/cost` and `/stats`); the
+/// ceiling is above the real world rather than at it, and an overshoot is truncated.
+pub(crate) const MAX_COMMAND_ALIASES: usize = 4;
+pub(crate) const MAX_COMMAND_HINT_BYTES: usize = 64;
+/// Vendor descriptions run past 400 bytes — they are model-facing prose, not row labels. A row
+/// on a phone shows about this much, and the rest would be frame budget spent on text nobody
+/// can read.
+pub(crate) const MAX_COMMAND_DESCRIPTION_BYTES: usize = 96;
+
+/// One offerable command, already bounded and safe to put on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlashCommand {
+    /// Without the leading slash, exactly as the vendor spells it. `woz:woz-review` and
+    /// `ios-feature-loop` are both ordinary.
+    pub name: String,
+    /// The vendor's argument hint (`<file>`, `[low|medium|high]`), or empty. Present because a
+    /// command that takes arguments is the case where inserting-not-sending matters.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+    /// Truncated vendor prose. Unlike the model catalogue — which drops descriptions because a
+    /// model's display name says what it is — a list of ninety-four skills is unreadable
+    /// without one: `example-discovery` and `example-tasks` name nothing on their own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The vendor's alternate names, which it ships and this used to discard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Set for the hand-kept terminal-only commands, so a phone can mark them as belonging to
+    /// the TUI rather than to the vendor's advertised surface.
+    #[serde(default, skip_serializing_if = "is_not_set")]
+    pub terminal: bool,
+}
+
+fn is_not_set(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalCommandsResult {
     /// Empty whenever the host cannot vouch for a list: no agent in the pane, an agent that is
     /// not Claude, no managed runtime installed, a probe that failed. The phone shows no picker
     /// for all of them, because none of them is a pane where a guessed command would land.
-    pub commands: Vec<crate::slash_commands::SlashCommand>,
+    pub commands: Vec<SlashCommand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -860,7 +905,7 @@ pub struct TerminalCommandsResponse {
 }
 
 impl TerminalCommandsResponse {
-    pub fn new(request_id: String, commands: Vec<crate::slash_commands::SlashCommand>) -> Self {
+    pub fn new(request_id: String, commands: Vec<SlashCommand>) -> Self {
         Self {
             v: HOST_PROTOCOL_VERSION,
             message_type: "response".into(),
@@ -880,17 +925,15 @@ impl TerminalCommandsResponse {
 
 /// The same bounds the host applied when it built the list, checked again at the wire. A phone
 /// decoding this runs the identical check, so neither side is trusting the other's arithmetic.
-pub fn validate_slash_commands(
-    commands: &[crate::slash_commands::SlashCommand],
-) -> Result<(), HostProtocolError> {
-    if commands.len() > crate::slash_commands::MAX_SLASH_COMMANDS {
+pub fn validate_slash_commands(commands: &[SlashCommand]) -> Result<(), HostProtocolError> {
+    if commands.len() > MAX_SLASH_COMMANDS {
         return Err(HostProtocolError::InvalidControlValue);
     }
     for command in commands {
         if command.name.is_empty()
-            || command.name.len() > crate::slash_commands::MAX_COMMAND_NAME_BYTES
-            || command.hint.len() > crate::slash_commands::MAX_COMMAND_HINT_BYTES
-            || command.description.len() > crate::slash_commands::MAX_COMMAND_DESCRIPTION_BYTES
+            || command.name.len() > MAX_COMMAND_NAME_BYTES
+            || command.hint.len() > MAX_COMMAND_HINT_BYTES
+            || command.description.len() > MAX_COMMAND_DESCRIPTION_BYTES
         {
             return Err(HostProtocolError::InvalidControlValue);
         }
@@ -905,12 +948,12 @@ pub fn validate_slash_commands(
         }
         // An alias is typed exactly like a name, so it is held to the name's rule. Nothing here
         // relaxes because the field is optional.
-        if command.aliases.len() > crate::slash_commands::MAX_COMMAND_ALIASES {
+        if command.aliases.len() > MAX_COMMAND_ALIASES {
             return Err(HostProtocolError::InvalidControlValue);
         }
         for alias in &command.aliases {
             if alias.is_empty()
-                || alias.len() > crate::slash_commands::MAX_COMMAND_NAME_BYTES
+                || alias.len() > MAX_COMMAND_NAME_BYTES
                 || !alias.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
                 })
@@ -1329,6 +1372,239 @@ pub fn valid_live_activity_session_id(value: &str) -> bool {
 #[path = "herdr_management.rs"]
 pub mod herdr_management;
 
+/// Pure Orca catalog & management wire DTOs and validators, owned by `host.foundation` so
+/// protocol framing never depends upward on `host.terminal`.
+pub mod orca_protocol {
+    use std::collections::BTreeSet;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{HostProtocolError, valid_session_name, valid_tab_label, validate_request_id};
+
+    pub(crate) const MAX_ROWS: usize = 128;
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum OrcaSnapshot {
+        Available {
+            repositories: Vec<Repository>,
+            truncated: bool,
+            can_attach: bool,
+            can_remove_worktrees: bool,
+        },
+        Unavailable,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Repository {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub folder: bool,
+        pub id: String,
+        pub name: String,
+        pub worktrees: Vec<Worktree>,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Worktree {
+        pub id: String,
+        pub name: String,
+        pub tabs: Vec<Tab>,
+        pub removable: bool,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Tab {
+        pub id: String,
+        pub name: String,
+        pub panes: Vec<Pane>,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Pane {
+        pub key: String,
+        pub name: String,
+    }
+
+    pub(crate) fn valid_workspace_id(s: &str) -> bool {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                }
+            })
+    }
+
+    pub(crate) fn valid_pane(key: &str) -> bool {
+        key.split_once(':')
+            .is_some_and(|(tab, leaf)| valid_workspace_id(tab) && valid_workspace_id(leaf))
+    }
+
+    impl OrcaSnapshot {
+        pub(crate) fn validate(&self) -> Result<(), HostProtocolError> {
+            let Self::Available { repositories, .. } = self else {
+                return Ok(());
+            };
+            fn valid_rows<T>(rows: &[T], id: impl Fn(&T) -> &str) -> bool {
+                let mut seen = BTreeSet::new();
+                rows.len() <= MAX_ROWS && rows.iter().all(|row| seen.insert(id(row)))
+            }
+            let valid = valid_rows(repositories, |r| &r.id)
+                && repositories.iter().all(|r| {
+                    valid_workspace_id(&r.id)
+                        && valid_tab_label(&r.name)
+                        && valid_rows(&r.worktrees, |w| &w.id)
+                        && r.worktrees.iter().all(|w| {
+                            valid_workspace_id(&w.id)
+                                && valid_tab_label(&w.name)
+                                && valid_rows(&w.tabs, |t| &t.id)
+                                && w.tabs.iter().all(|t| {
+                                    valid_workspace_id(&t.id)
+                                        && valid_tab_label(&t.name)
+                                        && !t.panes.is_empty()
+                                        && valid_rows(&t.panes, |p| &p.key)
+                                        && t.panes.iter().all(|p| {
+                                            valid_tab_label(&p.name)
+                                                && p.key.split_once(':').is_some_and(
+                                                    |(tab, leaf)| {
+                                                        tab == t.id && valid_workspace_id(leaf)
+                                                    },
+                                                )
+                                        })
+                                })
+                        })
+                });
+            valid
+                .then_some(())
+                .ok_or(HostProtocolError::InvalidControlValue)
+        }
+
+        pub(crate) fn shorten(&mut self) -> bool {
+            let Self::Available {
+                repositories,
+                truncated,
+                ..
+            } = self
+            else {
+                return false;
+            };
+            let Some(repo) = repositories.last_mut() else {
+                return false;
+            };
+            *truncated = true;
+            if let Some(worktree) = repo.worktrees.last_mut() {
+                if let Some(tab) = worktree.tabs.last_mut() {
+                    if tab.panes.len() > 1 {
+                        tab.panes.pop();
+                    } else {
+                        worktree.tabs.pop();
+                    }
+                } else {
+                    repo.worktrees.pop();
+                }
+            } else {
+                repositories.pop();
+            }
+            true
+        }
+    }
+
+    pub const METHOD: &str = "orca.manage.v1";
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Request {
+        v: u8,
+        #[serde(rename = "type")]
+        kind: String,
+        pub request_id: String,
+        method: String,
+        pub params: Action,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Action {
+        CreateWorktree {
+            repo: String,
+            name: String,
+        },
+        RemoveWorktree {
+            repo: String,
+            workspace: String,
+        },
+        CreateTab {
+            repo: String,
+            workspace: String,
+        },
+        RenameTab {
+            repo: String,
+            workspace: String,
+            pane: String,
+            name: String,
+        },
+        CloseTab {
+            repo: String,
+            workspace: String,
+            pane: String,
+        },
+    }
+
+    impl Request {
+        #[cfg(test)]
+        pub(crate) fn for_test(request_id: String, params: Action) -> Self {
+            Self {
+                v: 1,
+                kind: "request".into(),
+                request_id,
+                method: METHOD.into(),
+                params,
+            }
+        }
+
+        pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HostProtocolError> {
+            let req: Self =
+                serde_json::from_slice(bytes).map_err(|_| HostProtocolError::MalformedJson)?;
+            validate_request_id(&req.request_id)?;
+            if req.v != 1 || req.kind != "request" || req.method != METHOD {
+                return Err(HostProtocolError::InvalidControlValue);
+            }
+            let valid = match &req.params {
+                Action::CreateWorktree { repo, name } => {
+                    valid_workspace_id(repo) && valid_session_name(name)
+                }
+                Action::RemoveWorktree { repo, workspace }
+                | Action::CreateTab { repo, workspace } => {
+                    valid_workspace_id(repo) && valid_workspace_id(workspace)
+                }
+                Action::CloseTab {
+                    repo,
+                    workspace,
+                    pane,
+                } => valid_workspace_id(repo) && valid_workspace_id(workspace) && valid_pane(pane),
+                Action::RenameTab {
+                    repo,
+                    workspace,
+                    pane,
+                    name,
+                } => {
+                    valid_workspace_id(repo)
+                        && valid_workspace_id(workspace)
+                        && valid_pane(pane)
+                        && valid_tab_label(name)
+                        && name.trim() == name
+                }
+            };
+            valid.then_some(req).ok_or(HostProtocolError::InvalidTarget)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcRequest {
     Hello(HostHelloRequest),
@@ -1339,7 +1615,7 @@ pub enum RpcRequest {
     TerminalCommands(TerminalCommandsRequest),
     TerminalTabCreate(TerminalTabCreateRequest),
     HerdrManagement(herdr_management::Request),
-    OrcaManagement(crate::orca::manage::Request),
+    OrcaManagement(orca_protocol::Request),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1463,7 +1739,7 @@ pub struct HerdrProviderSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceProviders {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orca: Option<Box<crate::orca::OrcaSnapshot>>,
+    pub orca: Option<Box<orca_protocol::OrcaSnapshot>>,
     pub tmux: TmuxProviderSnapshot,
     pub herdr: HerdrProviderSnapshot,
     /// Emitted only for workspace.snapshot.v2. The legacy response must retain exactly
@@ -1901,7 +2177,7 @@ pub fn encode_snapshot_response_bounded(
             .providers
             .orca
             .as_deref_mut()
-            .is_some_and(crate::orca::OrcaSnapshot::shorten)
+            .is_some_and(orca_protocol::OrcaSnapshot::shorten)
         {
             continue;
         }
@@ -2070,8 +2346,8 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
             request.validate()?;
             Ok(RpcRequest::LiveActivityRegister(request))
         }
-        crate::orca::manage::METHOD => {
-            crate::orca::manage::Request::decode(body).map(RpcRequest::OrcaManagement)
+        orca_protocol::METHOD => {
+            orca_protocol::Request::decode(body).map(RpcRequest::OrcaManagement)
         }
         herdr_management::SPACES
         | herdr_management::CREATE
@@ -2393,11 +2669,8 @@ impl TerminalOpen {
             if !self
                 .session
                 .as_deref()
-                .is_some_and(crate::orca::valid_workspace_id)
-                || !self
-                    .tab
-                    .as_deref()
-                    .is_some_and(crate::orca::session::valid_pane)
+                .is_some_and(orca_protocol::valid_workspace_id)
+                || !self.tab.as_deref().is_some_and(orca_protocol::valid_pane)
             {
                 return Err(HostProtocolError::InvalidTarget);
             }

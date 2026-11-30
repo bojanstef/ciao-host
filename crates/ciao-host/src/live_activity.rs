@@ -11,10 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{
-    agent_protocol::{AgentSessionDescriptor, TurnState},
-    managed_session::ManagedSessionSummary,
-};
+use crate::agent_protocol::{AgentSessionDescriptor, ManagedSessionSummary, TurnState};
 
 pub(crate) const MAX_LIVE_ACTIVITY_ADAPTER_CHARACTERS: usize = 32;
 pub(crate) const MAX_LIVE_ACTIVITY_DISPLAY_BYTES: usize = 64;

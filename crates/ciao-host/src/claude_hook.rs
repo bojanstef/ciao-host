@@ -462,6 +462,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                 v: CLAUDE_HOOK_PROTOCOL_VERSION,
                 // A gated version is refused, not novel; the gate already reports itself.
                 unrecognized_event: None,
+                unrecognized_source: None,
                 context_reset: false,
             }
         } else if object.contains_key("agent_id") {
@@ -483,20 +484,21 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                 // `SessionStart` deliberately reports no turn, where Codex's reports `Idle`: it
                 // also fires for `--resume` and `--continue`, into a conversation whose state
                 // Ciao never watched. `Idle` there would be a claim rather than an observation.
-                "SessionStart" => ClaudeHookEventFrame::Heartbeat {
-                    v: CLAUDE_HOOK_PROTOCOL_VERSION,
-                    unrecognized_event: None,
+                "SessionStart" => {
                     // Spec 025. `compact` fires here after a compaction, so the summary that
                     // replaced the agent's history is covered without a `PostCompact` reading.
-                    context_reset: session_start_resets_context(
-                        "claude",
-                        object,
-                        &facts.adapter_version,
-                    ),
-                },
+                    let (context_reset, unrecognized_source) = session_start_resets_context(object);
+                    ClaudeHookEventFrame::Heartbeat {
+                        v: CLAUDE_HOOK_PROTOCOL_VERSION,
+                        unrecognized_event: None,
+                        unrecognized_source,
+                        context_reset,
+                    }
+                }
                 "PreCompact" | "PostCompact" => ClaudeHookEventFrame::Heartbeat {
                     v: CLAUDE_HOOK_PROTOCOL_VERSION,
                     unrecognized_event: None,
+                    unrecognized_source: None,
                     context_reset: false,
                 },
                 // The turn closes. Claude repeats the opening `prompt_id` here — verified
@@ -521,6 +523,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                         ClaudeHookEventFrame::Heartbeat {
                             v: CLAUDE_HOOK_PROTOCOL_VERSION,
                             unrecognized_event: None,
+                            unrecognized_source: None,
                             context_reset: false,
                         }
                     }
@@ -534,6 +537,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                         ClaudeHookEventFrame::Heartbeat {
                             v: CLAUDE_HOOK_PROTOCOL_VERSION,
                             unrecognized_event: None,
+                            unrecognized_source: None,
                             context_reset: false,
                         }
                     } else {
@@ -634,6 +638,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                 _ => ClaudeHookEventFrame::Heartbeat {
                     v: CLAUDE_HOOK_PROTOCOL_VERSION,
                     unrecognized_event: Some(crate::drift::sanitize_name(event_name)),
+                    unrecognized_source: None,
                     context_reset: false,
                 },
             }
@@ -790,6 +795,7 @@ mod tests {
                 ClaudeHookEventFrame::Heartbeat {
                     v: CLAUDE_HOOK_PROTOCOL_VERSION,
                     unrecognized_event: None,
+                    unrecognized_source: None,
                     context_reset: reset,
                 },
                 "{source:?}"
@@ -798,6 +804,36 @@ mod tests {
             let encoded = serde_json::to_value(&mapped.event).unwrap();
             assert_eq!(encoded.get("context_reset").is_some(), reset, "{source:?}");
         }
+
+        // An unknown SessionStart source resets context AND forwards its sanitized name on the
+        // heartbeat so the daemon tallies it in the durable drift ledger.
+        let mut unknown = common("SessionStart");
+        unknown["source"] = json!("ClaudeHookUnknownSource");
+        let mapped = map_hook_input(&unknown, &facts()).unwrap().unwrap();
+        assert_eq!(
+            mapped.event,
+            ClaudeHookEventFrame::Heartbeat {
+                v: CLAUDE_HOOK_PROTOCOL_VERSION,
+                unrecognized_event: None,
+                unrecognized_source: Some("ClaudeHookUnknownSource".into()),
+                context_reset: true,
+            }
+        );
+        let wire = serde_json::to_vec(&mapped.event).unwrap();
+        use crate::{
+            agent_adapter::{AttachedAgentAdapter, NormalizedAdapterEvent},
+            claude_adapter::ClaudeAttachedAdapter,
+        };
+        assert_eq!(
+            ClaudeAttachedAdapter.decode_event(&wire).unwrap(),
+            NormalizedAdapterEvent::ContextReset
+        );
+        let ledger = crate::drift::snapshot();
+        assert!(ledger.vendors["claude"].signatures.iter().any(|sig| {
+            sig.surface == "session_start"
+                && sig.kind == "unknown_source"
+                && sig.name == "ClaudeHookUnknownSource"
+        }));
     }
 
     #[test]
@@ -893,6 +929,7 @@ mod tests {
             ClaudeHookEventFrame::Heartbeat {
                 v: CLAUDE_HOOK_PROTOCOL_VERSION,
                 unrecognized_event: Some("EventFromAFutureClaude".into()),
+                unrecognized_source: None,
                 context_reset: false,
             }
         );
@@ -905,6 +942,7 @@ mod tests {
             ClaudeHookEventFrame::Heartbeat {
                 v: CLAUDE_HOOK_PROTOCOL_VERSION,
                 unrecognized_event: Some("invalid".into()),
+                unrecognized_source: None,
                 context_reset: false,
             },
             "a name that fails vendor-vocabulary grammar is never repeated verbatim"
@@ -1324,6 +1362,7 @@ mod tests {
             ClaudeHookEventFrame::Heartbeat {
                 v: CLAUDE_HOOK_PROTOCOL_VERSION,
                 unrecognized_event: None,
+                unrecognized_source: None,
                 context_reset: false,
             },
             "a major is gated, and a gated version is refused, not novel"

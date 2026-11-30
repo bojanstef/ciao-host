@@ -933,34 +933,39 @@ pub(crate) async fn recover_shared_status(
             ) else {
                 continue;
             };
-            let derived = if sessions.recovery_needs_native(receipt, &registration) {
-                let proof = match receipt
-                    .derived()
-                    .filter(|proof| proof.covers(receipt.lineage(), &binding))
-                {
-                    Some(proof) => Some(proof.clone()),
-                    None => {
-                        crate::codex_terminal_status::DerivedAdmission::observe(
+            let derived: Option<std::sync::Arc<dyn crate::agent_protocol::DerivedAdmissionProof>> =
+                if sessions.recovery_needs_native(receipt, &registration) {
+                    let proof: Option<
+                        std::sync::Arc<dyn crate::agent_protocol::DerivedAdmissionProof>,
+                    > = match receipt
+                        .derived()
+                        .filter(|proof| proof.covers(receipt.lineage(), &binding))
+                    {
+                        Some(proof) => Some(proof.clone()),
+                        None => crate::codex_terminal_status::DerivedAdmission::observe(
                             paths,
                             receipt.lineage(),
                             &binding,
                         )
                         .await
-                    }
+                        .map(|proof| {
+                            std::sync::Arc::new(proof)
+                                as std::sync::Arc<dyn crate::agent_protocol::DerivedAdmissionProof>
+                        }),
+                    };
+                    let Some(proof) = proof else { continue };
+                    let Some(measured) = shared_recovery_registration(
+                        &sighting,
+                        &binding,
+                        crate::codex_adapter::PINNED_CODEX_VERSION,
+                    ) else {
+                        continue;
+                    };
+                    registration = measured;
+                    Some(proof)
+                } else {
+                    None
                 };
-                let Some(proof) = proof else { continue };
-                let Some(measured) = shared_recovery_registration(
-                    &sighting,
-                    &binding,
-                    crate::codex_adapter::PINNED_CODEX_VERSION,
-                ) else {
-                    continue;
-                };
-                registration = measured;
-                Some(proof)
-            } else {
-                None
-            };
             if !crate::codex_terminal_status::revalidate(&binding).await {
                 continue;
             }
@@ -1169,9 +1174,9 @@ async fn handle_transient_agent_event(
     // replay this event against another thread/TUI or borrow a later hook's registration.
     let _shared_hook_guard = pending_hook_guard;
     let registered = if let Some(association) = &agent.shared_hook {
+        let fresh = association.resolve().await;
         sessions
-            .associate_readonly_hook(&registered, association)
-            .await
+            .finish_readonly_hook_association(&registered, &association.binding, fresh)
             .ok_or_else(|| anyhow!("agent terminal binding changed before event delivery"))?
     } else {
         if !sessions
@@ -2661,5 +2666,200 @@ mod tests {
                 run_id: Some("agy-run-1".into())
             }
         );
+    }
+
+    #[tokio::test]
+    async fn agy_subagent_child_activity_projects_onto_parent_without_clobbering_binding() {
+        use crate::agy_adapter::PINNED_AGY_VERSION;
+
+        let temporary = tempdir().unwrap();
+        let sessions = AgentSessionSupervisor::load(
+            &temporary.path().join("agent-metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap();
+        let managed = crate::managed_session::ManagedSessionDirectory::load(
+            &temporary.path().join("agent-managed.json"),
+            temporary.path(),
+            crate::managed_session::ManagedLauncher::Fake(Default::default()),
+        )
+        .unwrap();
+        let notifier = Notifier::new(
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::storage::PairedDeviceStore::load(temporary.path().join("paired.json"))
+                    .unwrap(),
+            )),
+            "fixture-host".into(),
+        );
+        let adoptions = std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default());
+
+        let parent_id = "11111111-2222-4333-8444-555555555555";
+        let parent_register = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "type": "register",
+            "adapter": "agy",
+            "adapter_version": PINNED_AGY_VERSION,
+            "mode": "tui_hook",
+            "session_id": parent_id,
+            "process_nonce": "0123456789abcdef0123456789abcdef",
+            "process_id": std::process::id(),
+            "workspace_display": "Parent workspace",
+            "workspace_path": "/private/synthetic/Parent workspace"
+        }))
+        .unwrap();
+        let selected = AgentAdapterRegistry::production()
+            .select(&parent_register, Some(std::process::id()))
+            .unwrap();
+        let registered = sessions
+            .register_observer(selected.registration)
+            .await
+            .unwrap();
+        let session_id = registered.session_id.clone();
+
+        let send = |reg_body: Vec<u8>, event: Value| {
+            let sessions = sessions.clone();
+            let managed = managed.clone();
+            let notifier = notifier.clone();
+            let adoptions = adoptions.clone();
+            async move {
+                let selected = AgentAdapterRegistry::production()
+                    .select(&reg_body, Some(std::process::id()))
+                    .unwrap();
+                let registered = sessions
+                    .register_observer(selected.registration)
+                    .await
+                    .unwrap();
+                let (server, mut client) = UnixStream::pair().unwrap();
+                let (_shutdown_sender, shutdown) = watch::channel(false);
+                let agent = AgentProcessIdentity {
+                    thread_id: parent_id.into(),
+                    process_id: std::process::id(),
+                    codex_home: None,
+                    shared_hook: None,
+                };
+                let task = tokio::spawn(async move {
+                    handle_transient_agent_event(
+                        server,
+                        sessions,
+                        adoptions,
+                        notifier,
+                        &managed,
+                        shutdown,
+                        selected.codec,
+                        registered,
+                        None,
+                        agent,
+                    )
+                    .await
+                });
+                write_agent_frame(&mut client, &event).await.unwrap();
+                let applied: Value =
+                    decode_agent_body(&read_agent_frame(&mut client).await.unwrap()).unwrap();
+                assert_eq!(applied["type"], "event_applied");
+                task.await.unwrap().unwrap();
+            }
+        };
+
+        // Parent turn starts.
+        send(
+            parent_register.clone(),
+            serde_json::json!({
+                "v": 1,
+                "type": "turn",
+                "turn": { "state": "running", "run_id": "agy-parent-run", "activity": "responding" }
+            }),
+        )
+        .await;
+
+        // Subagent projects ChildActivity onto the parent root session with omitted workspace.
+        let child_register = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "type": "register",
+            "adapter": "agy",
+            "adapter_version": PINNED_AGY_VERSION,
+            "mode": "tui_hook",
+            "session_id": parent_id,
+            "process_nonce": "0123456789abcdef0123456789abcdef",
+            "process_id": std::process::id(),
+            "workspace_display": "Workspace",
+            "workspace_path": ""
+        }))
+        .unwrap();
+        send(
+            child_register.clone(),
+            serde_json::json!({
+                "v": 1,
+                "type": "child_activity",
+                "report": { "ids": ["child-sub-1"], "state": "started", "observed_us": 100 }
+            }),
+        )
+        .await;
+        send(
+            child_register.clone(),
+            serde_json::json!({
+                "v": 1,
+                "type": "child_activity",
+                "report": { "ids": ["child-sub-1"], "state": "observed", "observed_us": 200 }
+            }),
+        )
+        .await;
+        send(
+            child_register.clone(),
+            serde_json::json!({
+                "v": 1,
+                "type": "child_activity",
+                "report": { "ids": ["child-sub-1"], "state": "progress", "observed_us": 300 }
+            }),
+        )
+        .await;
+
+        // Zero competing root registrations, and parent workspace is preserved.
+        assert_eq!(sessions.active_count(), 1);
+        assert_eq!(
+            sessions.workspace_path(&session_id).as_deref(),
+            Some("/private/synthetic/Parent workspace")
+        );
+        assert_eq!(
+            sessions.list().sessions[0].workspace_display,
+            "Parent workspace"
+        );
+
+        // Parent stops while child is still active -> stays Running { activity: "subagents" }.
+        send(
+            parent_register.clone(),
+            serde_json::json!({
+                "v": 1,
+                "type": "turn",
+                "turn": { "state": "completed", "run_id": "agy-parent-run" }
+            }),
+        )
+        .await;
+        let while_child_active = sessions.snapshot(&session_id).unwrap();
+        assert_eq!(
+            while_child_active.turn,
+            TurnState::Running {
+                run_id: "agy-parent-run".into(),
+                activity: "subagents".into(),
+            }
+        );
+
+        // Subagent finishes -> parent turn settles to Completed.
+        send(
+            child_register,
+            serde_json::json!({
+                "v": 1,
+                "type": "child_activity",
+                "report": { "ids": ["child-sub-1"], "state": "finished", "observed_us": 400 }
+            }),
+        )
+        .await;
+        let after_child_done = sessions.snapshot(&session_id).unwrap();
+        assert_eq!(
+            after_child_done.turn,
+            TurnState::Completed {
+                run_id: Some("agy-parent-run".into())
+            }
+        );
+        assert_eq!(sessions.active_count(), 1);
     }
 }

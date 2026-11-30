@@ -9,30 +9,163 @@
 //! provider invocation. Linux start identity instead reads bounded kernel procfs records: `ps`
 //! derives its displayed start time from wall time, which can change for a still-live process.
 
-use std::{path::Path, time::Duration};
+use std::{
+    io::{self, Read},
+    path::Path,
+    process::Stdio,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
 
-use crate::workspace::run_bounded;
+use crate::workspace::{read_capped, run_bounded};
 
 const MAX_PROCESS_ANCESTRY: usize = 64;
 const MAX_NAMED_PROCESSES: usize = 256;
 // Linux's comm is limited to 15 bytes. Longer names cannot be selected exactly by pgrep.
 const MAX_PROCESS_NAME_BYTES: usize = 15;
 const NAMED_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const MAX_VERSION_PROBE_BYTES: usize = 4 * 1024;
+const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long `request_exit` waits for a SIGTERMed process to go away, as a poll interval and a
 /// count rather than a deadline, because the poll is the only way to observe the exit.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EXIT_POLL_ATTEMPTS: usize = 50;
 
-fn ps_binary() -> Option<&'static Path> {
+pub(crate) fn ps_binary() -> Option<&'static Path> {
     [Path::new("/bin/ps"), Path::new("/usr/bin/ps")]
         .into_iter()
         .find(|path| path.is_file())
+}
+
+pub(crate) struct BoundedProcessOutput {
+    pub(crate) status_success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+}
+
+/// Runs an executable asynchronously with inherited environment, `kill_on_drop(true)`, a strict
+/// wall-clock deadline, and capped stdout capture.
+pub(crate) async fn run_bounded_inheriting(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    deadline: Duration,
+    stdout_cap: usize,
+) -> io::Result<BoundedProcessOutput> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
+    let outcome = tokio::time::timeout(deadline, async move {
+        let (stdout, stdout_truncated) = read_capped(stdout, stdout_cap).await;
+        let status = child.wait().await?;
+        Ok::<_, io::Error>(BoundedProcessOutput {
+            status_success: status.success(),
+            stdout,
+            stdout_truncated,
+        })
+    })
+    .await;
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "subprocess exceeded its deadline",
+        )),
+    }
+}
+
+/// Runs `<binary> --version` synchronously with a bounded timeout, capped stdout/stderr capture,
+/// and guaranteed child kill+reap on timeout so a hung or chatty vendor CLI cannot wedge callers.
+pub(crate) fn run_version_probe(binary: &Path) -> io::Result<std::process::Output> {
+    run_version_probe_within(binary, VERSION_PROBE_TIMEOUT, MAX_VERSION_PROBE_BYTES)
+}
+
+pub(crate) fn run_version_probe_within(
+    binary: &Path,
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<std::process::Output> {
+    let mut child = std::process::Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("version probe stdout was not piped"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("version probe stderr was not piped"))?;
+    let stdout_rx = spawn_capped_reader(stdout_pipe, max_bytes);
+    let stderr_rx = spawn_capped_reader(stderr_pipe, max_bytes);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "version probe timed out",
+                    ));
+                }
+                std::thread::sleep(SYNC_POLL_INTERVAL.min(deadline - now));
+            }
+        }
+    };
+    let recv_bounded = |rx: mpsc::Receiver<Vec<u8>>| -> io::Result<Vec<u8>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(remaining).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "version probe output reader timed out",
+            )
+        })
+    };
+    let stdout = recv_bounded(stdout_rx)?;
+    let stderr = recv_bounded(stderr_rx)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut reader)
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut buf);
+        drop(reader);
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 /// One bounded `ps -o <field>= -p <pid>` read, trimmed, or `None` if it cannot be read.
@@ -169,8 +302,7 @@ fn parse_named(stdout: &[u8], name: &str, expected_uid: u32) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn lsof_binary() -> Option<&'static Path> {
+pub(crate) fn lsof_binary() -> Option<&'static Path> {
     [Path::new("/usr/sbin/lsof"), Path::new("/usr/bin/lsof")]
         .into_iter()
         .find(|path| path.is_file())
@@ -1104,5 +1236,28 @@ mod tests {
         assert!(!exists(0));
         assert!(!request_exit(0).await);
         assert!(!request_exit(1).await);
+    }
+
+    #[test]
+    fn version_probe_kills_hung_binaries_and_caps_stdout() {
+        let dir = tempdir().unwrap();
+
+        let hung = dir.path().join("hung-cli");
+        fs::write(&hung, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&hung, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        let error = run_version_probe_within(&hung, Duration::from_millis(150), 4096).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let chatty = dir.path().join("chatty-cli");
+        fs::write(&chatty, "#!/bin/sh\nhead -c 65536 /dev/zero | tr '\\0' x\n").unwrap();
+        fs::set_permissions(&chatty, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = run_version_probe_within(&chatty, Duration::from_secs(2), 512).unwrap();
+        assert!(
+            output.stdout.len() <= 513,
+            "stdout capture must stay bounded (got {})",
+            output.stdout.len()
+        );
     }
 }

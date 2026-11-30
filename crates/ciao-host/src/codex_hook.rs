@@ -327,6 +327,8 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
         (
             CodexHookEventFrame::Heartbeat {
                 v: CODEX_HOOK_PROTOCOL_VERSION,
+                unrecognized_event: None,
+                unrecognized_source: None,
                 context_reset: false,
             },
             None,
@@ -364,19 +366,20 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
     } else {
         match event_name {
             "SubagentStart" | "SubagentStop" => return Ok(None),
-            "SessionStart" => (
-                CodexHookEventFrame::Heartbeat {
-                    v: CODEX_HOOK_PROTOCOL_VERSION,
-                    // Spec 025: a resumed, cleared, compacted or forked thread rebuilt its
-                    // context, so the next prompt says where the person is again.
-                    context_reset: session_start_resets_context(
-                        "codex",
-                        object,
-                        &facts.adapter_version,
-                    ),
-                },
-                Some(TurnState::Idle),
-            ),
+            "SessionStart" => {
+                // Spec 025: a resumed, cleared, compacted or forked thread rebuilt its
+                // context, so the next prompt says where the person is again.
+                let (context_reset, unrecognized_source) = session_start_resets_context(object);
+                (
+                    CodexHookEventFrame::Heartbeat {
+                        v: CODEX_HOOK_PROTOCOL_VERSION,
+                        unrecognized_event: None,
+                        unrecognized_source,
+                        context_reset,
+                    },
+                    Some(TurnState::Idle),
+                )
+            }
             "UserPromptSubmit" => {
                 let turn_id = required_string(object, "turn_id")?;
                 let (text, truncation) =
@@ -469,18 +472,22 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                 None,
             ),
             name if IGNORED_HOOK_EVENTS.contains(&name) => return Ok(None),
-            // Accounting only: a dispatch would register and clobber the observed turn.
+            // Forward unrecognized (ungrounded) hook events as a turn-less heartbeat so the daemon
+            // records them in the durable drift ledger (Spec 017 §4.2) without touching the turn.
             _ => {
                 if !crate::codex_adapter::known_hook_event(event_name) {
-                    crate::drift::note(
-                        "codex",
-                        "hook_event",
-                        "unknown_event",
-                        event_name,
-                        Some(&facts.adapter_version),
-                    );
+                    (
+                        CodexHookEventFrame::Heartbeat {
+                            v: CODEX_HOOK_PROTOCOL_VERSION,
+                            unrecognized_event: Some(crate::drift::sanitize_name(event_name)),
+                            unrecognized_source: None,
+                            context_reset: false,
+                        },
+                        None,
+                    )
+                } else {
+                    return Ok(None);
                 }
-                return Ok(None);
             }
         }
     };
@@ -718,6 +725,8 @@ pub(crate) mod tests {
                 mapped.event,
                 CodexHookEventFrame::Heartbeat {
                     v: CODEX_HOOK_PROTOCOL_VERSION,
+                    unrecognized_event: None,
+                    unrecognized_source: None,
                     context_reset: reset,
                 },
                 "{source}"
@@ -733,6 +742,34 @@ pub(crate) mod tests {
                 "{source}"
             );
         }
+
+        // An unknown SessionStart source resets context and forwards its sanitized name to the
+        // daemon's drift ledger.
+        let mut unknown = common("SessionStart");
+        unknown["source"] = json!("CodexHookUnknownSource");
+        let mapped = map_hook_input(&unknown, &facts()).unwrap().unwrap();
+        assert_eq!(
+            mapped.event,
+            CodexHookEventFrame::Heartbeat {
+                v: CODEX_HOOK_PROTOCOL_VERSION,
+                unrecognized_event: None,
+                unrecognized_source: Some("CodexHookUnknownSource".into()),
+                context_reset: true,
+            }
+        );
+        use crate::agent_adapter::{AttachedAgentAdapter, NormalizedAdapterEvent};
+        assert_eq!(
+            crate::codex_adapter::CodexAttachedAdapter
+                .decode_event(&serde_json::to_vec(&mapped.event).unwrap())
+                .unwrap(),
+            NormalizedAdapterEvent::ContextReset
+        );
+        let ledger = crate::drift::snapshot();
+        assert!(ledger.vendors["codex"].signatures.iter().any(|sig| {
+            sig.surface == "session_start"
+                && sig.kind == "unknown_source"
+                && sig.name == "CodexHookUnknownSource"
+        }));
     }
 
     #[test]
@@ -849,6 +886,7 @@ pub(crate) mod tests {
 
     // Called once by the conformance rehearsal; fixtures stay at the vendor boundary.
     pub(crate) fn rehearse_hook_novelty() {
+        use crate::agent_adapter::{AttachedAgentAdapter, NormalizedAdapterEvent};
         for event in ["ScopeConformanceFutureHook", "not a vocabulary token\n"] {
             let name = crate::drift::sanitize_name(event);
             let count = || {
@@ -859,7 +897,24 @@ pub(crate) mod tests {
                     .sum::<u64>()
             };
             let before = count();
-            assert!(map_hook_input(&common(event), &facts()).unwrap().is_none());
+            let dispatch = map_hook_input(&common(event), &facts()).unwrap().unwrap();
+            assert_eq!(dispatch.turn, None);
+            assert_eq!(
+                dispatch.event,
+                CodexHookEventFrame::Heartbeat {
+                    v: CODEX_HOOK_PROTOCOL_VERSION,
+                    unrecognized_event: Some(name.clone()),
+                    unrecognized_source: None,
+                    context_reset: false,
+                }
+            );
+            // The hook subprocess does not write to the daemon ledger directly; decoding in the
+            // daemon adapter records the sanitized signature.
+            assert_eq!(count(), before);
+            let decoded = crate::codex_adapter::CodexAttachedAdapter
+                .decode_event(&serde_json::to_vec(&dispatch.event).unwrap())
+                .unwrap();
+            assert_eq!(decoded, NormalizedAdapterEvent::Heartbeat);
             assert_eq!(count(), before + 1, "exactly one sanitized note for {name}");
         }
 
@@ -1043,21 +1098,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_event_that_cannot_name_the_turn_is_dropped_rather_than_clobbering_it() {
-        // A registration overwrites the session's turn, so a compaction event sent as a
-        // heartbeat would reset a running turn to whatever this hook happened to guess.
-        for event in [
-            "PreCompact",
-            "PostCompact",
-            "SubagentStart",
-            "SubagentStop",
-            "SomethingCodexAddedLater",
-        ] {
+    fn an_event_that_cannot_name_the_turn_never_clobbers_it() {
+        // Deliberately ignored grounded events are dropped; unrecognized events ride a turn-less
+        // heartbeat so the daemon tallies drift without changing the observed turn.
+        for event in ["PreCompact", "PostCompact", "SubagentStart", "SubagentStop"] {
             assert!(
                 map_hook_input(&common(event), &facts()).unwrap().is_none(),
                 "{event} should not be forwarded"
             );
         }
+        let novel = map_hook_input(&common("SomethingCodexAddedLater"), &facts())
+            .unwrap()
+            .unwrap();
+        assert_eq!(novel.turn, None);
+        assert_eq!(
+            novel.event,
+            CodexHookEventFrame::Heartbeat {
+                v: CODEX_HOOK_PROTOCOL_VERSION,
+                unrecognized_event: Some("SomethingCodexAddedLater".into()),
+                unrecognized_source: None,
+                context_reset: false,
+            }
+        );
     }
 
     #[test]

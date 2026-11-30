@@ -9,16 +9,17 @@
 //! fires). On either signal Ciao yields, because the person is at the terminal (ADR 006 §4).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Mutex,
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use tokio::{process::Command, sync::mpsc, time};
+use tokio::{sync::mpsc, time};
 
 use crate::{
     agent_protocol::{
@@ -116,23 +117,31 @@ async fn is_own_process(pid: u32, own_child: Option<u32>) -> bool {
     }
 }
 
+const ROLLOUT_LSOF_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_LSOF_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_RUNTIME_EVIDENCE_BYTES: u64 = 16 * 1024;
+const MAX_TRACKED_REVISIONS: usize = 4096;
+
 /// PIDs of live processes holding `rollout` open, from the kernel via lsof.
 ///
 /// lsof exits nonzero for "nobody holds it", which is an answer here, not an error. A failure
-/// to *ask* — lsof missing or unspawnable — is an error, and adoption fails closed on it:
-/// writing to a thread whose ownership cannot be proven is the one mistake this module exists
-/// to prevent.
+/// to *ask* — lsof missing, timed out, truncated, or unspawnable — is an error, and adoption
+/// fails closed on it: writing to a thread whose ownership cannot be proven is the one mistake
+/// this module exists to prevent.
 pub(crate) async fn rollout_holders(rollout: &Path) -> Result<Vec<u32>> {
-    let output = Command::new("lsof")
-        .arg("-t")
-        .arg("--")
-        .arg(rollout)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .context("ask the kernel who holds the rollout (lsof)")?;
+    let lsof = crate::process::lsof_binary()
+        .ok_or_else(|| anyhow!("ask the kernel who holds the rollout (lsof unavailable)"))?;
+    let output = crate::process::run_bounded_inheriting(
+        lsof,
+        &[OsStr::new("-t"), OsStr::new("--"), rollout.as_os_str()],
+        ROLLOUT_LSOF_TIMEOUT,
+        MAX_LSOF_STDOUT_BYTES,
+    )
+    .await
+    .context("ask the kernel who holds the rollout (lsof)")?;
+    if output.stdout_truncated {
+        bail!("lsof output exceeded bound while inspecting rollout holders");
+    }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.trim().parse().ok())
@@ -149,12 +158,20 @@ pub(crate) fn runtime_file(paths: &crate::storage::CiaoPaths) -> PathBuf {
 }
 
 /// The binary a previous registration proved, read off disk. A missing, unreadable, malformed,
-/// or relative record reads as no evidence at all; whether the path still names this user's
-/// regular file is the reader's check, made at use.
+/// insecure, oversized, or relative record reads as no evidence at all; whether the path still
+/// names this user's regular file is the reader's check, made at use.
 pub(crate) fn recorded_binary_evidence(runtime_file: &std::path::Path) -> Option<PathBuf> {
-    std::fs::read(runtime_file)
+    crate::storage::validate_private_file(runtime_file).ok()?;
+    let file = std::fs::File::open(runtime_file).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RUNTIME_EVIDENCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_EVIDENCE_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&bytes)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|value| value["binary"].as_str().map(PathBuf::from))
         .filter(|path| path.is_absolute())
 }
@@ -383,11 +400,11 @@ impl AdoptionRegistry {
             *recorded = Some(binary.clone());
         }
         if let Some(file) = &self.runtime_file {
-            let payload = serde_json::json!({"binary": binary});
-            let temporary = file.with_extension("json.tmp");
-            let written = std::fs::write(&temporary, payload.to_string())
-                .and_then(|()| std::fs::rename(&temporary, file));
-            if let Err(error) = written {
+            if let Some(parent) = file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let payload = serde_json::json!({"binary": binary}).to_string();
+            if let Err(error) = crate::storage::atomic_write_private(file, payload.as_bytes()) {
                 tracing::debug!(target: "codex_adopted", %error, "persisting binary evidence failed");
             }
         }
@@ -1219,15 +1236,44 @@ struct TurnTracking {
     vendor_turn_id: Option<String>,
     /// Monotonic revision per source entry, for streamed assistant text and tool updates.
     revisions: HashMap<String, u64>,
+    revision_order: VecDeque<String>,
     /// Pending approvals: interaction ID → (vendor request id, decisions offered).
     approvals: HashMap<String, (Value, Vec<String>)>,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn run_adopted(mut runtime: AdoptedRuntime) {
     let session = runtime.registered.session_id.clone();
     let mut tracking = TurnTracking::default();
-    let mut watch = time::interval(DESCRIPTOR_WATCH_INTERVAL);
-    watch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    // Run the periodic `lsof` + 750ms confirmation check off the hot select loop so live deltas,
+    // approvals, and commands never stall behind descriptor polling.
+    let (foreign_tx, mut foreign_rx) = mpsc::channel::<()>(1);
+    let watcher_rollout = runtime.rollout.clone();
+    let watcher_pid = runtime.connection.pid();
+    let _foreign_watcher = AbortOnDrop(tokio::spawn(async move {
+        let mut watch = time::interval(DESCRIPTOR_WATCH_INTERVAL);
+        watch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        watch.tick().await;
+        loop {
+            watch.tick().await;
+            // Filtered and confirmed: our own child appends transiently, and only a
+            // sustained holder outside its tree is a terminal. A probe that cannot
+            // answer is retried; releasing on a transient failure would drop a healthy
+            // hold.
+            if foreign_rollout_holder(&watcher_rollout, watcher_pid).await {
+                let _ = foreign_tx.send(()).await;
+                break;
+            }
+        }
+    }));
+    let mut watch_open = true;
     // Set once a release was requested while a turn is streaming: the turn may finish inside
     // the cap (§5 grace completion), after which the release goes through.
     let mut deferred_release: Option<(ReleaseReason, time::Instant)> = None;
@@ -1236,7 +1282,7 @@ async fn run_adopted(mut runtime: AdoptedRuntime) {
         if let Some((reason, since)) = deferred_release {
             let no_turn = tracking.vendor_turn_id.is_none();
             let blocked = !tracking.approvals.is_empty();
-            if no_turn || blocked || since.elapsed() > GRACE_COMPLETION_CAP {
+            if no_turn || blocked || since.elapsed() >= GRACE_COMPLETION_CAP {
                 // A waiting approval cannot complete on its own — nobody is left to answer
                 // it — so it is interrupted rather than waited for.
                 if blocked && let Some(turn) = tracking.vendor_turn_id.clone() {
@@ -1282,15 +1328,15 @@ async fn run_adopted(mut runtime: AdoptedRuntime) {
                     _ => break requested,
                 }
             },
-            _ = watch.tick() => {
-                // Filtered and confirmed: our own child appends transiently, and only a
-                // sustained holder outside its tree is a terminal. A probe that cannot
-                // answer is retried; releasing on a transient failure would drop a healthy
-                // hold.
-                if foreign_rollout_holder(&runtime.rollout, runtime.connection.pid()).await {
-                    break ReleaseReason::ForeignTerminal;
-                }
+            foreign = foreign_rx.recv(), if watch_open => match foreign {
+                Some(()) => break ReleaseReason::ForeignTerminal,
+                None => watch_open = false,
             },
+            _ = async {
+                if let Some((_, since)) = deferred_release {
+                    time::sleep(GRACE_COMPLETION_CAP.saturating_sub(since.elapsed())).await;
+                }
+            }, if deferred_release.is_some() => {},
         }
     };
     release(runtime, tracking, reason).await;
@@ -1526,9 +1572,20 @@ async fn on_notification(
 
 impl TurnTracking {
     fn next_revision(&mut self, source_id: &str) -> u64 {
-        let revision = self.revisions.entry(source_id.to_owned()).or_insert(0);
-        *revision += 1;
-        *revision
+        if let Some(revision) = self.revisions.get_mut(source_id) {
+            *revision = revision.saturating_add(1);
+            return *revision;
+        }
+        while self.revisions.len() >= MAX_TRACKED_REVISIONS {
+            let Some(evicted) = self.revision_order.pop_front() else {
+                break;
+            };
+            self.revisions.remove(&evicted);
+        }
+        let key = source_id.to_owned();
+        self.revision_order.push_back(key.clone());
+        self.revisions.insert(key, 1);
+        1
     }
 }
 
@@ -2959,5 +3016,64 @@ mod tests {
         .unwrap();
         assert_eq!(started.source_id, completed.source_id);
         assert!(completed.source_revision > started.source_revision);
+    }
+
+    #[test]
+    fn turn_tracking_revisions_are_bounded() {
+        let mut tracking = TurnTracking::default();
+        for i in 0..(MAX_TRACKED_REVISIONS + 32) {
+            assert_eq!(tracking.next_revision(&format!("item-{i}")), 1);
+        }
+        assert_eq!(tracking.revisions.len(), MAX_TRACKED_REVISIONS);
+        assert_eq!(tracking.revision_order.len(), MAX_TRACKED_REVISIONS);
+        assert!(!tracking.revisions.contains_key("item-0"));
+        assert!(
+            tracking
+                .revisions
+                .contains_key(&format!("item-{}", MAX_TRACKED_REVISIONS + 31))
+        );
+        assert_eq!(
+            tracking.next_revision(&format!("item-{}", MAX_TRACKED_REVISIONS + 31)),
+            2
+        );
+    }
+
+    #[test]
+    fn recorded_binary_evidence_requires_private_bounded_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("codex-runtime.json");
+        let binary = temp.path().join("codex");
+        std::fs::write(&binary, b"").unwrap();
+
+        let registry = AdoptionRegistry::load(file.clone());
+        registry.record_binary_evidence(binary.clone());
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(recorded_binary_evidence(&file), Some(binary.clone()));
+
+        // Group/world readable files are rejected.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(recorded_binary_evidence(&file), None);
+
+        // Symlinks are rejected.
+        let target = temp.path().join("real-runtime.json");
+        crate::storage::atomic_write_private(
+            &target,
+            json!({"binary": binary}).to_string().as_bytes(),
+        )
+        .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert_eq!(recorded_binary_evidence(&file), None);
+
+        // Oversized files are rejected.
+        std::fs::remove_file(&file).unwrap();
+        let oversized = vec![b' '; (MAX_RUNTIME_EVIDENCE_BYTES + 16) as usize];
+        crate::storage::atomic_write_private(&file, &oversized).unwrap();
+        assert_eq!(recorded_binary_evidence(&file), None);
     }
 }

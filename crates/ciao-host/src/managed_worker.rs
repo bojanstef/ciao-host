@@ -7,6 +7,8 @@
 //! Credentials, prompts, and vendor payloads never pass through this module.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -56,20 +58,72 @@ pub(crate) struct RecordedRuntime {
     pub(crate) path: String,
 }
 
-/// Digest verification reads and hashes a ~257 MB binary, which is far too slow
-/// to repeat on every start. The result is memoized against the file's identity,
-/// so a changed or replaced binary is always re-verified.
-static VERIFIED_BINARIES: Mutex<Option<(PathBuf, u64, i64, String)>> = Mutex::new(None);
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const FOREIGN_OWNER_PS_TIMEOUT: Duration = Duration::from_secs(3);
+const FOREIGN_OWNER_PS_CAP: usize = 2 * 1024 * 1024;
 
-fn binary_identity(path: &Path) -> Option<(u64, i64)> {
-    let metadata = std::fs::metadata(path).ok()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryIdentity {
+    path: PathBuf,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedBinaryEntry {
+    identity: BinaryIdentity,
+    digest: String,
+}
+
+/// Digest verification streams a ~257 MB binary in 64 KiB chunks and memoizes the verdict against
+/// `(path, len, mtime, dev, ino)` behind a single-flight verification gate so concurrent callers
+/// never hash the binary redundantly.
+static VERIFIED_BINARIES: Mutex<Option<VerifiedBinaryEntry>> = Mutex::new(None);
+static VERIFY_SINGLE_FLIGHT: Mutex<()> = Mutex::new(());
+
+fn binary_identity_from_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Option<BinaryIdentity> {
     let modified = metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_secs() as i64)
-        .unwrap_or(0);
-    Some((metadata.len(), modified))
+        .ok()?;
+    Some(BinaryIdentity {
+        path: path.to_owned(),
+        len: metadata.len(),
+        mtime_secs: modified.as_secs() as i64,
+        mtime_nanos: modified.subsec_nanos(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+fn binary_identity(path: &Path) -> Option<BinaryIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    binary_identity_from_metadata(path, &metadata)
+}
+
+fn sha256_file_streaming(path: &Path) -> std::io::Result<(String, Option<BinaryIdentity>)> {
+    let mut file = std::fs::File::open(path)?;
+    let identity = file
+        .metadata()
+        .ok()
+        .and_then(|meta| binary_identity_from_metadata(path, &meta));
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0_u8; HASH_CHUNK_BYTES];
+    loop {
+        let count = file.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&chunk[..count]);
+    }
+    Ok((hex(&hasher.finalize()), identity))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -99,6 +153,19 @@ impl RuntimeIssue {
 }
 
 impl ManagedRuntime {
+    /// Resolves and verifies the managed runtime on Tokio's blocking pool so a cold ~257 MB
+    /// digest check never parks an async runtime worker thread.
+    pub(crate) async fn resolve_async(
+        sdk_prefix: &Path,
+        worker_entrypoint: &Path,
+    ) -> Result<Self, RuntimeIssue> {
+        let sdk_prefix = sdk_prefix.to_owned();
+        let worker_entrypoint = worker_entrypoint.to_owned();
+        tokio::task::spawn_blocking(move || Self::resolve(&sdk_prefix, &worker_entrypoint))
+            .await
+            .map_err(|_| RuntimeIssue::Worker)?
+    }
+
     /// Resolves the Ciao-owned SDK prefix and verifies the pinned pair by
     /// digest. Any mismatch refuses categorically rather than running an
     /// unverified binary.
@@ -146,24 +213,30 @@ impl ManagedRuntime {
             .map(|entry| entry.checksum.clone())
             .ok_or(RuntimeIssue::Sdk)?;
         let identity = binary_identity(&cli_path).ok_or(RuntimeIssue::Executable)?;
-        let cached = {
-            let guard = VERIFIED_BINARIES.lock();
-            guard
+        let is_cached = |identity: &BinaryIdentity| {
+            VERIFIED_BINARIES
+                .lock()
                 .as_ref()
-                .is_some_and(|(path, size, modified, digest)| {
-                    path == &cli_path
-                        && *size == identity.0
-                        && *modified == identity.1
-                        && digest == &expected
-                })
+                .is_some_and(|entry| entry.identity == *identity && entry.digest == expected)
         };
-        if !cached {
-            let bytes = std::fs::read(&cli_path).map_err(|_| RuntimeIssue::Executable)?;
-            if hex(&Sha256::digest(&bytes)) != expected {
-                return Err(RuntimeIssue::UnsupportedVersion);
+        if !is_cached(&identity) {
+            let _gate = VERIFY_SINGLE_FLIGHT.lock();
+            // Re-check after acquiring the single-flight gate so concurrent cold callers share
+            // the first thread's verification instead of hashing ~257 MB redundantly.
+            let fresh_identity = binary_identity(&cli_path).ok_or(RuntimeIssue::Executable)?;
+            if !is_cached(&fresh_identity) {
+                let (actual, opened_identity) =
+                    sha256_file_streaming(&cli_path).map_err(|_| RuntimeIssue::Executable)?;
+                if actual != expected {
+                    return Err(RuntimeIssue::UnsupportedVersion);
+                }
+                if let Some(opened_identity) = opened_identity {
+                    *VERIFIED_BINARIES.lock() = Some(VerifiedBinaryEntry {
+                        identity: opened_identity,
+                        digest: expected.clone(),
+                    });
+                }
             }
-            *VERIFIED_BINARIES.lock() =
-                Some((cli_path.clone(), identity.0, identity.1, expected.clone()));
         }
         // Interpreter and PATH are recorded at install time; without them the
         // runtime is unusable rather than silently falling back to a lookup
@@ -435,16 +508,28 @@ pub(crate) async fn foreign_owner_evidence(vendor_session_id: &str, ignoring: Op
     if vendor_session_id.is_empty() {
         return false;
     }
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-axww", "-o", "pid=,command="])
-        .output()
-        .await
+    let Some(ps) = crate::process::ps_binary() else {
+        return false;
+    };
+    let args = [
+        std::ffi::OsStr::new("-axww"),
+        std::ffi::OsStr::new("-o"),
+        std::ffi::OsStr::new("pid=,command="),
+    ];
+    let Ok(output) = crate::process::run_bounded_inheriting(
+        ps,
+        &args,
+        FOREIGN_OWNER_PS_TIMEOUT,
+        FOREIGN_OWNER_PS_CAP,
+    )
+    .await
     else {
         return false;
     };
-    let Ok(listing) = String::from_utf8(output.stdout) else {
+    if !output.status_success {
         return false;
-    };
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
     has_foreign_owner(&listing, vendor_session_id, ignoring)
 }
 
@@ -798,5 +883,21 @@ mod tests {
         // can no longer bind.
         assert!(table.reap().is_empty());
         assert!(!table.consume_token("session-a", &token));
+    }
+
+    #[test]
+    fn streaming_sha256_matches_whole_file_digest_across_multiple_chunks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("multi-chunk.bin");
+        // Larger than 2 × 64 KiB chunks with non-repeating bytes.
+        let payload: Vec<u8> = (0..(HASH_CHUNK_BYTES * 2 + 1234))
+            .map(|i| ((i.wrapping_mul(31)) ^ (i >> 7)) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+        let (streamed, identity) = sha256_file_streaming(&path).unwrap();
+        assert_eq!(streamed, hex(&Sha256::digest(&payload)));
+        let id = identity.unwrap();
+        assert_eq!(id.len, payload.len() as u64);
+        assert_eq!(id.ino, std::fs::metadata(&path).unwrap().ino());
     }
 }

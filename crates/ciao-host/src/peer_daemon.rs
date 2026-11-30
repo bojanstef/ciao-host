@@ -407,6 +407,106 @@ async fn answer(
     let _ = timeout(Duration::from_secs(5), send.stopped()).await;
 }
 
+/// Ensures a cancelled or timed-out `Action::Start` releases its in-flight `worker_limit` slot
+/// and marks its uncommitted `StartRecord` terminally failed so a 75s `DEADLINE` cancellation can
+/// never permanently wedge `MAX_LIVE`.
+struct InFlightStartGuard {
+    state: Arc<RuntimeState>,
+    grant_id: String,
+    request_id: String,
+    command_id: String,
+    committed: bool,
+}
+
+impl InFlightStartGuard {
+    fn new(
+        state: Arc<RuntimeState>,
+        grant_id: String,
+        request_id: String,
+        command_id: String,
+    ) -> Self {
+        state.peers.begin_start(&grant_id, &request_id);
+        Self {
+            state,
+            grant_id,
+            request_id,
+            command_id,
+            committed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for InFlightStartGuard {
+    fn drop(&mut self) {
+        self.state
+            .peers
+            .finish_start(&self.grant_id, &self.request_id);
+        if self.committed {
+            return;
+        }
+        let failed = LifecycleOutcome {
+            v: agent_protocol::AGENT_PROTOCOL_VERSION,
+            command_id: self.command_id.clone(),
+            state: "refused".into(),
+            session_id: None,
+            process_generation: None,
+            reason_code: Some("start_interrupted".into()),
+            deduplicated: None,
+            resume_command: None,
+        };
+        let _ = self.state.peers.change(|store| {
+            if let Some(record) = store
+                .starts
+                .iter_mut()
+                .find(|r| r.grant_id == self.grant_id && r.request_id == self.request_id)
+                && record.outcome.is_none()
+            {
+                record.outcome = Some(failed);
+            }
+            Ok(())
+        });
+    }
+}
+
+async fn stop_revoked_spawn(
+    state: &RuntimeState,
+    agent: PeerAgent,
+    command_id: &str,
+    outcome: &LifecycleOutcome,
+) {
+    if outcome.state != "accepted" {
+        return;
+    }
+    let Some(session_id) = outcome.session_id.as_deref() else {
+        return;
+    };
+    match agent {
+        PeerAgent::Claude => {
+            let stop_id = format!("{command_id}.revoked");
+            let _ = state
+                .managed_sessions
+                .managed_stop(
+                    session_id,
+                    outcome.process_generation.unwrap_or(1),
+                    &stop_id,
+                )
+                .await;
+        }
+        PeerAgent::Codex => {
+            if let Some(worker) = state.codex_adoptions.peer_worker(session_id) {
+                let _ = worker
+                    .send(crate::codex_adopted::ReleaseReason::PeerStop)
+                    .await;
+                worker.closed().await;
+            }
+        }
+    }
+}
+
 async fn execute(
     id: EndpointId,
     request: Request,
@@ -421,7 +521,7 @@ async fn execute(
     } else {
         None
     };
-    let _effects = state.peers.effects.lock().await;
+    let effects = state.peers.effects.lock().await;
     let grant = state
         .peers
         .incoming(id, Some(&request.grant_id))
@@ -461,6 +561,9 @@ async fn execute(
                     .map(|o| json!(o))
                     .ok_or("outcome_unknown");
             }
+            // Count only active starts from this daemon boot against `MAX_LIVE`; persisted
+            // `outcome: None` records from a crashed earlier boot still fence replay above
+            // without permanently wedging `worker_limit`.
             let live = state
                 .managed_sessions
                 .summaries()
@@ -473,11 +576,7 @@ async fn execute(
                     .iter()
                     .filter(|id| state.peers.launched(&grant, id))
                     .count()
-                + store
-                    .starts
-                    .iter()
-                    .filter(|r| r.grant_id == grant.grant_id && r.outcome.is_none())
-                    .count();
+                + state.peers.in_flight_start_count(&grant.grant_id);
             if live >= peers::MAX_LIVE {
                 return Err("worker_limit");
             }
@@ -496,6 +595,16 @@ async fn execute(
                 Ok(())
             })?;
             let command_id = peers::command_id(&grant.grant_id, &format!("start/{request_id}"));
+            let mut in_flight = InFlightStartGuard::new(
+                state.clone(),
+                grant.grant_id.clone(),
+                request_id.clone(),
+                command_id.clone(),
+            );
+            // Release the global effects lock before the 10–75s worker spawn so admin actions,
+            // revocations, watches, and unrelated peers are never stalled behind a launch.
+            drop(effects);
+
             let outcome = match agent {
                 PeerAgent::Claude => {
                     state
@@ -529,18 +638,36 @@ async fn execute(
                     codex_outcome(&command_id, session)
                 }
             };
-            state
-                .peers
-                .change(|s| {
-                    let record = s
-                        .starts
-                        .iter_mut()
-                        .find(|r| r.grant_id == grant.grant_id && r.request_id == request_id)
-                        .ok_or("outcome_unknown")?;
-                    record.outcome = Some(outcome.clone());
-                    Ok(())
-                })
-                .map_err(|_| "outcome_unknown")?;
+
+            let commit_result = {
+                let _effects = state.peers.effects.lock().await;
+                if state.peers.incoming(id, Some(&grant.grant_id)).is_none() {
+                    Err("authorization_denied")
+                } else {
+                    state
+                        .peers
+                        .change(|s| {
+                            let record = s
+                                .starts
+                                .iter_mut()
+                                .find(|r| {
+                                    r.grant_id == grant.grant_id && r.request_id == request_id
+                                })
+                                .ok_or("outcome_unknown")?;
+                            record.outcome = Some(outcome.clone());
+                            Ok(())
+                        })
+                        .map_err(|_| "outcome_unknown")
+                }
+            };
+            in_flight.disarm();
+            drop(in_flight);
+            if let Err(err) = commit_result {
+                if err == "authorization_denied" {
+                    stop_revoked_spawn(state, agent, &command_id, &outcome).await;
+                }
+                return Err(err);
+            }
             Ok(json!(outcome))
         }
         Action::Snapshot { session_id } => {
@@ -566,6 +693,7 @@ async fn execute(
                 return Err("session_unavailable");
             }
             command.command_id = peers::command_id(&grant.grant_id, &command.command_id);
+            drop(effects);
             // This is automation, not evidence that the person is using the phone (Spec 025).
             Ok(json!(
                 state.agent_sessions.submit_peer_command(command).await
@@ -579,10 +707,16 @@ async fn execute(
                 .peers
                 .owned_start(&grant, &session_id)
                 .ok_or("authorization_denied")?;
-            if let Some(worker) = state.codex_adoptions.peer_worker(&session_id) {
+            let worker = if let Some(worker) = state.codex_adoptions.peer_worker(&session_id) {
                 if start.stop_request.as_deref() != Some(&request_id) {
                     return Err("session_unavailable");
                 }
+                Some(worker)
+            } else {
+                None
+            };
+            drop(effects);
+            if let Some(worker) = worker {
                 worker.closed().await;
             }
             let generation = start.outcome.as_ref().and_then(|o| o.process_generation);
@@ -605,20 +739,27 @@ async fn execute(
             let command_id = peers::command_id(&grant.grant_id, &format!("stop/{request_id}"));
             let outcome = match start.agent {
                 PeerAgent::Claude => {
+                    drop(effects);
                     state
                         .managed_sessions
                         .managed_stop(&session_id, expected_generation, &command_id)
                         .await
                 }
                 PeerAgent::Codex => {
-                    let result = stop_native_codex(
+                    let plan = begin_stop_native_codex(
                         state,
                         &start,
                         &session_id,
                         &request_id,
                         expected_generation,
-                    )
-                    .await;
+                    );
+                    drop(effects);
+                    let result = match plan {
+                        Ok(plan) => {
+                            finish_stop_native_codex(plan, &session_id, expected_generation).await
+                        }
+                        Err(err) => Err(err),
+                    };
                     codex_outcome(&command_id, result)
                 }
             };
@@ -721,13 +862,18 @@ async fn watch(
     }
 }
 
-async fn stop_native_codex(
+enum CodexStopPlan {
+    WaitExisting(Option<tokio::sync::mpsc::Sender<crate::codex_adopted::ReleaseReason>>),
+    JoinSpawned(tokio::task::JoinHandle<()>),
+}
+
+fn begin_stop_native_codex(
     state: &RuntimeState,
     start: &StartRecord,
     session: &str,
     request_id: &str,
     generation: u64,
-) -> Result<(String, u64), &'static str> {
+) -> Result<CodexStopPlan, &'static str> {
     if !start.includes_generation(generation) {
         return Err("stale_generation");
     }
@@ -736,9 +882,7 @@ async fn stop_native_codex(
         if previous != request_id {
             return Err("session_stopped");
         }
-        if let Some(worker) = worker {
-            worker.closed().await;
-        }
+        Ok(CodexStopPlan::WaitExisting(worker))
     } else {
         let worker = worker.ok_or("session_unavailable")?;
         state.peers.change(|store| {
@@ -751,14 +895,25 @@ async fn stop_native_codex(
             Ok(())
         })?;
         // Once durably requested, a stop must finish even if this peer loses its connection.
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
             let _ = worker
                 .send(crate::codex_adopted::ReleaseReason::PeerStop)
                 .await;
             worker.closed().await;
-        })
-        .await
-        .map_err(|_| "outcome_unknown")?;
+        });
+        Ok(CodexStopPlan::JoinSpawned(join))
+    }
+}
+
+async fn finish_stop_native_codex(
+    plan: CodexStopPlan,
+    session: &str,
+    generation: u64,
+) -> Result<(String, u64), &'static str> {
+    match plan {
+        CodexStopPlan::WaitExisting(Some(worker)) => worker.closed().await,
+        CodexStopPlan::WaitExisting(None) => {}
+        CodexStopPlan::JoinSpawned(join) => join.await.map_err(|_| "outcome_unknown")?,
     }
     Ok((session.into(), generation))
 }
@@ -2505,7 +2660,11 @@ for line in sys.stdin:
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let evidence = crate::codex_adopted::runtime_file(paths);
         fs::create_dir_all(evidence.parent().unwrap()).unwrap();
-        fs::write(evidence, json!({"binary":binary}).to_string()).unwrap();
+        crate::storage::atomic_write_private(
+            &evidence,
+            json!({"binary": binary}).to_string().as_bytes(),
+        )
+        .unwrap();
     }
 
     #[tokio::test]
@@ -3635,5 +3794,274 @@ for line in sys.stdin:
                 result
             )) <= crate::ipc::MAX_IPC_LINE
         );
+    }
+
+    #[tokio::test]
+    async fn persisted_interrupted_starts_from_earlier_boot_do_not_wedge_worker_limit() {
+        let (temp, state, source, ids, grant) = fixture().await;
+        // Fill the persisted starts table with MAX_LIVE interrupted starts from a crashed daemon.
+        state
+            .peers
+            .change(|s| {
+                for index in 0..peers::MAX_LIVE {
+                    s.starts.push(StartRecord {
+                        agent: PeerAgent::Claude,
+                        stop_request: None,
+                        grant_id: grant.clone(),
+                        request_id: format!("crashed-{index}"),
+                        workspace_id: ids[0].clone(),
+                        outcome: None,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+        let restarted = super::super::tests::test_state(
+            state.host_endpoint_id,
+            &temp.path().join("paired.json"),
+        );
+        // Replaying an old crashed request_id still refuses relaunch with outcome_unknown.
+        assert_eq!(
+            execute(
+                source,
+                req(
+                    &grant,
+                    Action::Start {
+                        agent: PeerAgent::Claude,
+                        request_id: "crashed-0".into(),
+                        workspace_id: ids[0].clone(),
+                    },
+                ),
+                &restarted,
+            )
+            .await
+            .unwrap_err(),
+            "outcome_unknown"
+        );
+        // Fresh starts after restart are NOT wedged by crashed-boot StartRecord { outcome: None }.
+        for index in 0..peers::MAX_LIVE {
+            let reply = execute(
+                source,
+                req(
+                    &grant,
+                    Action::Start {
+                        agent: PeerAgent::Claude,
+                        request_id: format!("fresh-{index}"),
+                        workspace_id: ids[0].clone(),
+                    },
+                ),
+                &restarted,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["state"], "accepted");
+        }
+        // Only genuinely live workers enforce MAX_LIVE.
+        assert_eq!(
+            execute(
+                source,
+                req(
+                    &grant,
+                    Action::Start {
+                        agent: PeerAgent::Claude,
+                        request_id: "over-limit".into(),
+                        workspace_id: ids[0].clone(),
+                    },
+                ),
+                &restarted,
+            )
+            .await
+            .unwrap_err(),
+            "worker_limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_in_flight_start_marks_record_failed_and_releases_worker_limit() {
+        let (_temp, state, source, ids, grant) = fixture().await;
+        let request_id = "timed-out-start".to_owned();
+        let command_id = peers::command_id(&grant, &format!("start/{request_id}"));
+        state
+            .peers
+            .change(|s| {
+                s.starts.push(StartRecord {
+                    agent: PeerAgent::Claude,
+                    stop_request: None,
+                    grant_id: grant.clone(),
+                    request_id: request_id.clone(),
+                    workspace_id: ids[0].clone(),
+                    outcome: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        {
+            let _guard = InFlightStartGuard::new(
+                state.clone(),
+                grant.clone(),
+                request_id.clone(),
+                command_id.clone(),
+            );
+            assert_eq!(state.peers.in_flight_start_count(&grant), 1);
+            // Drop without disarming, simulating DEADLINE cancellation of execute().
+        }
+        assert_eq!(state.peers.in_flight_start_count(&grant), 0);
+        let stored = state.peers.snapshot();
+        let record = stored
+            .starts
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .unwrap();
+        let outcome = record.outcome.as_ref().expect("marked terminally failed");
+        assert_eq!(outcome.state, "refused");
+        assert_eq!(outcome.reason_code.as_deref(), Some("start_interrupted"));
+        // Replaying the timed-out request returns the refused outcome and never relaunches.
+        let replay = execute(
+            source,
+            req(
+                &grant,
+                Action::Start {
+                    agent: PeerAgent::Claude,
+                    request_id,
+                    workspace_id: ids[0].clone(),
+                },
+            ),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay["state"], "refused");
+        assert_eq!(state.managed_sessions.live_count(), 0);
+        // Full MAX_LIVE budget remains available.
+        for index in 0..peers::MAX_LIVE {
+            let reply = execute(
+                source,
+                req(
+                    &grant,
+                    Action::Start {
+                        agent: PeerAgent::Claude,
+                        request_id: format!("after-cancel-{index}"),
+                        workspace_id: ids[0].clone(),
+                    },
+                ),
+                &state,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["state"], "accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_peer_start_does_not_block_admin_revoke_or_unrelated_peer() {
+        let (temp, state, source, ids, grant) = fixture().await;
+        // Add an unrelated second peer grant on the same destination.
+        let other = iroh::SecretKey::generate().public();
+        let other_grant = admin(
+            Admin::Grant {
+                peer: Descriptor {
+                    endpoint_id: other.to_string(),
+                    name: "Other".into(),
+                },
+                scope: GrantScope::Selected(vec![ids[0].clone()]),
+            },
+            None,
+            &state,
+        )
+        .await
+        .unwrap()["grant_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Install a Codex shim that answers `--version` cleanly and stalls on app-server launch
+        // until a release file appears.
+        let release_gate = temp.path().join("release-codex-start");
+        let started_marker = temp.path().join("codex-start-entered");
+        let binary = temp.path().join("slow-codex");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"codex-cli {}\"\n  exit 0\nfi\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nexit 1\n",
+            crate::codex_adapter::PINNED_CODEX_VERSION,
+            started_marker.display(),
+            release_gate.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let evidence = crate::codex_adopted::runtime_file(&state.paths);
+        std::fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+        crate::storage::atomic_write_private(
+            &evidence,
+            json!({"binary": binary}).to_string().as_bytes(),
+        )
+        .unwrap();
+        state.codex_adoptions.record_binary_evidence(binary);
+
+        let start_state = state.clone();
+        let start_grant = grant.clone();
+        let start_workspace = ids[0].clone();
+        let start_task = tokio::spawn(async move {
+            execute(
+                source,
+                req(
+                    &start_grant,
+                    Action::Start {
+                        agent: PeerAgent::Codex,
+                        request_id: "slow-codex-start".into(),
+                        workspace_id: start_workspace,
+                    },
+                ),
+                &start_state,
+            )
+            .await
+        });
+        // Wait until the slow Codex start has entered the spawned process.
+        until(|| started_marker.exists()).await;
+
+        // While slow start is running, unrelated peer Workspaces and Admin::Describe/Revoke
+        // must complete promptly without waiting on the slow spawn.
+        let unrelated = timeout(
+            Duration::from_secs(2),
+            execute(other, req(&other_grant, Action::Workspaces {}), &state),
+        )
+        .await
+        .expect("unrelated peer must not block on another peer's slow start")
+        .unwrap();
+        assert_eq!(unrelated["workspaces"].as_array().unwrap().len(), 1);
+
+        let described = timeout(
+            Duration::from_secs(2),
+            admin(Admin::Describe {}, None, &state),
+        )
+        .await
+        .expect("Admin::Describe must not block on slow start")
+        .unwrap();
+        assert_eq!(described["incoming"].as_array().unwrap().len(), 2);
+
+        let revoked = timeout(
+            Duration::from_secs(2),
+            admin(
+                Admin::Revoke {
+                    endpoint_id: source.to_string(),
+                },
+                None,
+                &state,
+            ),
+        )
+        .await
+        .expect("Admin::Revoke must not block on slow start")
+        .unwrap();
+        assert_eq!(revoked["state"], "revoked");
+
+        // Let the slow spawn finish; it must see the grant was revoked and refuse.
+        std::fs::write(&release_gate, b"go").unwrap();
+        let outcome = timeout(Duration::from_secs(5), start_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.unwrap_err(), "authorization_denied");
+        assert_eq!(state.peers.in_flight_start_count(&grant), 0);
     }
 }

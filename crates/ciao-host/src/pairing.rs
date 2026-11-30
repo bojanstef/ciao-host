@@ -156,6 +156,24 @@ impl PairingManager {
         })
     }
 
+    /// Whether `(pairing_id, capability)` matches an active, unexpired pending offer without
+    /// consuming it. Used so an unauthenticated endpoint flood cannot block a genuine claim.
+    pub fn matches_pending_capability(
+        &self,
+        pairing_id: &[u8; 16],
+        capability: &[u8; 32],
+        now: u64,
+    ) -> bool {
+        let Some(offer) = self.offers.get(pairing_id) else {
+            return false;
+        };
+        if !matches!(offer.state, OfferState::Pending) || now >= offer.expires_at {
+            return false;
+        }
+        let submitted_hash = capability_hash(capability);
+        constant_time_hash_eq(&offer.capability_hash, &submitted_hash)
+    }
+
     pub fn claim(
         &mut self,
         pairing_id: &[u8; 16],
@@ -340,6 +358,22 @@ pub struct PairingRateLimiter {
 
 impl PairingRateLimiter {
     pub fn check(&mut self, endpoint_id: EndpointId, now: u64) -> Result<(), PairingRejection> {
+        self.check_for_capability(endpoint_id, false, now)
+    }
+
+    /// Rate-limits pairing attempts per endpoint while bounding memory to
+    /// `MAX_TRACKED_RATE_LIMIT_ENDPOINTS`.
+    ///
+    /// A flood of unauthenticated endpoints cannot starve a genuine pairing claim: when
+    /// `valid_capability` is true and the table is full, the lowest-count/oldest entry is
+    /// evicted so the genuine peer is admitted while still enforcing per-endpoint brute-force
+    /// limits.
+    pub fn check_for_capability(
+        &mut self,
+        endpoint_id: EndpointId,
+        valid_capability: bool,
+        now: u64,
+    ) -> Result<(), PairingRejection> {
         for attempts in self.attempts.values_mut() {
             while attempts
                 .front()
@@ -354,7 +388,23 @@ impl PairingRateLimiter {
         if !self.attempts.contains_key(&endpoint_id)
             && self.attempts.len() >= MAX_TRACKED_RATE_LIMIT_ENDPOINTS
         {
-            return Err(PairingRejection::InProgress);
+            if !valid_capability {
+                return Err(PairingRejection::InProgress);
+            }
+            if let Some(evict_key) = self
+                .attempts
+                .iter()
+                .min_by_key(|(_, attempts)| {
+                    (
+                        attempts.len(),
+                        attempts.back().copied().unwrap_or(0),
+                        attempts.front().copied().unwrap_or(0),
+                    )
+                })
+                .map(|(key, _)| key.clone())
+            {
+                self.attempts.remove(&evict_key);
+            }
         }
         let attempts = self.attempts.entry(endpoint_id).or_default();
         if attempts.len() >= MAX_ATTEMPTS_PER_WINDOW {
@@ -468,5 +518,50 @@ mod tests {
         let status = manager.status(&encoded_pairing_id(&old.pairing_id), 102);
         assert_eq!(status.state, "rejected");
         assert!(status.message.unwrap().contains("newer"));
+    }
+
+    #[test]
+    fn unauthenticated_endpoint_flood_does_not_block_valid_pairing_claim() {
+        let mut manager = PairingManager::default();
+        let offer = manager.create(100).unwrap();
+        assert!(manager.matches_pending_capability(&offer.pairing_id, &offer.capability, 101));
+        assert!(!manager.matches_pending_capability(&offer.pairing_id, &[0; 32], 101));
+        assert!(!manager.matches_pending_capability(
+            &offer.pairing_id,
+            &offer.capability,
+            offer.expires_at
+        ));
+
+        let mut limiter = PairingRateLimiter::default();
+        for i in 0..MAX_TRACKED_RATE_LIMIT_ENDPOINTS {
+            assert!(
+                limiter
+                    .check_for_capability(
+                        iroh::SecretKey::generate().public(),
+                        false,
+                        100 + (i as u64 % 5)
+                    )
+                    .is_ok()
+            );
+        }
+        // An unknown flood peer is still rejected when the table is full.
+        assert!(matches!(
+            limiter.check_for_capability(iroh::SecretKey::generate().public(), false, 105),
+            Err(PairingRejection::InProgress)
+        ));
+        // A genuine peer carrying the active capability is admitted by evicting a low-count entry,
+        // without growing memory beyond MAX_TRACKED_RATE_LIMIT_ENDPOINTS.
+        let genuine = iroh::SecretKey::generate().public();
+        assert!(limiter.check_for_capability(genuine, true, 105).is_ok());
+        assert_eq!(limiter.attempts.len(), MAX_TRACKED_RATE_LIMIT_ENDPOINTS);
+
+        // Per-endpoint brute-force cap still applies to the genuine peer itself.
+        for _ in 1..MAX_ATTEMPTS_PER_WINDOW {
+            assert!(limiter.check_for_capability(genuine, true, 105).is_ok());
+        }
+        assert!(matches!(
+            limiter.check_for_capability(genuine, true, 105),
+            Err(PairingRejection::InProgress)
+        ));
     }
 }

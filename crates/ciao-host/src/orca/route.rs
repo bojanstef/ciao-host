@@ -40,7 +40,12 @@ impl Proof {
         }
         let generation = process::terminal_identity(pid).await?;
         for rt in Runtime::candidates(config).await {
-            if let Some(proof) = Self::find_in(&rt, pairing, pid, &generation).await {
+            if let Ok(Some(proof)) = tokio::time::timeout(
+                super::CANDIDATE_TIMEOUT,
+                Self::find_in(&rt, pairing, pid, &generation),
+            )
+            .await
+            {
                 return Some(proof);
             }
         }

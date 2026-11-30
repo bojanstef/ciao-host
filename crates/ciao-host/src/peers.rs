@@ -528,8 +528,14 @@ impl Store {
 pub(crate) struct Peers {
     path: PathBuf,
     store: Mutex<Store>,
-    /// Serializes policy changes with async effects. A successful revoke fences all later effects.
+    /// Serializes policy changes and short state reservations/commits. Long async spawns/stops
+    /// run outside this lock so revocation, description, watches, and unrelated grants are never
+    /// stalled behind a 10–75s worker launch.
     pub effects: tokio::sync::Mutex<()>,
+    /// Starts actively executing inside this daemon boot, keyed by `(grant_id, request_id)`.
+    /// Persisted `StartRecord { outcome: None }` entries from an earlier daemon crash still fence
+    /// replay (`outcome_unknown`) without permanently consuming `MAX_LIVE` slots after restart.
+    in_flight_starts: Mutex<HashSet<(String, String)>>,
     lanes: Mutex<std::collections::HashMap<EndpointId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Per-source budgets kept alive while any admitted connection or in-flight request still
     /// holds a permit, so supersede-then-close-reconnect cannot mint a fresh budget.
@@ -597,11 +603,32 @@ impl Peers {
             path: path.into(),
             store: Mutex::new(store),
             effects: tokio::sync::Mutex::new(()),
+            in_flight_starts: Mutex::default(),
             lanes: Mutex::default(),
             budgets: Mutex::default(),
             connections: Mutex::new(Default::default()),
             outbound: OutboundConnections::default(),
         })
+    }
+
+    pub fn begin_start(&self, grant_id: &str, request_id: &str) {
+        self.in_flight_starts
+            .lock()
+            .insert((grant_id.to_owned(), request_id.to_owned()));
+    }
+
+    pub fn finish_start(&self, grant_id: &str, request_id: &str) {
+        self.in_flight_starts
+            .lock()
+            .remove(&(grant_id.to_owned(), request_id.to_owned()));
+    }
+
+    pub fn in_flight_start_count(&self, grant_id: &str) -> usize {
+        self.in_flight_starts
+            .lock()
+            .iter()
+            .filter(|(grant, _)| grant == grant_id)
+            .count()
     }
 
     /// A destination admits one connection from our endpoint. Dialing it is single-flight, and

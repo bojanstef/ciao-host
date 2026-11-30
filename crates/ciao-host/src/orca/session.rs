@@ -26,10 +26,7 @@ use tokio::{
     time::timeout,
 };
 
-pub(crate) fn valid_pane(key: &str) -> bool {
-    key.split_once(':')
-        .is_some_and(|(tab, leaf)| uuid(tab) && uuid(leaf))
-}
+pub(crate) use crate::host_protocol::orca_protocol::valid_pane;
 fn viewport(size: Dimensions) -> Value {
     json!({"cols":size.cols,"rows":size.rows})
 }
@@ -264,7 +261,12 @@ impl Viewer {
             None => Runtime::candidates(config).await,
         };
         for rt in runtimes {
-            if let Some(opened) = Self::open_in(&rt, &pairing, workspace, pane, size, proof).await {
+            if let Ok(Some(opened)) = timeout(
+                super::CANDIDATE_TIMEOUT,
+                Self::open_in(&rt, &pairing, workspace, pane, size, proof),
+            )
+            .await
+            {
                 return Some(opened);
             }
         }

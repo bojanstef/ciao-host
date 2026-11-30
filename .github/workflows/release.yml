@@ -74,6 +74,7 @@ jobs:
           cargo -V
           brew install tmux
           tmux -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Native record (fmt, clippy, host tests)
         # One retry: pty::tests::tmux_session_survives_cleanup_of_a_client_that_was_never_detached
         # gives tmux two seconds to outlive a client and lost once in two hosted runs (2026-09-19);
@@ -90,6 +91,7 @@ jobs:
           CIAO_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           CIAO_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
         run: |
+          trap 'rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary.p8"' EXIT
           if [ -n "$DEVELOPER_ID_P12" ]; then
             keychain="$RUNNER_TEMP/developer-id.keychain-db"
             password="$(uuidgen)"
@@ -103,10 +105,11 @@ jobs:
             security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
             CIAO_DEVELOPER_ID="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -n 1)"
             [ -n "$CIAO_DEVELOPER_ID" ] || { echo "::error::release_build: developer_id_identity_missing"; exit 2; }
-            printf '%s' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+            (umask 077 && printf '%s' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8")
             export CIAO_DEVELOPER_ID CIAO_NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
           fi
           python3 scripts/release_build.py pack --out dist
+          rm -f "$RUNNER_TEMP/notary.p8"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ciao-darwin-arm64
@@ -132,6 +135,7 @@ jobs:
           rustc -Vv
           cargo -V
           tmux -V || (sudo apt-get update -q && sudo apt-get install -y -q tmux && tmux -V)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Native record (fmt, clippy, host tests)
         # One retry: pty::tests::tmux_session_survives_cleanup_of_a_client_that_was_never_detached
         # gives tmux two seconds to outlive a client and lost once in two hosted runs (2026-09-19);
@@ -151,7 +155,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: quay.io/pypa/manylinux_2_28_x86_64
+      image: quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f # 2026.11.27-1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,6 +174,7 @@ jobs:
           cargo -V
           ldd --version | head -1
           python3 --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Release build and archive
         run: python3 scripts/release_build.py pack --out dist
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -201,6 +206,7 @@ jobs:
         env:
           CIAO_RELEASE_SIGNING_KEY: ${{ secrets.CIAO_RELEASE_SIGNING_KEY }}
         run: |
+          trap 'rm -f "$RUNNER_TEMP/release-signing.key"' EXIT
           if [ -n "$CIAO_RELEASE_SIGNING_KEY" ]; then
             (umask 077 && printf '%s\n' "$CIAO_RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/release-signing.key")
             export CIAO_RELEASE_SIGNING_KEY_PATH="$RUNNER_TEMP/release-signing.key"

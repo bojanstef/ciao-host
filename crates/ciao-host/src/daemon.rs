@@ -89,8 +89,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AGENT_ROUTE_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
 /// Passes of the revalidation loop between attempts to recover a session that holds no route.
 const AGENT_ROUTE_RECOVERY_TICKS: u32 = 15;
+const LOG_ROTATION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_PAIRING_CONNECTIONS: usize = 16;
 const MAX_IPC_CONNECTIONS: usize = 32;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_ONLY_ENV: &str = "CIAO_PHASE1_RELAY_ONLY";
 /// A client that keeps sending RPC requests without ever completing `host.hello` is cut off
 /// after this many pre-hello streams; the connection fails closed as a protocol violation.
@@ -771,6 +773,8 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     // Take ownership before loading workers or opening the persistent relay identity.
     // The directory inode survives unlink/rebind of either public socket name.
     let _instance = lock_daemon(&paths)?;
+    // Cap pre-existing oversized daemon logs before emitting startup lines.
+    rotate_daemon_logs_once(&paths);
     #[cfg(target_os = "linux")]
     crate::service::retire_legacy_on_start(&paths)?;
     let listener = bind_local_socket(&paths.socket_file).await?;
@@ -810,8 +814,15 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
 
     let host_info = host_info::collect(identity.endpoint_id)?;
     let workspace = WorkspaceConfig::for_home(&paths.home);
+    let sdk_prefix_for_code_mode = paths.managed_sdk_prefix.clone();
     let agent_sessions =
-        AgentSessionSupervisor::load(&paths.agent_metadata_file, workspace.clone())?;
+        AgentSessionSupervisor::load(&paths.agent_metadata_file, workspace.clone())?
+            .with_terminal_binding_probe(Arc::new(
+                crate::codex_terminal_status::CodexTerminalBindingProbe,
+            ))
+            .with_code_mode_terminal_only(Arc::new(move || {
+                crate::claude_code_mode::terminal_only(&sdk_prefix_for_code_mode)
+            }));
     // The managed launcher is available only when the Ciao-owned SDK prefix and
     // worker entrypoint are installed; otherwise start/resume refuse
     // categorically while stored sessions stay listed.
@@ -876,6 +887,7 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     let monitor = tokio::spawn(monitor_home_relay(endpoint.clone(), state.clone()));
     let route_monitor = tokio::spawn(monitor_agent_routes(state.clone()));
     let upload_sweeper = tokio::spawn(sweep_uploads(state.clone()));
+    let log_rotator = tokio::spawn(rotate_daemon_logs(state.clone()));
     let runtime_warmer = tokio::spawn(warm_managed_runtime(paths.clone()));
     // Spec 017 §4.4: while some vendor runs past this build's grounding, ask (at most daily)
     // whether a shipped release already grounds it. No drift, no fetch.
@@ -954,6 +966,8 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     let _ = route_monitor.await;
     upload_sweeper.abort();
     let _ = upload_sweeper.await;
+    log_rotator.abort();
+    let _ = log_rotator.await;
     runtime_warmer.abort();
     let _ = runtime_warmer.await;
     release_meta_poller.abort();
@@ -1280,6 +1294,38 @@ async fn sweep_uploads(state: Arc<RuntimeState>) {
     }
 }
 
+/// Periodic in-place rotation for `daemon.stdout.log` and `daemon.stderr.log`. Keeping active +
+/// `.1` bounded prevents launchd/systemd append-only logs from growing without limit.
+async fn rotate_daemon_logs(state: Arc<RuntimeState>) {
+    let mut shutdown = state.shutdown.subscribe();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(LOG_ROTATION_INTERVAL) => {
+                let paths = state.paths.clone();
+                let _ = tokio::task::spawn_blocking(move || rotate_daemon_logs_once(&paths)).await;
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn rotate_daemon_logs_once(paths: &CiaoPaths) {
+    for log in [&paths.stdout_log, &paths.stderr_log] {
+        match crate::storage::rotate_log_if_oversized(log, crate::storage::MAX_DAEMON_LOG_BYTES) {
+            Ok(true) => tracing::info!(
+                log = log.file_name().and_then(|n| n.to_str()).unwrap_or("log"),
+                "rotated oversized daemon log"
+            ),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(error = %error, "daemon log rotation skipped"),
+        }
+    }
+}
+
 async fn serve_ipc(
     listener: UnixListener,
     endpoint: Endpoint,
@@ -1373,20 +1419,41 @@ fn lifecycle_result(
     }))
 }
 
+async fn read_ipc_request_line(
+    stream: &mut UnixStream,
+    io_timeout: Duration,
+) -> Result<Result<Vec<u8>, crate::ipc::IpcError>> {
+    let credentials = stream.peer_cred().context("inspect local IPC peer")?;
+    if credentials.uid() != nix::unistd::Uid::effective().as_raw() {
+        bail!("local IPC peer has the wrong account");
+    }
+    let mut reader = BufReader::new(stream);
+    timeout(io_timeout, read_bounded_line(&mut reader))
+        .await
+        .map_err(|_| anyhow!("local IPC request read timed out"))
+}
+
+async fn write_ipc_response(
+    stream: &mut UnixStream,
+    response: &Value,
+    io_timeout: Duration,
+) -> Result<()> {
+    timeout(io_timeout, write_response(stream, response))
+        .await
+        .map_err(|_| anyhow!("local IPC response write timed out"))??;
+    Ok(())
+}
+
 async fn handle_ipc(
     mut stream: UnixStream,
     endpoint: Endpoint,
     state: Arc<RuntimeState>,
 ) -> Result<()> {
-    let line = {
-        let mut reader = BufReader::new(&mut stream);
-        read_bounded_line(&mut reader).await
-    };
-    let line = match line {
+    let line = match read_ipc_request_line(&mut stream, IPC_IO_TIMEOUT).await? {
         Ok(line) => line,
         Err(error) => {
             let response = error_response("unknown", error.code(), &error.safe_message());
-            write_response(&mut stream, &response).await?;
+            write_ipc_response(&mut stream, &response, IPC_IO_TIMEOUT).await?;
             return Ok(());
         }
     };
@@ -1395,7 +1462,7 @@ async fn handle_ipc(
         Ok(request) => request,
         Err(error) => {
             let response = error_response(&request_id, error.code(), &error.safe_message());
-            write_response(&mut stream, &response).await?;
+            write_ipc_response(&mut stream, &response, IPC_IO_TIMEOUT).await?;
             return Ok(());
         }
     };
@@ -1404,7 +1471,7 @@ async fn handle_ipc(
         Ok(result) => success_response(&request.request_id, result),
         Err((code, message)) => error_response(&request.request_id, code, &message),
     };
-    write_response(&mut stream, &response).await?;
+    write_ipc_response(&mut stream, &response, IPC_IO_TIMEOUT).await?;
     Ok(())
 }
 
@@ -1543,14 +1610,23 @@ async fn process_ipc_operation(
             }
             let sessions = state.agent_sessions.clone();
             let inherited = std::sync::Mutex::new(Some(inherited));
+            let carried_for = std::sync::Mutex::new(None::<String>);
             let outcome = state
                 .managed_sessions
                 .managed_promote(&target, &command_id, &|promoted: &str| {
                     if let Some(history) = inherited.lock().ok().and_then(|mut h| h.take()) {
                         sessions.carry_history_into(promoted, history);
+                        if let Ok(mut slot) = carried_for.lock() {
+                            *slot = Some(promoted.to_owned());
+                        }
                     }
                 })
                 .await;
+            if outcome.state != "accepted"
+                && let Some(promoted) = carried_for.lock().ok().and_then(|mut slot| slot.take())
+            {
+                state.agent_sessions.discard_carried_history(&promoted);
+            }
             lifecycle_result(outcome)
         }
         IpcOperation::AgentRelease { session_id } => {
@@ -3418,16 +3494,27 @@ async fn serve_agent_operation(
                             } else if !crate::process::request_exit(target.process_id).await {
                                 refused("terminal_owner_live")
                             } else {
-                                state
+                                let carried_for = std::sync::Mutex::new(None::<String>);
+                                let outcome = state
                                     .managed_sessions
                                     .managed_promote(&target, command_id, &|promoted: &str| {
                                         if let Some(history) =
                                             inherited.lock().ok().and_then(|mut h| h.take())
                                         {
                                             sessions.carry_history_into(promoted, history);
+                                            if let Ok(mut slot) = carried_for.lock() {
+                                                *slot = Some(promoted.to_owned());
+                                            }
                                         }
                                     })
-                                    .await
+                                    .await;
+                                if outcome.state != "accepted"
+                                    && let Some(promoted) =
+                                        carried_for.lock().ok().and_then(|mut slot| slot.take())
+                                {
+                                    state.agent_sessions.discard_carried_history(&promoted);
+                                }
+                                outcome
                             }
                         }
                         Err(reason) => refused(reason),
@@ -5094,7 +5181,17 @@ async fn handle_pairing_stream(
     };
 
     let now = unix_now().map_err(anyhow::Error::msg)?;
-    let rate_limit_result = { state.rate_limiter.lock().check(remote_id, now) };
+    let valid_capability =
+        state
+            .pairing
+            .lock()
+            .matches_pending_capability(&pairing_id, &capability, now);
+    let rate_limit_result = {
+        state
+            .rate_limiter
+            .lock()
+            .check_for_capability(remote_id, valid_capability, now)
+    };
     if let Err(error) = rate_limit_result {
         send_pairing_rejection(&mut send, error).await;
         return Ok(());
@@ -5838,8 +5935,11 @@ mod tests {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("agent-metadata.json");
-        let agent_sessions =
-            AgentSessionSupervisor::load(&agent_metadata, workspace.clone()).unwrap();
+        let agent_sessions = AgentSessionSupervisor::load(&agent_metadata, workspace.clone())
+            .unwrap()
+            .with_terminal_binding_probe(Arc::new(
+                crate::codex_terminal_status::CodexTerminalBindingProbe,
+            ));
         let agent_managed = paired_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
@@ -8910,5 +9010,19 @@ mod tests {
         connection.close(0_u32.into(), b"test complete");
         client.close().await;
         host.close().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_local_ipc_connection_times_out_instead_of_pinning_slot() {
+        let (mut server, _client_silent) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let err = read_ipc_request_line(&mut server, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "unexpected: {err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled IPC read did not abort promptly"
+        );
     }
 }

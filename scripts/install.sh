@@ -49,6 +49,14 @@ case "$BASE" in
         ;;
 esac
 
+fetch() {
+    if [ "${CIAO_ALLOW_INSECURE_BASE:-}" = "1" ]; then
+        curl -fsSL "$@"
+    else
+        curl --proto '=https' --proto-redir '=https' -fsSL "$@"
+    fi
+}
+
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target="aarch64-apple-darwin" ;;
     Linux-x86_64) target="x86_64-unknown-linux-gnu" ;;
@@ -57,8 +65,31 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "ciao: no released build for $(uname -s) $(uname -m) — Ciao runs on Apple Silicon Macs and x86_64 Linux" >&2; exit 1 ;;
 esac
 
-version="$(curl -fsSL "$BASE/release.json" | sed -n 's/.*"version": *"\([0-9A-Za-z.-]*\)".*/\1/p' | head -n1)"
-[ -n "$version" ] || { echo "ciao: could not read version from $BASE/release.json" >&2; exit 1; }
+manifest="$(fetch "$BASE/release.json" || true)"
+version=""
+if [ -n "$manifest" ]; then
+    version="$(printf '%s' "$manifest" | awk -v want="$target" '
+        BEGIN { RS = "}" }
+        index($0, "{") == 0 { next }
+        {
+            gsub(/[\r\n]/, " ")
+            sub(/^.*\{/, "")
+            if (!match($0, /(^|[, \t])"target"[ \t]*:[ \t]*"[^"]*"/)) next
+            t = substr($0, RSTART, RLENGTH)
+            sub(/^[^"]*"target"[ \t]*:[ \t]*"/, "", t)
+            sub(/"$/, "", t)
+            if (t != want) next
+            if (!match($0, /(^|[, \t])"version"[ \t]*:[ \t]*"[0-9][0-9A-Za-z.-]*"/)) next
+            v = substr($0, RSTART, RLENGTH)
+            sub(/^[^"]*"version"[ \t]*:[ \t]*"/, "", v)
+            sub(/"$/, "", v)
+            if (index(v, "..") > 0) next
+            print v
+            exit
+        }
+    ')"
+fi
+[ -n "$version" ] || { echo "ciao: could not read version for $target from $BASE/release.json" >&2; exit 1; }
 
 # An existing install is not something to overwrite from here. Dropping a new binary onto a
 # machine whose daemon is already running leaves the two at different versions with nothing
@@ -109,6 +140,15 @@ if ! command -v ssh-keygen >/dev/null 2>&1; then
     exit 1
 fi
 
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_tool="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+    sha256_tool="shasum"
+else
+    echo "ciao: sha256sum or shasum is needed to verify the download and neither was found." >&2
+    exit 1
+fi
+
 file="ciao-$version-$target.tar"
 tmp="$(mktemp -d)"
 stage=""
@@ -119,10 +159,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Downloading ciao $version ($target)..."
-curl -fsSL -o "$tmp/$file" "$BASE/$file"
-curl -fsSL -o "$tmp/$file.sha256" "$BASE/$file.sha256"
+fetch -o "$tmp/$file" "$BASE/$file"
+fetch -o "$tmp/$file.sha256" "$BASE/$file.sha256"
 
-if command -v sha256sum >/dev/null 2>&1; then
+if [ "$sha256_tool" = "sha256sum" ]; then
     (cd "$tmp" && sha256sum -c "$file.sha256" >/dev/null)
 else
     (cd "$tmp" && shasum -a 256 -c "$file.sha256" >/dev/null)
@@ -130,7 +170,7 @@ fi
 
 # The checksum came from the same place as the archive, so it proves the download is whole, not
 # who built it. The signature does.
-if ! curl -fsSL -o "$tmp/$file.sig" "$BASE/$file.sig"; then
+if ! fetch -o "$tmp/$file.sig" "$BASE/$file.sig"; then
     echo "ciao: $file has no signature at $BASE/$file.sig; refusing to install an unsigned release." >&2
     exit 1
 fi
@@ -154,19 +194,36 @@ mv -f "$stage" "$HOME/.local/bin/ciao"
 stage=""
 
 echo "Installed ciao $version to ~/.local/bin/ciao"
+shell_name="$(basename "${SHELL:-sh}")"
 case ":$PATH:" in
     *:"$HOME/.local/bin":*) ;;
     *)
         # Persist PATH for the next terminal — printing the export line alone left `ciao`
         # command-not-found the next morning. Do it before offering to pair below: an
         # accepted offer execs away and never comes back here.
-        case "$(uname -s)-$(basename "${SHELL:-sh}")" in
-            *-zsh) rc="$HOME/.zshrc" ;;
-            Darwin-bash) rc="$HOME/.bash_profile" ;;
-            *-bash) rc="$HOME/.bashrc" ;;
-            *) rc="$HOME/.profile" ;;
+        case "$(uname -s)-$shell_name" in
+            *-fish)
+                rc="$HOME/.config/fish/conf.d/ciao.fish"
+                path_line='fish_add_path "$HOME/.local/bin"'
+                mkdir -p "$(dirname "$rc")"
+                ;;
+            *-zsh)
+                rc="$HOME/.zshrc"
+                path_line='export PATH="$HOME/.local/bin:$PATH"'
+                ;;
+            Darwin-bash)
+                rc="$HOME/.bash_profile"
+                path_line='export PATH="$HOME/.local/bin:$PATH"'
+                ;;
+            *-bash)
+                rc="$HOME/.bashrc"
+                path_line='export PATH="$HOME/.local/bin:$PATH"'
+                ;;
+            *)
+                rc="$HOME/.profile"
+                path_line='export PATH="$HOME/.local/bin:$PATH"'
+                ;;
         esac
-        path_line='export PATH="$HOME/.local/bin:$PATH"'
         grep -qsxF "$path_line" "$rc" || printf '\n%s\n' "$path_line" >> "$rc"
         echo "Added ~/.local/bin to PATH in $rc (takes effect in new terminals)."
         ;;
@@ -182,11 +239,20 @@ if [ -z "${CIAO_NONINTERACTIVE:-}" ] && [ -r /dev/tty ] && [ -t 1 ]; then
     printf 'Set up this host and show the pairing QR now? [Y/n] '
     read -r reply < /dev/tty || reply=""
     case "$reply" in
-        ""|y|Y|yes|Yes|YES) exec "$HOME/.local/bin/ciao" setup --yes ;;
+        ""|y|Y|yes|Yes|YES)
+            cleanup
+            exec "$HOME/.local/bin/ciao" setup --yes
+            ;;
     esac
 fi
 
 case ":$PATH:" in
     *:"$HOME/.local/bin":*) echo "Run: ciao pair" ;;
-    *) echo 'Run now with: export PATH="$HOME/.local/bin:$PATH" && ciao pair' ;;
+    *)
+        if [ "$shell_name" = "fish" ]; then
+            echo 'Run now with: fish_add_path "$HOME/.local/bin"; and ciao pair'
+        else
+            echo 'Run now with: export PATH="$HOME/.local/bin:$PATH" && ciao pair'
+        fi
+        ;;
 esac

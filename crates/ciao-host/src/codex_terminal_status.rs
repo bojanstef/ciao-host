@@ -138,78 +138,9 @@ pub(crate) fn known_status_directories() -> Result<Vec<PathBuf>> {
     Ok(directories)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerminalBinding {
-    pub(crate) tui_pid: u32,
-    pub(crate) tui_identity: String,
-    pub(crate) server_pid: u32,
-    pub(crate) server_identity: String,
-    pub(crate) generation: u64,
-    pub(crate) thread_id: String,
-    pub(crate) status_directory: PathBuf,
-}
-
-/// Prior ancestry-authenticated hook producer, persisted beside the keyed conversation and
-/// TUI nonce. This is lineage, NOT measurement of the current executable or its version.
-/// A future current-image proof must bind to this record rather than manufacture ancestry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BackendLineage {
-    pub(crate) backend_pid: u32,
-    pub(crate) backend_identity: String,
-    pub(crate) adapter_version: String,
-    pub(crate) tui_pid: u32,
-    pub(crate) tui_identity: String,
-    /// Original hook directory. Legacy records cannot admit a new TUI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) status_directory: Option<PathBuf>,
-}
-
-impl BackendLineage {
-    pub(crate) fn from_hook(binding: &TerminalBinding, adapter_version: String) -> Self {
-        Self {
-            backend_pid: binding.server_pid,
-            backend_identity: binding.server_identity.clone(),
-            adapter_version,
-            tui_pid: binding.tui_pid,
-            tui_identity: binding.tui_identity.clone(),
-            status_directory: Some(binding.status_directory.clone()),
-        }
-    }
-    pub(crate) fn valid(&self) -> bool {
-        self.backend_pid > 0
-            && self.tui_pid > 0
-            && self.backend_pid != self.tui_pid
-            && [&self.backend_identity, &self.tui_identity]
-                .iter()
-                .all(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
-            && crate::agent_protocol::valid_token(&self.adapter_version).is_ok()
-            && self.status_directory.as_ref().is_none_or(|directory| {
-                directory.is_absolute() && directory.as_os_str().len() <= 4096
-            })
-    }
-    pub(crate) fn matches_backend(&self, binding: &TerminalBinding) -> bool {
-        self.valid()
-            && self.backend_pid == binding.server_pid
-            && self.backend_identity == binding.server_identity
-    }
-    pub(crate) fn admits_native_join(&self, binding: &TerminalBinding) -> bool {
-        self.matches_backend(binding)
-            && self.status_directory.as_ref() == Some(&binding.status_directory)
-    }
-    pub(crate) fn matches(&self, binding: &TerminalBinding, version: &str) -> bool {
-        self.valid()
-            && self.backend_pid == binding.server_pid
-            && self.backend_identity == binding.server_identity
-            && self.tui_pid == binding.tui_pid
-            && self.tui_identity == binding.tui_identity
-            && self.adapter_version == version
-            && self
-                .status_directory
-                .as_ref()
-                .is_none_or(|directory| directory == &binding.status_directory)
-    }
-}
+pub(crate) use crate::agent_protocol::{
+    BackendLineage, ContractFuture, DerivedAdmissionProof, TerminalBinding, TerminalBindingProbe,
+};
 
 /// Memory-only native evidence, kept distinct from actual hook authentication.
 #[derive(Clone, Debug)]
@@ -314,6 +245,45 @@ impl DerivedAdmission {
     }
 }
 
+impl DerivedAdmissionProof for DerivedAdmission {
+    fn covers(&self, lineage: &BackendLineage, binding: &TerminalBinding) -> bool {
+        DerivedAdmission::covers(self, lineage, binding)
+    }
+
+    fn versions(&self) -> (&str, &str) {
+        DerivedAdmission::versions(self)
+    }
+
+    fn revalidate<'a>(
+        &'a self,
+        paths: &'a crate::storage::CiaoPaths,
+        binding: &'a TerminalBinding,
+    ) -> ContractFuture<'a, bool> {
+        Box::pin(DerivedAdmission::revalidate(self, paths, binding))
+    }
+
+    #[cfg(test)]
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CodexTerminalBindingProbe;
+
+impl TerminalBindingProbe for CodexTerminalBindingProbe {
+    fn revalidate<'a>(&'a self, binding: &'a TerminalBinding) -> ContractFuture<'a, bool> {
+        Box::pin(revalidate(binding))
+    }
+
+    fn live_bindings<'a>(
+        &'a self,
+        directory: &'a Path,
+    ) -> ContractFuture<'a, Vec<TerminalBinding>> {
+        Box::pin(async move { live_bindings(directory).await.unwrap_or_default() })
+    }
+}
+
 fn grounded_image_pair(backend: &str, tui: &str) -> bool {
     backend == crate::codex_adapter::PINNED_CODEX_VERSION
         && tui == crate::codex_adapter::PINNED_CODEX_VERSION
@@ -326,17 +296,6 @@ pub(crate) struct HookAssociation {
     pub(crate) binding: TerminalBinding,
     pub(crate) peer_pid: u32,
     pub(crate) peer_identity: String,
-}
-
-impl TerminalBinding {
-    pub(crate) fn same_incarnations(&self, other: &Self) -> bool {
-        self.tui_pid == other.tui_pid
-            && self.tui_identity == other.tui_identity
-            && self.server_pid == other.server_pid
-            && self.server_identity == other.server_identity
-            && self.thread_id == other.thread_id
-            && self.status_directory == other.status_directory
-    }
 }
 
 impl HookAssociation {

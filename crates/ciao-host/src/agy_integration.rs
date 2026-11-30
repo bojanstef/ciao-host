@@ -9,7 +9,6 @@ use std::{
     env, fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -104,6 +103,13 @@ pub fn uninstall_agy_hooks(paths: &CiaoPaths) -> Result<bool> {
 }
 
 pub fn agy_integration_status(paths: &CiaoPaths) -> Result<AgyIntegrationStatus> {
+    agy_integration_status_with_version(paths, None)
+}
+
+pub(crate) fn agy_integration_status_with_version(
+    paths: &CiaoPaths,
+    preprobed_version: Option<Option<String>>,
+) -> Result<AgyIntegrationStatus> {
     let path = agy_hooks_path(paths);
     let Some(existing) = read_existing(&path)? else {
         return Ok(AgyIntegrationStatus::NotInstalled);
@@ -115,7 +121,11 @@ pub fn agy_integration_status(paths: &CiaoPaths) -> Result<AgyIntegrationStatus>
     if current != &expected {
         return Ok(AgyIntegrationStatus::UpdateAvailable);
     }
-    Ok(match installed_agy_version(paths)? {
+    let version = match preprobed_version {
+        Some(version) => version,
+        None => installed_agy_version(paths)?,
+    };
+    Ok(match version {
         None => AgyIntegrationStatus::AgyUnavailable,
         Some(version) => match agy_version_state(&version) {
             VendorVersionState::Grounded | VendorVersionState::Carried => {
@@ -159,7 +169,7 @@ pub(crate) fn installed_agy_version(paths: &CiaoPaths) -> Result<Option<String>>
     let Some(binary) = agy_binary(paths) else {
         return Ok(None);
     };
-    let output = match Command::new(&binary).arg("--version").output() {
+    let output = match crate::process::run_version_probe(&binary) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("inspect the Antigravity CLI version"),
@@ -244,10 +254,12 @@ fn expected_ciao_hook_entry(paths: &CiaoPaths) -> Result<Value> {
         "matcher": "*",
         "hooks": [handler.clone()]
     });
+    // `PostInvocation` is intentionally omitted: it only produced a no-op heartbeat and would
+    // fork a hook subprocess + IPC roundtrip on every LLM step. `agy 1.5.20` does not emit
+    // `SessionEnd` either; `agy_hook.rs` still accepts both if forwarded.
     Ok(json!({
         "SessionStart": [handler.clone()],
         "PreInvocation": [handler.clone()],
-        "PostInvocation": [handler.clone()],
         "PreToolUse": [tool_group.clone()],
         "PostToolUse": [tool_group],
         "Stop": [handler]
@@ -378,6 +390,7 @@ mod tests {
 
         let written = read_existing(&hooks_path).unwrap().unwrap();
         assert_eq!(written["orca-status"], orca["orca-status"]);
+        assert!(written[CIAO_HOOK_KEY].get("PostInvocation").is_none());
         assert!(written[CIAO_HOOK_KEY]["PreToolUse"][0]["matcher"] == "*");
         assert!(
             written[CIAO_HOOK_KEY]["Stop"][0]["command"]
@@ -385,6 +398,23 @@ mod tests {
                 .unwrap()
                 .ends_with("__agy-hook")
         );
+
+        // Legacy installs that still wire the no-op `PostInvocation` hook report
+        // UpdateAvailable and drop it on refresh.
+        let mut legacy = written.clone();
+        legacy[CIAO_HOOK_KEY]["PostInvocation"] = written[CIAO_HOOK_KEY]["PreInvocation"].clone();
+        write_document(&hooks_path, &legacy).unwrap();
+        assert_eq!(
+            agy_integration_status(&paths).unwrap(),
+            AgyIntegrationStatus::UpdateAvailable
+        );
+        assert!(refresh_installed_agy_hooks(&paths).unwrap());
+        assert_eq!(
+            agy_integration_status(&paths).unwrap(),
+            AgyIntegrationStatus::Installed
+        );
+        let refreshed = read_existing(&hooks_path).unwrap().unwrap();
+        assert!(refreshed[CIAO_HOOK_KEY].get("PostInvocation").is_none());
 
         // Stale entry triggers UpdateAvailable and refresh updates it in place.
         let mut stale = written.clone();

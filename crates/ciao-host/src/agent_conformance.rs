@@ -686,6 +686,12 @@ fn agy_registration() -> Vec<u8> {
 fn agy_events() -> Vec<(EventKind, Vec<u8>)> {
     vec![
         (
+            EventKind::ChildActivity,
+            frame(
+                json!({"v": 1, "type": "child_activity", "report": {"ids": ["child-1"], "state": "started", "observed_us": 1}}),
+            ),
+        ),
+        (
             EventKind::Heartbeat,
             frame(json!({ "v": 1, "type": "heartbeat" })),
         ),
@@ -887,7 +893,8 @@ fn contracts() -> [ParityContract; 5] {
         ParityContract {
             id: "codex",
             configuration_source: ConfigurationSource::ExistingProcess,
-            // Hook novelty tallies locally against hookEventNames, without dispatch. The
+            // Hook novelty forwards on a turn-less Heartbeat (`unrecognized_event`) so the daemon
+            // tallies it in the durable drift ledger, without dispatching a turn or entry. The
             // 0.166.0 re-grounding also lists PreModelRequest/PostModelRequest as deliberately
             // ignored; capability, event and registration sets stay unchanged. See
             // future_shaped_input_codex_hook_novelty_without_dispatch and
@@ -948,13 +955,15 @@ fn contracts() -> [ParityContract; 5] {
             interactions: &[],
             encodes: &[],
             // GAP(parity): Antigravity hooks do not stream assistant prose or emit separate
-            // notification/subagent hooks; completed assistant replies are reconciled from the
-            // session transcript on turn closure.
+            // notification hooks; completed assistant replies are reconciled from the session
+            // transcript on turn closure. Subagent hooks project onto the parent root session
+            // via `ChildActivity`.
             speaks: &[
                 EventKind::Heartbeat,
                 EventKind::ContextReset,
                 EventKind::UpsertEntry,
                 EventKind::Turn,
+                EventKind::ChildActivity,
                 EventKind::SessionEnded,
             ],
             whereabouts: WhereaboutsDelivery::HookAcknowledgement,
@@ -1656,6 +1665,15 @@ fn drift_reports_are_tallied_and_invisible_for_every_dialect_that_carries_one() 
                 "name": "ConformanceFutureStreamMessage",
             })),
             "ConformanceFutureStreamMessage",
+        ),
+        (
+            "codex",
+            frame(json!({
+                "v": 1,
+                "type": "heartbeat",
+                "unrecognized_event": "ConformanceFutureCodexHookEvent",
+            })),
+            "ConformanceFutureCodexHookEvent",
         ),
         (
             "agy",

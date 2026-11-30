@@ -18,7 +18,6 @@ use std::{
     env, fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -94,15 +93,21 @@ impl CodexIntegrationStatus {
 
 pub async fn install_codex_hooks(paths: &CiaoPaths) -> Result<CodexIntegrationStatus> {
     require_pinned_codex_version(paths).await?;
-    let path = codex_hooks_path(paths);
-    let command = ciao_hook_command(paths)?;
-    let document = merge_ciao_hooks(read_existing(&path)?, &command)?;
-    write_document(&path, &document)?;
-    let written =
-        read_existing(&path)?.ok_or_else(|| anyhow!("the written hooks file vanished"))?;
-    if written != document {
-        bail!("the written Codex hooks file did not match the validated content");
-    }
+    let owned_paths = paths.clone();
+    let command = tokio::task::spawn_blocking(move || -> Result<String> {
+        let path = codex_hooks_path(&owned_paths);
+        let command = ciao_hook_command(&owned_paths)?;
+        let document = merge_ciao_hooks(read_existing(&path)?, &command)?;
+        write_document(&path, &document)?;
+        let written =
+            read_existing(&path)?.ok_or_else(|| anyhow!("the written hooks file vanished"))?;
+        if written != document {
+            bail!("the written Codex hooks file did not match the validated content");
+        }
+        Ok(command)
+    })
+    .await
+    .context("write Codex hooks")??;
     Ok(trust_status(paths, &command).await)
 }
 
@@ -121,41 +126,72 @@ pub fn uninstall_codex_hooks(paths: &CiaoPaths) -> Result<bool> {
 }
 
 pub async fn codex_integration_status(paths: &CiaoPaths) -> Result<CodexIntegrationStatus> {
-    let path = codex_hooks_path(paths);
-    let command = ciao_hook_command(paths)?;
-    let Some(existing) = read_existing(&path)? else {
-        return Ok(CodexIntegrationStatus::NotInstalled);
-    };
-    if !installed_events(&existing, &command)
-        .iter()
-        .all(|event| CIAO_EVENTS.contains(&event.as_str()))
-        || installed_events(&existing, &command).len() != CIAO_EVENTS.len()
-    {
-        return Ok(if installed_events(&existing, &command).is_empty() {
-            CodexIntegrationStatus::NotInstalled
-        } else {
-            CodexIntegrationStatus::UpdateAvailable
-        });
+    codex_integration_status_with_version(paths, None).await
+}
+
+pub(crate) async fn codex_integration_status_with_version(
+    paths: &CiaoPaths,
+    preprobed_version: Option<Option<String>>,
+) -> Result<CodexIntegrationStatus> {
+    enum Step {
+        Immediate(CodexIntegrationStatus),
+        CheckTrust { command: String, carried: bool },
     }
-    Ok(match installed_codex_version(paths)? {
-        None => CodexIntegrationStatus::CodexUnavailable,
-        Some(version) if codex_version_supported(&version) => trust_status(paths, &command).await,
-        // A carried version reads exactly like an installed one — trust still gates — and the
-        // label says how it earned admission. Status never runs the verification itself;
-        // install and setup do, and the daemon does at first contact.
-        Some(version)
-            if crate::codex_carry::state_for(
-                &version,
-                &paths.run_dir,
-                codex_binary(paths).as_deref(),
-            ) == crate::agent_protocol::VendorVersionState::Carried =>
+    let owned_paths = paths.clone();
+    let step = tokio::task::spawn_blocking(move || -> Result<Step> {
+        let path = codex_hooks_path(&owned_paths);
+        let command = ciao_hook_command(&owned_paths)?;
+        let Some(existing) = read_existing(&path)? else {
+            return Ok(Step::Immediate(CodexIntegrationStatus::NotInstalled));
+        };
+        let events = installed_events(&existing, &command);
+        if !events
+            .iter()
+            .all(|event| CIAO_EVENTS.contains(&event.as_str()))
+            || events.len() != CIAO_EVENTS.len()
         {
-            match trust_status(paths, &command).await {
-                CodexIntegrationStatus::Installed => CodexIntegrationStatus::CarriedVerified,
-                other => other,
-            }
+            return Ok(Step::Immediate(if events.is_empty() {
+                CodexIntegrationStatus::NotInstalled
+            } else {
+                CodexIntegrationStatus::UpdateAvailable
+            }));
         }
-        Some(_) => CodexIntegrationStatus::UnsupportedCodexVersion,
+        let version = match preprobed_version {
+            Some(version) => version,
+            None => installed_codex_version(&owned_paths)?,
+        };
+        Ok(match version {
+            None => Step::Immediate(CodexIntegrationStatus::CodexUnavailable),
+            Some(version) if codex_version_supported(&version) => Step::CheckTrust {
+                command,
+                carried: false,
+            },
+            // A carried version reads exactly like an installed one — trust still gates — and the
+            // label says how it earned admission. Status never runs the verification itself;
+            // install and setup do, and the daemon does at first contact.
+            Some(version)
+                if crate::codex_carry::state_for(
+                    &version,
+                    &owned_paths.run_dir,
+                    codex_binary(&owned_paths).as_deref(),
+                ) == crate::agent_protocol::VendorVersionState::Carried =>
+            {
+                Step::CheckTrust {
+                    command,
+                    carried: true,
+                }
+            }
+            Some(_) => Step::Immediate(CodexIntegrationStatus::UnsupportedCodexVersion),
+        })
+    })
+    .await
+    .context("inspect Codex integration status")??;
+    Ok(match step {
+        Step::Immediate(status) => status,
+        Step::CheckTrust { command, carried } => match trust_status(paths, &command).await {
+            CodexIntegrationStatus::Installed if carried => CodexIntegrationStatus::CarriedVerified,
+            other => other,
+        },
     })
 }
 
@@ -386,7 +422,11 @@ pub(crate) fn codex_version_supported(version: &str) -> bool {
 }
 
 pub(crate) async fn require_pinned_codex_version(paths: &CiaoPaths) -> Result<()> {
-    match installed_codex_version(paths)? {
+    let owned = paths.clone();
+    let version = tokio::task::spawn_blocking(move || installed_codex_version(&owned))
+        .await
+        .context("inspect the Codex version")??;
+    match version {
         Some(version) if codex_version_supported(&version) => Ok(()),
         // Spec 017 §4.3: `ciao setup` at first contact with a new Codex minor is exactly where
         // a person is waiting for a truthful answer, and the schema check costs well under a
@@ -412,7 +452,7 @@ pub(crate) fn installed_codex_version(paths: &CiaoPaths) -> Result<Option<String
     let Some(binary) = codex_binary(paths) else {
         return Ok(None);
     };
-    let output = match Command::new(&binary).arg("--version").output() {
+    let output = match crate::process::run_version_probe(&binary) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("inspect the Codex version"),

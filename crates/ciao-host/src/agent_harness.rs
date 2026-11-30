@@ -11,21 +11,24 @@ use crate::{
     agent_adapter::{AgentHarness, HarnessFuture},
     agy_adapter::PINNED_AGY_VERSION,
     agy_integration::{
-        AgyIntegrationStatus, agy_integration_status, install_agy_hooks, installed_agy_version,
-        refresh_installed_agy_hooks, require_pinned_agy_version, uninstall_agy_hooks,
+        AgyIntegrationStatus, agy_integration_status, agy_integration_status_with_version,
+        install_agy_hooks, installed_agy_version, refresh_installed_agy_hooks,
+        require_pinned_agy_version, uninstall_agy_hooks,
     },
     claude_adapter::PINNED_CLAUDE_VERSION,
     claude_integration::{
-        ClaudeIntegrationStatus, claude_integration_status, install_claude_plugin,
-        installed_claude_version, refresh_installed_claude_plugin, uninstall_claude_plugin,
+        ClaudeIntegrationStatus, claude_integration_status, claude_integration_status_with_version,
+        install_claude_plugin, installed_claude_version, refresh_installed_claude_plugin,
+        uninstall_claude_plugin,
     },
     claude_managed_integration::{
         install_managed_claude, managed_claude_status, uninstall_managed_claude,
     },
     codex_adapter::PINNED_CODEX_VERSION,
     codex_integration::{
-        CodexIntegrationStatus, codex_integration_status, install_codex_hooks,
-        installed_codex_version, require_pinned_codex_version, uninstall_codex_hooks,
+        CodexIntegrationStatus, codex_integration_status, codex_integration_status_with_version,
+        install_codex_hooks, installed_codex_version, require_pinned_codex_version,
+        uninstall_codex_hooks,
     },
     host_protocol::{IntegrationAgent, IntegrationState},
     pi_integration::{
@@ -212,10 +215,15 @@ impl AgentHarness for ClaudeHarness {
 
     fn uninstall<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            let removed = uninstall_claude_components(
-                || uninstall_claude_plugin(paths),
-                || uninstall_managed_claude(paths),
-            )?;
+            let paths = paths.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                uninstall_claude_components(
+                    || uninstall_claude_plugin(&paths),
+                    || uninstall_managed_claude(&paths),
+                )
+            })
+            .await
+            .context("uninstall Claude integrations")??;
             if removed {
                 Ok("Ciao's Claude integrations were removed. Your Claude installation, configuration, sessions, and other skills/plugins were preserved.".into())
             } else {
@@ -226,10 +234,15 @@ impl AgentHarness for ClaudeHarness {
 
     fn cli_status<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            Ok(format_claude_status(
-                claude_integration_status(paths)?.label(),
-                &managed_claude_status(paths),
-            ))
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                Ok(format_claude_status(
+                    claude_integration_status(&paths)?.label(),
+                    &managed_claude_status(&paths),
+                ))
+            })
+            .await
+            .context("inspect Claude integration status")?
         })
     }
 
@@ -239,10 +252,15 @@ impl AgentHarness for ClaudeHarness {
     ) -> HarnessFuture<'a, Result<Option<IntegrationState>>> {
         Box::pin(async move {
             let paths = paths.clone();
-            let status = tokio::task::spawn_blocking(move || claude_integration_status(&paths))
-                .await
-                .context("probe Claude integration status")??;
-            Ok(claude_state(status))
+            let status = tokio::task::spawn_blocking(move || {
+                let Some(version) = installed_claude_version(&paths).ok().flatten() else {
+                    return Ok(None);
+                };
+                claude_integration_status_with_version(&paths, Some(Some(version))).map(Some)
+            })
+            .await
+            .context("probe Claude integration status")??;
+            Ok(status.and_then(claude_state))
         })
     }
 
@@ -290,7 +308,11 @@ impl AgentHarness for CodexHarness {
 
     fn uninstall<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            if uninstall_codex_hooks(paths)? {
+            let paths = paths.clone();
+            let removed = tokio::task::spawn_blocking(move || uninstall_codex_hooks(&paths))
+                .await
+                .context("uninstall Codex hooks")??;
+            if removed {
                 Ok(
                     "Ciao's Codex Agent Session hooks were removed. Every other hook in that file, and its ordering, were preserved."
                         .into(),
@@ -315,7 +337,14 @@ impl AgentHarness for CodexHarness {
         paths: &'a CiaoPaths,
     ) -> HarnessFuture<'a, Result<Option<IntegrationState>>> {
         Box::pin(async move {
-            let status = codex_integration_status(paths).await?;
+            let owned = paths.clone();
+            let version = tokio::task::spawn_blocking(move || installed_codex_version(&owned))
+                .await
+                .context("probe Codex version")?;
+            let Some(version) = version.ok().flatten() else {
+                return Ok(None);
+            };
+            let status = codex_integration_status_with_version(paths, Some(Some(version))).await?;
             Ok(codex_state(status))
         })
     }
@@ -344,14 +373,21 @@ impl AgentHarness for PiHarness {
 
     fn install<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            install_pi_extension(paths)?;
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || install_pi_extension(&paths))
+                .await
+                .context("install Pi extension")??;
             Ok("Ciao's Pi Agent Session extension is installed. Start Pi normally, or use /reload in an existing Pi TUI.".into())
         })
     }
 
     fn uninstall<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            if uninstall_pi_extension(paths)? {
+            let paths = paths.clone();
+            let removed = tokio::task::spawn_blocking(move || uninstall_pi_extension(&paths))
+                .await
+                .context("uninstall Pi extension")??;
+            if removed {
                 Ok("Ciao's Pi Agent Session extension was removed. Existing Pi sessions and other extensions were preserved.".into())
             } else {
                 Ok("Ciao's Pi Agent Session extension is not installed.".into())
@@ -361,9 +397,13 @@ impl AgentHarness for PiHarness {
 
     fn cli_status<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
+            let paths = paths.clone();
+            let status = tokio::task::spawn_blocking(move || pi_integration_status(&paths))
+                .await
+                .context("inspect Pi integration status")??;
             Ok(format!(
                 "Ciao Pi Agent Session extension: {}",
-                pi_integration_status(paths)?.label()
+                status.label()
             ))
         })
     }
@@ -374,10 +414,15 @@ impl AgentHarness for PiHarness {
     ) -> HarnessFuture<'a, Result<Option<IntegrationState>>> {
         Box::pin(async move {
             let paths = paths.clone();
-            let status = tokio::task::spawn_blocking(move || pi_integration_status(&paths))
-                .await
-                .context("probe Pi integration status")??;
-            Ok(Some(pi_state(status)))
+            let status = tokio::task::spawn_blocking(move || {
+                if !pi_detected(&paths) {
+                    return Ok(None);
+                }
+                pi_integration_status(&paths).map(Some)
+            })
+            .await
+            .context("probe Pi integration status")??;
+            Ok(status.map(pi_state))
         })
     }
 }
@@ -420,7 +465,11 @@ impl AgentHarness for AgyHarness {
 
     fn uninstall<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            if uninstall_agy_hooks(paths)? {
+            let paths = paths.clone();
+            let removed = tokio::task::spawn_blocking(move || uninstall_agy_hooks(&paths))
+                .await
+                .context("uninstall Antigravity hooks")??;
+            if removed {
                 Ok("Ciao's Antigravity CLI (`agy`) Agent Session hooks were removed. Every other hook in `~/.gemini/config/hooks.json` was preserved.".into())
             } else {
                 Ok("Ciao's Antigravity CLI (`agy`) Agent Session hooks are not installed.".into())
@@ -430,9 +479,13 @@ impl AgentHarness for AgyHarness {
 
     fn cli_status<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
+            let paths = paths.clone();
+            let status = tokio::task::spawn_blocking(move || agy_integration_status(&paths))
+                .await
+                .context("inspect Antigravity integration status")??;
             Ok(format!(
                 "Ciao Antigravity CLI (`agy`) Agent Session hooks (read-only, agy {PINNED_AGY_VERSION}+): {}",
-                agy_integration_status(paths)?.label()
+                status.label()
             ))
         })
     }
@@ -443,10 +496,15 @@ impl AgentHarness for AgyHarness {
     ) -> HarnessFuture<'a, Result<Option<IntegrationState>>> {
         Box::pin(async move {
             let paths = paths.clone();
-            let status = tokio::task::spawn_blocking(move || agy_integration_status(&paths))
-                .await
-                .context("probe Antigravity integration status")??;
-            Ok(agy_state(status))
+            let status = tokio::task::spawn_blocking(move || {
+                let Some(version) = installed_agy_version(&paths).ok().flatten() else {
+                    return Ok(None);
+                };
+                agy_integration_status_with_version(&paths, Some(Some(version))).map(Some)
+            })
+            .await
+            .context("probe Antigravity integration status")??;
+            Ok(status.and_then(agy_state))
         })
     }
 

@@ -402,4 +402,62 @@ mod tests {
         sighted("fixture-reload", "3.1.4", "ahead", "3.0.0");
         assert_eq!(fix_for("fixture-reload").as_deref(), Some("0.1.43"));
     }
+
+    #[test]
+    fn agy_vendor_entry_parses_covers_and_resolves_ahead_and_major_sightings() {
+        let _held = test_lock();
+        let (previous_meta, previous_sighting, previous_fix) = {
+            let state = lock();
+            (
+                state.meta.clone(),
+                state.sightings.get("agy").cloned(),
+                state.fixes.get("agy").cloned(),
+            )
+        };
+
+        let released = meta("0.1.69", "agy", "1.6.0");
+        assert_eq!(released.vendors["agy"].pinned, "1.6.0");
+        assert!(covers(&released, "agy", "1.6.0"));
+        assert!(covers(&released, "agy", "1.6.4"));
+        assert!(
+            !covers(&released, "agy", "1.7.0"),
+            "1.7.0 would run ahead on 1.6.0, not grounded"
+        );
+        assert!(
+            !covers(&released, "agy", "1.5.20"),
+            "below the released 1.6.0 floor is not covered"
+        );
+
+        // Ahead minor sighting against current 1.5.20 pin resolves once 0.1.69 pins 1.6.0.
+        apply_meta(released);
+        sighted("agy", "1.6.2", "ahead", "1.5.20");
+        assert_eq!(fix_for("agy").as_deref(), Some("0.1.69"));
+
+        // Major bump sighting resolves when a release pins that major.
+        sighted("agy", "2.0.1", "unsupported", "1.5.20");
+        assert_eq!(fix_for("agy"), None);
+        apply_meta(meta("0.1.70", "agy", "2.0.0"));
+        assert_eq!(fix_for("agy").as_deref(), Some("0.1.70"));
+
+        // Restore process-wide state so sibling tests exercising `agy` registrations are unaffected.
+        let mut state = lock();
+        state.meta = previous_meta;
+        match previous_sighting {
+            Some(sighting) => {
+                state.sightings.insert("agy".into(), sighting);
+            }
+            None => {
+                state.sightings.remove("agy");
+            }
+        }
+        match previous_fix {
+            Some(fix) => {
+                state.fixes.insert("agy".into(), fix);
+            }
+            None => {
+                state.fixes.remove("agy");
+            }
+        }
+        resolve_locked(&mut state);
+    }
 }

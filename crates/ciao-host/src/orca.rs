@@ -12,7 +12,7 @@ use std::{
 };
 
 use nix::{libc, unistd::Uid};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     fs::{self, OpenOptions},
@@ -21,12 +21,16 @@ use tokio::{
     time::timeout,
 };
 
-use crate::host_protocol::{HostProtocolError, valid_tab_label};
+pub(crate) use crate::host_protocol::orca_protocol::{MAX_ROWS, valid_workspace_id as uuid};
+pub use crate::host_protocol::orca_protocol::{OrcaSnapshot, Pane, Repository, Tab, Worktree};
 use crate::workspace::sanitize_tab_label;
 
-const MAX_ROWS: usize = 128;
 const METADATA_LIMIT: u64 = 16 * 1024;
 const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
+/// Per-candidate discovery/attach budget so a hung desktop Orca socket never starves fallback to
+/// headless `~/.orca` inside the outer deadline.
+pub(super) const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ordered, reviewed candidate directories for local Orca runtimes.
 ///
@@ -94,131 +98,6 @@ impl OrcaConfig {
 
     fn profiles(&self) -> &[PathBuf] {
         &self.profiles
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum OrcaSnapshot {
-    Available {
-        repositories: Vec<Repository>,
-        truncated: bool,
-        can_attach: bool,
-        can_remove_worktrees: bool,
-    },
-    Unavailable,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Repository {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub folder: bool,
-    pub id: String,
-    pub name: String,
-    pub worktrees: Vec<Worktree>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Worktree {
-    pub id: String,
-    pub name: String,
-    pub tabs: Vec<Tab>,
-    pub removable: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Tab {
-    pub id: String,
-    pub name: String,
-    pub panes: Vec<Pane>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Pane {
-    pub key: String,
-    pub name: String,
-}
-
-pub(crate) use valid_workspace_id as uuid;
-pub(crate) fn valid_workspace_id(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            }
-        })
-}
-
-impl OrcaSnapshot {
-    pub(crate) fn validate(&self) -> Result<(), HostProtocolError> {
-        let Self::Available { repositories, .. } = self else {
-            return Ok(());
-        };
-        fn valid_rows<T>(rows: &[T], id: impl Fn(&T) -> &str) -> bool {
-            let mut seen = BTreeSet::new();
-            rows.len() <= MAX_ROWS && rows.iter().all(|row| seen.insert(id(row)))
-        }
-        let valid = valid_rows(repositories, |r| &r.id)
-            && repositories.iter().all(|r| {
-                uuid(&r.id)
-                    && valid_tab_label(&r.name)
-                    && valid_rows(&r.worktrees, |w| &w.id)
-                    && r.worktrees.iter().all(|w| {
-                        uuid(&w.id)
-                            && valid_tab_label(&w.name)
-                            && valid_rows(&w.tabs, |t| &t.id)
-                            && w.tabs.iter().all(|t| {
-                                uuid(&t.id)
-                                    && valid_tab_label(&t.name)
-                                    && !t.panes.is_empty()
-                                    && valid_rows(&t.panes, |p| &p.key)
-                                    && t.panes.iter().all(|p| {
-                                        valid_tab_label(&p.name)
-                                            && p.key.split_once(':').is_some_and(|(tab, leaf)| {
-                                                tab == t.id && uuid(leaf)
-                                            })
-                                    })
-                            })
-                    })
-            });
-        valid
-            .then_some(())
-            .ok_or(HostProtocolError::InvalidControlValue)
-    }
-
-    pub(crate) fn shorten(&mut self) -> bool {
-        let Self::Available {
-            repositories,
-            truncated,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        let Some(repo) = repositories.last_mut() else {
-            return false;
-        };
-        *truncated = true;
-        if let Some(worktree) = repo.worktrees.last_mut() {
-            if let Some(tab) = worktree.tabs.last_mut() {
-                if tab.panes.len() > 1 {
-                    tab.panes.pop();
-                } else {
-                    worktree.tabs.pop();
-                }
-            } else {
-                repo.worktrees.pop();
-            }
-        } else {
-            repositories.pop();
-        }
-        true
     }
 }
 
@@ -410,10 +289,16 @@ pub(crate) async fn snapshot(
     include_folders: bool,
     credentials: Option<&Path>,
 ) -> OrcaSnapshot {
-    timeout(Duration::from_secs(3), async {
+    timeout(SNAPSHOT_TIMEOUT, async {
         let mut fallback = None;
         for rt in Runtime::candidates(config).await {
-            let Some(snap) = snapshot_runtime(&rt, tabs, include_folders, credentials).await else {
+            let Some(snap) = timeout(
+                CANDIDATE_TIMEOUT,
+                snapshot_runtime(&rt, tabs, include_folders, credentials),
+            )
+            .await
+            .ok()
+            .flatten() else {
                 continue;
             };
             if matches!(
@@ -547,9 +432,11 @@ fn catalog(
         if !local_project(row) || (folder && !include_folders) {
             continue;
         }
-        if index.insert(id, repositories.len()).is_some() {
-            return None;
+        if index.contains_key(id) {
+            crate::drift::note("orca", "catalog", "duplicate", "repository", None);
+            continue;
         }
+        index.insert(id, repositories.len());
         repositories.push(Repository {
             folder,
             id: id.into(),
@@ -558,6 +445,7 @@ fn catalog(
         });
     }
     let mut paths = BTreeMap::new();
+    let mut seen_worktree_instances = BTreeSet::new();
     for row in wt_rows.iter().take(MAX_ROWS) {
         let Some(&r) = row["repoId"].as_str().and_then(|k| index.get(k)) else {
             continue;
@@ -569,10 +457,16 @@ fn catalog(
         let Some(key) = row["id"].as_str() else {
             continue;
         };
-        let entries = &mut repositories[r].worktrees;
-        if paths.insert(key, (r, entries.len())).is_some() {
-            return None;
+        if paths.contains_key(key) {
+            crate::drift::note("orca", "catalog", "duplicate", "worktree", None);
+            continue;
         }
+        if !seen_worktree_instances.insert((r, id)) {
+            crate::drift::note("orca", "catalog", "duplicate", "worktree_instance", None);
+            continue;
+        }
+        let entries = &mut repositories[r].worktrees;
+        paths.insert(key, (r, entries.len()));
         entries.push(Worktree {
             id: id.into(),
             name: name(row, "displayName", "Worktree"),
@@ -594,6 +488,7 @@ fn catalog(
         let Some(leaf) = row["leafId"].as_str().filter(|id| uuid(id)) else {
             continue;
         };
+        let key = format!("{tab_id}:{leaf}");
         let tabs = &mut repositories[r].worktrees[w].tabs;
         let slot = tabs.iter().position(|t| t.id == tab_id).unwrap_or_else(|| {
             tabs.push(Tab {
@@ -604,9 +499,13 @@ fn catalog(
             tabs.len() - 1
         });
         let panes = &mut tabs[slot].panes;
+        if panes.iter().any(|pane| pane.key == key) {
+            crate::drift::note("orca", "catalog", "duplicate", "pane", None);
+            continue;
+        }
         let fallback = format!("Pane {}", panes.len() + 1);
         panes.push(Pane {
-            key: format!("{tab_id}:{leaf}"),
+            key,
             name: name(row, "paneTitle", &fallback),
         });
     }
@@ -920,6 +819,145 @@ mod tests {
         );
         let matched = Runtime::discover_id(&config, runtime_id).await.unwrap();
         assert_eq!(matched.profile, headless);
+    }
+
+    #[tokio::test]
+    async fn snapshot_falls_back_when_primary_socket_hangs() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("desktop");
+        let headless = dir.path().join("headless");
+        for p in [&desktop, &headless] {
+            std::fs::create_dir(p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let write_meta = |profile: &Path, runtime_id: &str, sock: &Path| {
+            let meta = json!({
+                "runtimeId": runtime_id,
+                "authToken": "tok-test",
+                "transports": [{"kind": "unix", "endpoint": sock}]
+            });
+            let path = profile.join("orca-runtime.json");
+            std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // Hung desktop socket: accepts connections and never replies.
+        let hung_sock = desktop.join("o-hung.sock");
+        let hung_listener = UnixListener::bind(&hung_sock).unwrap();
+        write_meta(&desktop, "11111111-1111-4111-8111-111111111111", &hung_sock);
+        let hung_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = hung_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let live_sock = headless.join("o-live.sock");
+        let listener = UnixListener::bind(&live_sock).unwrap();
+        let runtime_id = "22222222-2222-4222-8222-222222222222";
+        write_meta(&headless, runtime_id, &live_sock);
+
+        let repo_id = "00000000-0000-4000-8000-000000000011";
+        let instance_id = "00000000-0000-4000-8000-000000000012";
+        let live_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let result = match req["method"].as_str().unwrap_or_default() {
+                        "status.get" => json!({"capabilities": []}),
+                        "repo.list" => json!({"repos": [{
+                            "id": repo_id, "kind": "folder", "displayName": "remote://~"
+                        }]}),
+                        "worktree.list" => json!({"worktrees": [{
+                            "id": "folder:home", "repoId": repo_id, "hostId": "local",
+                            "instanceId": instance_id, "displayName": "tester",
+                            "isMainWorktree": true
+                        }]}),
+                        "terminal.list" => json!({"terminals": []}),
+                        _ => json!({}),
+                    };
+                    let reply = json!({
+                        "id": req["id"],
+                        "ok": true,
+                        "result": result,
+                        "_meta": {"runtimeId": runtime_id}
+                    });
+                    let mut bytes = serde_json::to_vec(&reply).unwrap();
+                    bytes.push(b'\n');
+                    let _ = write_half.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let config = OrcaConfig::from_profiles(vec![desktop, headless]);
+        let snap = snapshot(&config, true, true, None).await;
+        hung_server.abort();
+        live_server.abort();
+        let OrcaSnapshot::Available { repositories, .. } = snap else {
+            panic!("hung primary socket must not starve fallback headless Orca runtime");
+        };
+        assert_eq!(repositories.len(), 1);
+        assert_eq!(repositories[0].id, repo_id);
+    }
+
+    #[test]
+    fn catalog_deduplicates_duplicate_panes_and_worktree_instances_instead_of_failing() {
+        let repo_id = "00000000-0000-4000-8000-000000000021";
+        let instance_id = "00000000-0000-4000-8000-000000000022";
+        let tab_id = "00000000-0000-4000-8000-000000000023";
+        let leaf_id = "00000000-0000-4000-8000-000000000024";
+        let repos = json!({"repos": [
+            {"id": repo_id, "kind": "folder", "displayName": "alpha"},
+            {"id": repo_id, "kind": "folder", "displayName": "alpha-dup"}
+        ]});
+        let worktrees = json!({"worktrees": [
+            {
+                "id": "wt-1", "repoId": repo_id, "hostId": "local",
+                "instanceId": instance_id, "displayName": "main", "isMainWorktree": true
+            },
+            {
+                "id": "wt-2", "repoId": repo_id, "hostId": "local",
+                "instanceId": instance_id, "displayName": "dup-instance", "isMainWorktree": false
+            }
+        ]});
+        let terminals = json!({"terminals": [
+            {
+                "worktreeId": "wt-1", "tabId": tab_id, "leafId": leaf_id,
+                "executionHostId": "local", "connected": true, "orphaned": false,
+                "title": "Claude", "paneTitle": "Pane 1"
+            },
+            {
+                "worktreeId": "wt-1", "tabId": tab_id, "leafId": leaf_id,
+                "executionHostId": "local", "connected": true, "orphaned": false,
+                "title": "Claude", "paneTitle": "Pane 1 dup"
+            }
+        ]});
+        let OrcaSnapshot::Available { repositories, .. } =
+            catalog(&repos, &worktrees, &terminals, true)
+                .expect("duplicate vendor rows must deduplicate instead of discarding snapshot")
+        else {
+            panic!("expected Available snapshot");
+        };
+        assert_eq!(repositories.len(), 1);
+        assert_eq!(repositories[0].worktrees.len(), 1);
+        assert_eq!(repositories[0].worktrees[0].tabs.len(), 1);
+        assert_eq!(repositories[0].worktrees[0].tabs[0].panes.len(), 1);
+        assert_eq!(
+            repositories[0].worktrees[0].tabs[0].panes[0].key,
+            format!("{tab_id}:{leaf_id}")
+        );
     }
 
     /// Run only against a disposable profile containing at least one connected test terminal.

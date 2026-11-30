@@ -2995,6 +2995,151 @@ fn require_version(version: u8) -> Result<(), AgentProtocolError> {
     }
 }
 
+/// Object-safe boxed future for cross-layer dependency inversion traits.
+pub(crate) type ContractFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Everything an alert says about one session, assembled by the session owner because only it
+/// can read a conversation's timeline or name the tab a route lands in.
+#[derive(Debug, Default, Clone)]
+pub struct NotificationFacts {
+    /// The project directory's display name.
+    pub workspace: String,
+    /// The multiplexer tab's own name, when a live route can name one.
+    pub tab: Option<String>,
+    /// The newest prompt's first line. Kept for a phone that predates `reply`.
+    pub subject: Option<String>,
+    /// The beginning of what the agent last said — the line a person actually needs to decide
+    /// whether to pick the phone up.
+    pub reply: Option<String>,
+}
+
+/// Bounded, privacy-safe summary of one managed session record, shared across the managed
+/// directory, peer delegation, and Live Activity projection without coupling them.
+#[derive(Debug, Clone)]
+pub(crate) struct ManagedSessionSummary {
+    pub(crate) session_id: String,
+    pub(crate) presence: String,
+    pub(crate) stored_reason: Option<String>,
+    pub(crate) workspace_label: String,
+    pub(crate) process_generation: u64,
+    pub(crate) updated_at: u64,
+}
+
+/// Point-in-time binding between a shared Codex backend and one interactive terminal displaying
+/// a thread. Host-only value type owned by `host.agent_contract` so `host.agent_runtime` never
+/// depends upward on `host.codex_identity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalBinding {
+    pub(crate) tui_pid: u32,
+    pub(crate) tui_identity: String,
+    pub(crate) server_pid: u32,
+    pub(crate) server_identity: String,
+    pub(crate) generation: u64,
+    pub(crate) thread_id: String,
+    pub(crate) status_directory: std::path::PathBuf,
+}
+
+impl TerminalBinding {
+    pub(crate) fn same_incarnations(&self, other: &Self) -> bool {
+        self.tui_pid == other.tui_pid
+            && self.tui_identity == other.tui_identity
+            && self.server_pid == other.server_pid
+            && self.server_identity == other.server_identity
+            && self.thread_id == other.thread_id
+            && self.status_directory == other.status_directory
+    }
+}
+
+/// Prior ancestry-authenticated hook producer, persisted beside the keyed conversation and
+/// TUI nonce. This is lineage, NOT measurement of the current executable or its version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BackendLineage {
+    pub(crate) backend_pid: u32,
+    pub(crate) backend_identity: String,
+    pub(crate) adapter_version: String,
+    pub(crate) tui_pid: u32,
+    pub(crate) tui_identity: String,
+    /// Original hook directory. Legacy records cannot admit a new TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) status_directory: Option<std::path::PathBuf>,
+}
+
+impl BackendLineage {
+    pub(crate) fn from_hook(binding: &TerminalBinding, adapter_version: String) -> Self {
+        Self {
+            backend_pid: binding.server_pid,
+            backend_identity: binding.server_identity.clone(),
+            adapter_version,
+            tui_pid: binding.tui_pid,
+            tui_identity: binding.tui_identity.clone(),
+            status_directory: Some(binding.status_directory.clone()),
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.backend_pid > 0
+            && self.tui_pid > 0
+            && self.backend_pid != self.tui_pid
+            && [&self.backend_identity, &self.tui_identity]
+                .iter()
+                .all(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+            && valid_token(&self.adapter_version).is_ok()
+            && self.status_directory.as_ref().is_none_or(|directory| {
+                directory.is_absolute() && directory.as_os_str().len() <= 4096
+            })
+    }
+
+    pub(crate) fn matches_backend(&self, binding: &TerminalBinding) -> bool {
+        self.valid()
+            && self.backend_pid == binding.server_pid
+            && self.backend_identity == binding.server_identity
+    }
+
+    pub(crate) fn admits_native_join(&self, binding: &TerminalBinding) -> bool {
+        self.matches_backend(binding)
+            && self.status_directory.as_ref() == Some(&binding.status_directory)
+    }
+
+    pub(crate) fn matches(&self, binding: &TerminalBinding, version: &str) -> bool {
+        self.valid()
+            && self.backend_pid == binding.server_pid
+            && self.backend_identity == binding.server_identity
+            && self.tui_pid == binding.tui_pid
+            && self.tui_identity == binding.tui_identity
+            && self.adapter_version == version
+            && self
+                .status_directory
+                .as_ref()
+                .is_none_or(|directory| directory == &binding.status_directory)
+    }
+}
+
+/// Memory-only native executable proof carried through `host.agent_runtime` behind a trait so
+/// the canonical supervisor never depends upward on `host.codex_identity`.
+pub(crate) trait DerivedAdmissionProof: Send + Sync + std::fmt::Debug {
+    fn covers(&self, lineage: &BackendLineage, binding: &TerminalBinding) -> bool;
+    fn versions(&self) -> (&str, &str);
+    fn revalidate<'a>(
+        &'a self,
+        paths: &'a crate::storage::CiaoPaths,
+        binding: &'a TerminalBinding,
+    ) -> ContractFuture<'a, bool>;
+    #[cfg(test)]
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
+}
+
+/// Read-only terminal status probe injected into the supervisor so `host.agent_runtime` never
+/// depends upward on `host.codex_identity`.
+pub(crate) trait TerminalBindingProbe: Send + Sync + std::fmt::Debug {
+    fn revalidate<'a>(&'a self, binding: &'a TerminalBinding) -> ContractFuture<'a, bool>;
+    fn live_bindings<'a>(
+        &'a self,
+        directory: &'a std::path::Path,
+    ) -> ContractFuture<'a, Vec<TerminalBinding>>;
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

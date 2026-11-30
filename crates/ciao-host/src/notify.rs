@@ -9,8 +9,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::Write,
-    process::{Command, Stdio},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::Arc,
     time::Duration,
 };
@@ -598,22 +599,7 @@ fn live_activity_retry_delay(failures: u32) -> u64 {
         .min(LIVE_ACTIVITY_MAX_RETRY_SECONDS)
 }
 
-/// Everything an alert says about one session, assembled by the session owner because only it
-/// can read a conversation's timeline or name the tab a route lands in.
-#[derive(Debug, Default, Clone)]
-pub struct NotificationFacts {
-    /// The project directory's display name.
-    pub workspace: String,
-    /// The multiplexer tab's own name, when a live route can name one. The disambiguating fact
-    /// on a machine running four conversations in one project, where the workspace says the
-    /// same word four times.
-    pub tab: Option<String>,
-    /// The newest prompt's first line. Kept for a phone that predates `reply`.
-    pub subject: Option<String>,
-    /// The beginning of what the agent last said — the line a person actually needs to decide
-    /// whether to pick the phone up.
-    pub reply: Option<String>,
-}
+pub use crate::agent_protocol::NotificationFacts;
 
 /// What the extension decrypts and shows: which machine, which project, which tab, which
 /// conversation, and what it wants. Facts, not sentences — rendering is the device's job, and a
@@ -979,19 +965,64 @@ fn post_live_activity(
     )
 }
 
+const MAX_RELAY_RESPONSE_BYTES: u64 = 16 * 1024;
+
+fn curl_binary() -> PathBuf {
+    for candidate in ["/usr/bin/curl", "/bin/curl"] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+    }
+    PathBuf::from("curl")
+}
+
+/// Ensures `curl` is always killed and reaped on early error (stdin write error, oversized body)
+/// so failed push deliveries never leak zombie processes.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child present until wait or drop")
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0
+            .take()
+            .expect("child present until wait or drop")
+            .wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// The status, and whatever short text the relay sent with it.
 ///
 /// The body is read because a bare 502 is not something anyone can act on — the whole reason this
 /// branch spent a day guessing is that a failure that names itself is worth more than three
 /// confident theories. It is bounded and only ever logged, never parsed or branched on here.
 fn post_json(relay: &str, body: &str) -> Result<(u16, String)> {
+    post_json_with_binary(&curl_binary(), relay, body)
+}
+
+fn post_json_with_binary(curl: &Path, relay: &str, body: &str) -> Result<(u16, String)> {
     if !valid_relay_url(relay) {
         bail!("the notification relay must be a plain https:// URL");
     }
-    let mut child = Command::new("curl")
+    let spawned = Command::new(curl)
         .args([
+            "--disable",
             "--silent",
             "--show-error",
+            "--proto",
+            "=https",
             "--max-time",
             &CURL_MAX_SECONDS.to_string(),
             "--write-out",
@@ -1002,22 +1033,43 @@ fn post_json(relay: &str, body: &str) -> Result<(u16, String)> {
             "content-type: application/json",
             "--data-binary",
             "@-",
+            "--",
         ])
         .arg(relay)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .context("execute curl")?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("curl stdin was not piped"))?
-        .write_all(body.as_bytes())
-        .context("write the push body")?;
-    let output = child.wait_with_output().context("wait for curl")?;
+    let mut guard = ChildGuard(Some(spawned));
+    {
+        let mut stdin = guard
+            .child_mut()
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("curl stdin was not piped"))?;
+        stdin
+            .write_all(body.as_bytes())
+            .context("write the push body")?;
+    }
+    let mut stdout_bytes = Vec::new();
+    {
+        let stdout = guard
+            .child_mut()
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("curl stdout was not piped"))?;
+        stdout
+            .take(MAX_RELAY_RESPONSE_BYTES + 1)
+            .read_to_end(&mut stdout_bytes)
+            .context("read curl response")?;
+    }
+    if stdout_bytes.len() as u64 > MAX_RELAY_RESPONSE_BYTES {
+        bail!("notification relay response exceeded byte bound");
+    }
+    let _status = guard.wait().context("wait for curl")?;
     // `--write-out` appends the status after the body, on its own line.
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let (body, status) = stdout
         .trim_end()
         .rsplit_once('\n')
@@ -2080,5 +2132,60 @@ mod tests {
     fn decode(sealed: &str) -> Vec<u8> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         URL_SAFE_NO_PAD.decode(sealed).unwrap()
+    }
+
+    #[test]
+    fn post_json_passes_hardened_curl_flags_and_bounds_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let args_log = temp.path().join("args.txt");
+        let fake_curl = temp.path().join("fake-curl.sh");
+        std::fs::write(
+            &fake_curl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > /dev/null\nprintf 'accepted\\n200\\n'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (status, detail) = post_json_with_binary(
+            &fake_curl,
+            "https://example.invalid/notify",
+            "{\"ok\":true}",
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(detail, "accepted");
+        let args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "--disable"),
+            "missing --disable: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--proto", "=https"]),
+            "missing --proto =https: {args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "--"), "missing --: {args:?}");
+
+        let noisy_curl = temp.path().join("noisy-curl.sh");
+        std::fs::write(
+            &noisy_curl,
+            "#!/bin/sh\ncat > /dev/null\ndd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'x'\nprintf '\\n200\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&noisy_curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err =
+            post_json_with_binary(&noisy_curl, "https://example.invalid/notify", "{}").unwrap_err();
+        assert!(
+            err.to_string().contains("byte bound"),
+            "expected byte bound rejection, got: {err:#}"
+        );
     }
 }

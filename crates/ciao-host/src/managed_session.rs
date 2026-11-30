@@ -128,7 +128,9 @@ impl WorkerLauncher {
         // daemon gets one bounded attempt to restore the pinned artifact — never to accept the
         // drifted one — before the refusal surfaces exactly as it always did. The person who
         // tapped Start gets a time-bounded repair attempt instead of an immediate refusal.
-        let runtime = match ManagedRuntime::resolve(&self.sdk_prefix, &self.worker_entrypoint) {
+        let runtime = match ManagedRuntime::resolve_async(&self.sdk_prefix, &self.worker_entrypoint)
+            .await
+        {
             Ok(runtime) => runtime,
             Err(reason) => {
                 let restored = crate::claude_managed_integration::try_restore_managed_claude_once(
@@ -139,7 +141,8 @@ impl WorkerLauncher {
                 if !restored {
                     return Err(reason.reason());
                 }
-                ManagedRuntime::resolve(&self.sdk_prefix, &self.worker_entrypoint)
+                ManagedRuntime::resolve_async(&self.sdk_prefix, &self.worker_entrypoint)
+                    .await
                     .map_err(|issue| issue.reason())?
             }
         };
@@ -188,7 +191,9 @@ impl WorkerLauncher {
         session_name: &str,
         vendor_session: &str,
     ) -> Option<String> {
-        let runtime = ManagedRuntime::resolve(&self.sdk_prefix, &self.worker_entrypoint).ok()?;
+        let runtime = ManagedRuntime::resolve_async(&self.sdk_prefix, &self.worker_entrypoint)
+            .await
+            .ok()?;
         let home = crate::pty::resolve_account().ok()?.home;
         let config = crate::workspace::WorkspaceConfig::for_home(&home);
         let request = crate::workspace::HandbackRequest {
@@ -296,6 +301,9 @@ pub(crate) use crate::agent_protocol::CODE_MODE_TERMINAL_ONLY;
 #[derive(Debug, Clone)]
 pub(crate) struct ManagedSessionDirectory {
     store: Arc<Mutex<ManagedMetadataStore>>,
+    /// Serializes disk persistence independently of `store` so `atomic_write_private` (`fsync`)
+    /// never blocks read-only state queries.
+    persist_lock: Arc<Mutex<()>>,
     launcher: Arc<ManagedLauncher>,
     /// Root of the workspace scan. Held here rather than passed per call because the list and
     /// the start that follows it must scan the same tree, or an ID the phone was just offered
@@ -310,15 +318,7 @@ pub(crate) struct ManagedSessionDirectory {
     launching: Arc<Mutex<HashMap<String, Option<WorkerExit>>>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ManagedSessionSummary {
-    pub(crate) session_id: String,
-    pub(crate) presence: String,
-    pub(crate) stored_reason: Option<String>,
-    pub(crate) workspace_label: String,
-    pub(crate) process_generation: u64,
-    pub(crate) updated_at: u64,
-}
+pub(crate) use crate::agent_protocol::ManagedSessionSummary;
 
 impl ManagedSessionDirectory {
     pub(crate) fn load(path: &Path, home: &Path, launcher: ManagedLauncher) -> Result<Self> {
@@ -341,6 +341,7 @@ impl ManagedSessionDirectory {
         }
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
+            persist_lock: Arc::new(Mutex::new(())),
             launcher: Arc::new(launcher),
             home: home.to_owned(),
             restart_resumable: Arc::new(Mutex::new(restart_resumable)),
@@ -538,12 +539,15 @@ impl ManagedSessionDirectory {
         session_id: &str,
         live_terminals: &HashSet<String>,
     ) -> Option<AgentSessionSnapshot> {
-        let store = self.store.lock();
-        let record = store
-            .records
-            .iter()
-            .find(|record| record.session_id == session_id && record.presence == "stored")?;
-        let descriptor = stored_descriptor(record, live_terminals);
+        let record = {
+            let store = self.store.lock();
+            store
+                .records
+                .iter()
+                .find(|record| record.session_id == session_id && record.presence == "stored")
+                .cloned()?
+        };
+        let descriptor = stored_descriptor(&record, live_terminals);
         Some(AgentSessionSnapshot {
             v: AGENT_PROTOCOL_VERSION,
             session_id: descriptor.session_id,
@@ -601,11 +605,17 @@ impl ManagedSessionDirectory {
         &self,
         live_terminals: &HashSet<String>,
     ) -> Vec<AgentSessionDescriptor> {
-        let store = self.store.lock();
-        store
-            .records
+        let records: Vec<ManagedRecord> = {
+            let store = self.store.lock();
+            store
+                .records
+                .iter()
+                .filter(|record| record.presence == "stored")
+                .cloned()
+                .collect()
+        };
+        records
             .iter()
-            .filter(|record| record.presence == "stored")
             .map(|record| stored_descriptor(record, live_terminals))
             .collect()
     }
@@ -877,17 +887,16 @@ impl ManagedSessionDirectory {
         }
         // Derived here rather than threaded from each caller, because the rule is the same for
         // every route that reaches this point: a worker resuming somebody else's conversation
-        // continues it in the mode that conversation was already in. A takeover of a terminal
-        // running `bypassPermissions` used to hand the phone a session that stopped to ask about
-        // every tool call — the same conversation, behaving differently for no visible reason.
-        // A fresh start has nothing to inherit and keeps the worker's own default.
-        let permission_mode = resume_vendor_session
-            .as_deref()
-            .and_then(crate::claude_transcript::recent_permission_mode);
-        // Read from the same tail, for the same reason.
-        let model = resume_vendor_session
-            .as_deref()
-            .and_then(crate::claude_transcript::recent_model);
+        // continues it in the mode that conversation was already in. Run on the blocking pool
+        // in one bounded tail scan so async runtime threads never perform 1 MiB JSONL I/O.
+        let (permission_mode, model) = match resume_vendor_session.clone() {
+            Some(vendor) => tokio::task::spawn_blocking(move || {
+                crate::claude_transcript::recent_permission_mode_and_model(&vendor)
+            })
+            .await
+            .unwrap_or((None, None)),
+            None => (None, None),
+        };
         let spec = LaunchSpec {
             session_id: session_id.clone(),
             workspace_path: path.clone(),
@@ -1128,12 +1137,14 @@ impl ManagedSessionDirectory {
         }
         // Same rule as a takeover: a resumed conversation comes back in the mode it was left in
         // rather than reverting to `default` because the worker behind it restarted.
-        let permission_mode = vendor_session
-            .as_deref()
-            .and_then(crate::claude_transcript::recent_permission_mode);
-        let model = vendor_session
-            .as_deref()
-            .and_then(crate::claude_transcript::recent_model);
+        let (permission_mode, model) = match vendor_session.clone() {
+            Some(vendor) => tokio::task::spawn_blocking(move || {
+                crate::claude_transcript::recent_permission_mode_and_model(&vendor)
+            })
+            .await
+            .unwrap_or((None, None)),
+            None => (None, None),
+        };
         let spec = LaunchSpec {
             session_id: session_id.to_owned(),
             workspace_path,
@@ -1264,7 +1275,11 @@ impl ManagedSessionDirectory {
     fn persist(&self) {
         // Persistence failure must not take live state down with it; the store
         // reloads from the last good file and the next mutation retries.
-        let _ = self.store.lock().persist();
+        // Serialize writes with `persist_lock` while cloning `store` quickly so `fsync` never
+        // blocks read-only state queries.
+        let _persist = self.persist_lock.lock();
+        let snapshot = self.store.lock().clone();
+        let _ = snapshot.persist();
     }
 }
 
@@ -1501,7 +1516,7 @@ struct ManagedMetadataFile {
     lifecycle: Vec<LifecycleOutcome>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ManagedMetadataStore {
     path: PathBuf,
     key: [u8; 32],

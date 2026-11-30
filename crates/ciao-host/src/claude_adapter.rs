@@ -100,6 +100,10 @@ pub(crate) enum ClaudeHookEventFrame {
         /// decode only ever rejects the one transient event that had something to say.
         #[serde(skip_serializing_if = "Option::is_none")]
         unrecognized_event: Option<String>,
+        /// Unrecognized `SessionStart` source token forwarded from the hook subprocess so the
+        /// daemon records it in the durable drift ledger (Spec 017 §4.2). Absent when none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unrecognized_source: Option<String>,
         /// `SessionStart` from anything but a fresh start (Spec 025). Absent when false, for the
         /// same canonical-bytes reason as the drift name above.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -139,9 +143,15 @@ pub(crate) enum ClaudeHookEventFrame {
     },
 }
 
+struct DecodedHeartbeat {
+    unrecognized_event: Option<String>,
+    unrecognized_source: Option<String>,
+    context_reset: bool,
+}
+
 /// The heartbeat with its optional payloads. Strict like every hook frame — the fields beyond the
-/// unit shape are the sanitized name of an unrecognized vendor event and the context-reset flag.
-fn decode_heartbeat_frame(value: &Value) -> Result<(Option<String>, bool), AgentProtocolError> {
+/// unit shape are the sanitized drift names and the context-reset flag.
+fn decode_heartbeat_frame(value: &Value) -> Result<DecodedHeartbeat, AgentProtocolError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Frame {
@@ -150,6 +160,8 @@ fn decode_heartbeat_frame(value: &Value) -> Result<(Option<String>, bool), Agent
         message_type: String,
         #[serde(default)]
         unrecognized_event: Option<String>,
+        #[serde(default)]
+        unrecognized_source: Option<String>,
         #[serde(default)]
         context_reset: bool,
     }
@@ -161,7 +173,11 @@ fn decode_heartbeat_frame(value: &Value) -> Result<(Option<String>, bool), Agent
         &frame.message_type,
         "heartbeat",
     )?;
-    Ok((frame.unrecognized_event, frame.context_reset))
+    Ok(DecodedHeartbeat {
+        unrecognized_event: frame.unrecognized_event,
+        unrecognized_source: frame.unrecognized_source,
+        context_reset: frame.context_reset,
+    })
 }
 
 impl AttachedAgentAdapter for ClaudeAttachedAdapter {
@@ -302,11 +318,14 @@ impl AttachedAgentAdapter for ClaudeAttachedAdapter {
                 NormalizedAdapterEvent::Registration
             }
             "heartbeat" => {
-                let (unrecognized, context_reset) = decode_heartbeat_frame(&value)?;
-                if let Some(name) = unrecognized {
+                let heartbeat = decode_heartbeat_frame(&value)?;
+                if let Some(name) = heartbeat.unrecognized_event {
                     crate::drift::note("claude", "hook_event", "unknown_event", &name, None);
                 }
-                if context_reset {
+                if let Some(source) = heartbeat.unrecognized_source {
+                    crate::drift::note("claude", "session_start", "unknown_source", &source, None);
+                }
+                if heartbeat.context_reset {
                     NormalizedAdapterEvent::ContextReset
                 } else {
                     NormalizedAdapterEvent::Heartbeat

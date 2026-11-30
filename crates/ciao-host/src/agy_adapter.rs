@@ -15,8 +15,8 @@ use crate::{
     agent_adapter::{
         AdapterConnectionKind, AttachedAgentAdapter, AttachedHookDialect, AttachedHookOutbound,
         AttachedHookRegister, HarnessFuture, NormalizedAdapterEvent, RestartRecovery, VendorRecord,
-        WhereaboutsDelivery, WireTimelineEntry, decode_entry_frame, decode_turn_frame,
-        decode_unit_frame, frame_type, readopted_hook_registration, validate_frame_header,
+        WhereaboutsDelivery, WireTimelineEntry, decode_entry_frame, decode_unit_frame, frame_type,
+        readopted_hook_registration, validate_frame_header,
     },
     agent_protocol::{AgentCommand, AgentProtocolError, TurnState},
     agent_route::AgentSighting,
@@ -196,10 +196,41 @@ pub(crate) enum AgyHookEventFrame {
     Turn {
         v: u8,
         turn: TurnState,
+        /// Unrecognized `Stop` `terminationReason` token forwarded from the hook subprocess so
+        /// the daemon records it in the durable drift ledger (Spec 017 §4.2). Absent when none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unrecognized_reason: Option<String>,
+    },
+    ChildActivity {
+        v: u8,
+        report: crate::child_activity::ChildReport,
     },
     SessionEnd {
         v: u8,
     },
+}
+
+fn decode_agy_turn_frame(value: Value) -> Result<(TurnState, Option<String>), AgentProtocolError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Frame {
+        v: u8,
+        #[serde(rename = "type")]
+        message_type: String,
+        turn: TurnState,
+        #[serde(default)]
+        unrecognized_reason: Option<String>,
+    }
+    let frame: Frame =
+        serde_json::from_value(value).map_err(|_| AgentProtocolError::MalformedJson)?;
+    validate_frame_header(
+        frame.v,
+        AGY_HOOK_PROTOCOL_VERSION,
+        &frame.message_type,
+        "turn",
+    )?;
+    frame.turn.validate()?;
+    Ok((frame.turn, frame.unrecognized_reason))
 }
 
 fn decode_heartbeat_frame(value: &Value) -> Result<(Option<String>, bool), AgentProtocolError> {
@@ -370,8 +401,15 @@ impl AttachedAgentAdapter for AgyAttachedAdapter {
                     .normalize()?,
             ),
             "turn" => {
-                NormalizedAdapterEvent::Turn(decode_turn_frame(value, AGY_HOOK_PROTOCOL_VERSION)?)
+                let (turn, unrecognized_reason) = decode_agy_turn_frame(value)?;
+                if let Some(reason) = unrecognized_reason {
+                    crate::drift::note("agy", "stop", "unknown_reason", &reason, None);
+                }
+                NormalizedAdapterEvent::Turn(turn)
             }
+            "child_activity" => NormalizedAdapterEvent::ChildActivity(
+                crate::child_activity::decode(value, AGY_HOOK_PROTOCOL_VERSION)?,
+            ),
             "session_end" => {
                 decode_unit_frame(&value, AGY_HOOK_PROTOCOL_VERSION, "session_end")?;
                 NormalizedAdapterEvent::SessionEnded
@@ -579,5 +617,44 @@ mod tests {
             AgyAttachedAdapter.event_applied_frame(None).unwrap(),
             Some(json!({"type": "event_applied", "v": 1}))
         );
+    }
+
+    #[test]
+    fn turn_unrecognized_reason_tallies_and_child_activity_decodes() {
+        let stop = serde_json::to_vec(&json!({
+            "v": 1,
+            "type": "turn",
+            "turn": { "state": "completed" },
+            "unrecognized_reason": "AGY_FUTURE_STOP_REASON"
+        }))
+        .unwrap();
+        assert_eq!(
+            AgyAttachedAdapter.decode_event(&stop).unwrap(),
+            NormalizedAdapterEvent::Turn(TurnState::Completed { run_id: None })
+        );
+        let ledger = crate::drift::snapshot();
+        assert!(ledger.vendors["agy"].signatures.iter().any(|sig| {
+            sig.surface == "stop"
+                && sig.kind == "unknown_reason"
+                && sig.name == "AGY_FUTURE_STOP_REASON"
+        }));
+
+        let child = serde_json::to_vec(&json!({
+            "v": 1,
+            "type": "child_activity",
+            "report": {
+                "ids": ["agy.child.0123456789abcdef"],
+                "state": "started",
+                "observed_us": 42
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            AgyAttachedAdapter.decode_event(&child).unwrap(),
+            NormalizedAdapterEvent::ChildActivity(report)
+                if report.ids == vec!["agy.child.0123456789abcdef"]
+                    && report.state == crate::child_activity::ChildState::Started
+                    && report.observed_us == 42
+        ));
     }
 }

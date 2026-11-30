@@ -24,9 +24,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
+pub use crate::host_protocol::SlashCommand;
+pub(crate) use crate::host_protocol::{
+    MAX_COMMAND_ALIASES, MAX_COMMAND_DESCRIPTION_BYTES, MAX_COMMAND_HINT_BYTES,
+    MAX_COMMAND_NAME_BYTES, MAX_SLASH_COMMANDS,
+};
 use crate::{managed_worker::ManagedRuntime, workspace::read_capped};
 
 /// The provider's word for a pane running Claude Code. Matched exactly: a dialect this build
@@ -57,55 +62,6 @@ const PROBE_STDERR_CAP: usize = 8 * 1024;
 /// that. A minute is short enough that adding a command and reaching for it feels like it
 /// worked, and long enough that opening the composer repeatedly costs one spawn.
 const CACHE_TTL: Duration = Duration::from_secs(60);
-
-/// Bounds on what may reach a phone. The owner's own machine reports 136 commands, so the
-/// ceiling is set above the real world rather than at it, and an overshoot is truncated with a
-/// drift note rather than refused whole.
-pub(crate) const MAX_SLASH_COMMANDS: usize = 256;
-pub(crate) const MAX_COMMAND_NAME_BYTES: usize = 64;
-/// Per command. The vendor ships at most two today (`/usage` carries `/cost` and `/stats`); the
-/// ceiling is above the real world rather than at it, and an overshoot is truncated.
-pub(crate) const MAX_COMMAND_ALIASES: usize = 4;
-pub(crate) const MAX_COMMAND_HINT_BYTES: usize = 64;
-/// Vendor descriptions run past 400 bytes — they are model-facing prose, not row labels. A row
-/// on a phone shows about this much, and the rest would be frame budget spent on text nobody
-/// can read.
-pub(crate) const MAX_COMMAND_DESCRIPTION_BYTES: usize = 96;
-
-/// One offerable command, already bounded and safe to put on the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlashCommand {
-    /// Without the leading slash, exactly as the vendor spells it. `woz:woz-review` and
-    /// `ios-feature-loop` are both ordinary.
-    pub name: String,
-    /// The vendor's argument hint (`<file>`, `[low|medium|high]`), or empty. Present because a
-    /// command that takes arguments is the case where inserting-not-sending matters.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub hint: String,
-    /// Truncated vendor prose. Unlike the model catalogue — which drops descriptions because a
-    /// model's display name says what it is — a list of ninety-four skills is unreadable
-    /// without one: `example-discovery` and `example-tasks` name nothing on their own.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    /// The vendor's alternate names, which it ships and this used to discard.
-    ///
-    /// Measured on the owner's Mac 2026-08-20: **59 of 136 commands were reachable only by an
-    /// alias**, so the picker could not find `/cost`, `/stats`, `/reset`, `/new`, `/settings`,
-    /// `/review`, `/checkup`, or any unprefixed plugin shorthand — `/woz-review`, `/ponytail`,
-    /// `/nextjs` — which is exactly how a person types them. Carried for matching, not as extra
-    /// rows: one command stays one row, and picking it inserts the canonical name.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    /// Set for the hand-kept terminal-only commands, so a phone can mark them as belonging to
-    /// the TUI rather than to the vendor's advertised surface. See `CLAUDE_TERMINAL_COMMANDS`.
-    #[serde(default, skip_serializing_if = "is_not_set")]
-    pub terminal: bool,
-}
-
-fn is_not_set(value: &bool) -> bool {
-    !*value
-}
 
 /// Commands the CLI implements in its interactive layer and advertises **nowhere machine-readable**.
 ///
@@ -261,7 +217,7 @@ pub(crate) async fn commands_for(
     }
     // Resolving the runtime is also the digest gate: the same verified pinned pair the managed
     // worker is allowed to spawn, never an unverified binary that happens to be on disk.
-    let Ok(runtime) = ManagedRuntime::resolve(sdk_prefix, worker_entrypoint) else {
+    let Ok(runtime) = ManagedRuntime::resolve_async(sdk_prefix, worker_entrypoint).await else {
         return Vec::new();
     };
     // Concurrent, so identifying the built-ins costs no wall-clock over fetching the list.

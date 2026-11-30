@@ -1368,7 +1368,7 @@ fn valid_agent_name(value: &str) -> bool {
 /// joined, because a nonsense base turns "no such file" into a silently different question.
 fn absolute_directory(reported: &str) -> Option<String> {
     if !reported.starts_with('/')
-        || reported.len() > crate::downloads::MAX_PATH_BYTES
+        || reported.len() > crate::host_protocol::MAX_PATH_BYTES
         || reported.contains('\0')
     {
         return None;

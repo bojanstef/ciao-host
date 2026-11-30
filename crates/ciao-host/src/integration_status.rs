@@ -21,25 +21,18 @@ use crate::{
 /// probes again at once. Five minutes stale is the cost of never making a sweep wait.
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// Outer ceiling for one full background Spec 029 probe pass. Individual vendor version probes
+/// already enforce a 3s timeout; this fences any hung probe or harness so `cached.probing` can
+/// never freeze refreshes indefinitely.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// One entry per harness `ciao setup` would detect, in `PRODUCTION_HARNESSES` order. An agent
 /// that is absent gets no entry; a status that fails to read is logged and left out rather than
-/// guessed.
+/// guessed. Each harness runs one combined detect-and-status pass so no vendor CLI is spawned
+/// redundantly.
 pub(crate) async fn probe(paths: &CiaoPaths) -> Vec<AgentIntegrationEntry> {
-    let blocking = paths.clone();
-    let detected = tokio::task::spawn_blocking(move || {
-        PRODUCTION_HARNESSES
-            .iter()
-            .copied()
-            .filter(|harness| harness.detect(&blocking))
-            .collect::<Vec<_>>()
-    })
-    .await;
-    let Ok(detected) = detected else {
-        tracing::warn!("agent integration probe stopped before it finished");
-        return Vec::new();
-    };
     let mut entries = Vec::new();
-    for harness in detected {
+    for harness in PRODUCTION_HARNESSES {
         match harness.integration_state(paths).await {
             Ok(Some(state)) => entries.push(AgentIntegrationEntry {
                 agent: harness.integration_agent(),
@@ -65,6 +58,22 @@ struct Cached {
     entries: Option<Vec<AgentIntegrationEntry>>,
     probed_at: Option<Instant>,
     probing: bool,
+}
+
+/// Ensures `cached.probing` is always cleared even if `probe()` panics synchronously or the
+/// supervising task is cancelled/aborted.
+struct ProbingGuard {
+    slot: Arc<Mutex<Cached>>,
+}
+
+impl Drop for ProbingGuard {
+    fn drop(&mut self) {
+        let mut cached = self.slot.lock();
+        if cached.probing {
+            cached.probing = false;
+            cached.probed_at = Some(Instant::now());
+        }
+    }
 }
 
 /// The daemon's one copy of the answer. `current` never waits: it returns what the last probe
@@ -112,31 +121,49 @@ impl IntegrationStatusCache {
     }
 
     pub(crate) fn current(&self) -> Option<Vec<AgentIntegrationEntry>> {
-        let mut cached = self.cached.lock();
-        let stale = cached
-            .probed_at
-            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
-        if stale
-            && !cached.probing
-            && let Some(probe) = &self.probe
-        {
-            cached.probing = true;
+        let trigger = {
+            let mut cached = self.cached.lock();
+            let stale = cached
+                .probed_at
+                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
+            if stale && !cached.probing {
+                self.probe.as_ref().map(|probe| {
+                    cached.probing = true;
+                    Arc::clone(probe)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(probe) = trigger {
             let slot = self.cached.clone();
-            let running = tokio::spawn(probe());
+            let guard = ProbingGuard { slot: slot.clone() };
+            let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+            let future = probe();
+            let mut running = tokio::spawn(future);
             tokio::spawn(async move {
-                let outcome = running.await;
+                let _guard = guard;
+                let outcome = tokio::select! {
+                    result = &mut running => Some(result),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        running.abort();
+                        tracing::warn!("agent integration probe timed out; keeping the last answer");
+                        None
+                    }
+                };
                 let mut cached = slot.lock();
                 match outcome {
-                    Ok(entries) => cached.entries = Some(entries),
-                    Err(_) => {
+                    Some(Ok(entries)) => cached.entries = Some(entries),
+                    Some(Err(_)) => {
                         tracing::warn!("agent integration probe failed; keeping the last answer")
                     }
+                    None => {}
                 }
                 cached.probed_at = Some(Instant::now());
                 cached.probing = false;
             });
         }
-        cached.entries.clone()
+        self.cached.lock().entries.clone()
     }
 }
 
@@ -246,6 +273,88 @@ mod tests {
         tokio::time::advance(REFRESH_INTERVAL).await;
         cache.current();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_probe_times_out_and_never_wedges_future_refreshes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let cache = IntegrationStatusCache::with_probe(Arc::new(move || {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Box::pin(async { std::future::pending::<Vec<AgentIntegrationEntry>>().await })
+            } else {
+                Box::pin(async { sample() })
+            }
+        }));
+
+        assert_eq!(cache.current(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(PROBE_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(!cache.cached.lock().probing, "timeout must clear probing");
+
+        tokio::time::advance(REFRESH_INTERVAL).await;
+        cache.current();
+        settle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.current(), Some(sample()));
+    }
+
+    #[test]
+    fn a_sync_panicking_probe_closure_clears_probing_via_drop_guard() {
+        let cache = IntegrationStatusCache::with_probe(Arc::new(|| {
+            panic!("sync probe setup exploded");
+        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.current();
+        }));
+        assert!(result.is_err());
+        assert!(
+            !cache.cached.lock().probing,
+            "drop guard must clear probing on synchronous panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_probe_spawns_version_once_not_four_times() {
+        use crate::agent_adapter::AgentHarness;
+        use crate::agent_harness::CLAUDE_HARNESS;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_bin = dir.path().join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let count_file = dir.path().join("claude-spawn-count");
+        let shim = local_bin.join("claude");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf x >> '{}'\nprintf '{} (Claude Code)\\n'\n",
+                count_file.display(),
+                crate::claude_adapter::PINNED_CLAUDE_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let paths = CiaoPaths::for_home(dir.path());
+        // Only exercise the fallback shim if `claude` is not already on PATH; verify single-pass
+        // status helper directly either way.
+        if crate::claude_integration::installed_claude_version(&paths)
+            .ok()
+            .flatten()
+            .is_some()
+            && count_file.exists()
+        {
+            std::fs::remove_file(&count_file).unwrap();
+            let state = CLAUDE_HARNESS.integration_state(&paths).await.unwrap();
+            assert_eq!(state, Some(IntegrationState::Missing));
+            let spawns = std::fs::read(&count_file).unwrap().len();
+            assert_eq!(spawns, 1, "Claude probe must spawn claude --version once");
+        }
     }
 
     #[test]

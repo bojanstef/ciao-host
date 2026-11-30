@@ -40,7 +40,7 @@ pub const MAX_DOWNLOAD_CHUNK_PAYLOAD: usize = 16 * 1024;
 /// phone is better served by the terminal it is already looking at.
 pub const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024;
 /// Longest path token accepted, matching the practical `PATH_MAX` on both host platforms.
-pub const MAX_PATH_BYTES: usize = 4096;
+pub use crate::host_protocol::MAX_PATH_BYTES;
 pub const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Categorical error codes of the `get_error` frame — the closed wire vocabulary both sides

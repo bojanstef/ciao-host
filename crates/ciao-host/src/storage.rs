@@ -1,7 +1,7 @@
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{fs::MetadataExt, fs::OpenOptionsExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     str::FromStr,
@@ -724,6 +724,157 @@ pub fn remove_socket_if_present(path: &Path) -> Result<()> {
     }
 }
 
+/// Active log cap per daemon stream (`daemon.stdout.log`, `daemon.stderr.log`). With one rotated
+/// `.1` backup of at most the same size, each stream stays within ~20 MiB on disk.
+pub(crate) const MAX_DAEMON_LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// Active cap for opt-in hook trace logs (`hook.trace.log`, `codex-hook.trace.log`,
+/// `agy-hook.trace.log`), keeping active + `.1` within ~4 MiB.
+pub(crate) const MAX_HOOK_TRACE_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum forward scan from the tail offset when aligning a rotated `.1` backup to a line start.
+const LOG_ROTATION_LINE_ALIGN_BYTES: usize = 64 * 1024;
+const LOG_ROTATION_COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Rotates `path` in-place when it exceeds `max_bytes`, preserving an `0600` `.1` backup of its
+/// newest tail (up to `max_bytes`) and truncating `path` to 0 bytes.
+///
+/// Truncating in-place instead of unlinking keeps open `O_APPEND` descriptors held by `launchd`,
+/// `systemd` (`StandardOutput=append:`), or cron writing to the same inode from offset 0 without
+/// restarting the daemon or leaving sparse NUL holes.
+///
+/// Returns `Ok(true)` when the file was rotated, `Ok(false)` when it was absent, within `max_bytes`,
+/// or another process already held the rotation lock.
+pub(crate) fn rotate_log_if_oversized(path: &Path, max_bytes: u64) -> Result<bool> {
+    if max_bytes == 0 {
+        bail!("log rotation bound must be non-zero");
+    }
+    let expected_uid = nix::unistd::Uid::effective().as_raw();
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("inspect log {}", path.display())),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.uid() != expected_uid {
+        bail!(
+            "refusing to rotate non-owned or non-regular log {}",
+            path.display()
+        );
+    }
+    if metadata.len() <= max_bytes {
+        return Ok(false);
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("{} has an invalid filename", path.display()))?;
+    let backup = parent.join(format!("{name}.1"));
+
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("open log {}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("lock log {}", path.display()));
+        }
+    }
+
+    let locked_meta = file
+        .metadata()
+        .with_context(|| format!("inspect open log {}", path.display()))?;
+    if !locked_meta.is_file() || locked_meta.uid() != expected_uid {
+        bail!(
+            "refusing to rotate non-owned or non-regular log {}",
+            path.display()
+        );
+    }
+    let length = locked_meta.len();
+    if length <= max_bytes {
+        return Ok(false);
+    }
+
+    if let Ok(backup_meta) = fs::symlink_metadata(&backup)
+        && (!backup_meta.is_file()
+            || backup_meta.file_type().is_symlink()
+            || backup_meta.uid() != expected_uid)
+    {
+        bail!(
+            "refusing to replace unsafe rotated log backup {}",
+            backup.display()
+        );
+    }
+
+    let mut tail_start = length.saturating_sub(max_bytes);
+    if tail_start > 0 {
+        tail_start = align_log_tail_to_newline(&mut file, tail_start, length)?;
+    }
+    let remaining = length.saturating_sub(tail_start).min(max_bytes);
+    file.seek(SeekFrom::Start(tail_start))
+        .with_context(|| format!("seek log {}", path.display()))?;
+
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".{name}.1.tmp.{}.{sequence}", std::process::id()));
+    let copy_result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut destination = options
+            .open(&temporary)
+            .with_context(|| format!("create rotated log temporary in {}", parent.display()))?;
+        destination.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let mut reader = (&mut file).take(remaining);
+        let mut buffer = vec![0_u8; LOG_ROTATION_COPY_BUFFER_BYTES];
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            destination.write_all(&buffer[..read])?;
+        }
+        destination.sync_all()?;
+        fs::rename(&temporary, &backup)
+            .with_context(|| format!("atomically replace {}", backup.display()))?;
+        Ok(())
+    })();
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return copy_result.map(|()| false);
+    }
+
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("secure log {}", path.display()))?;
+    file.set_len(0)
+        .with_context(|| format!("truncate log {}", path.display()))?;
+    Ok(true)
+}
+
+fn align_log_tail_to_newline(file: &mut File, tail_start: u64, length: u64) -> Result<u64> {
+    file.seek(SeekFrom::Start(tail_start))?;
+    let scan_limit = length
+        .saturating_sub(tail_start)
+        .min(LOG_ROTATION_LINE_ALIGN_BYTES as u64) as usize;
+    let mut scan = vec![0_u8; scan_limit];
+    let read = file.read(&mut scan)?;
+    if let Some(newline) = scan[..read].iter().position(|&byte| byte == b'\n') {
+        let aligned = tail_start + (newline as u64) + 1;
+        if aligned < length {
+            return Ok(aligned);
+        }
+    }
+    Ok(tail_start)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -1244,5 +1395,73 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let error = validate_private_file(&path).unwrap_err().to_string();
         assert!(error.contains("chmod 600"));
+    }
+
+    #[test]
+    fn log_rotation_caps_size_preserves_0600_and_keeps_open_append_fd_writing_cleanly() {
+        let temp = tempdir().unwrap();
+        let log_path = temp.path().join("daemon.stdout.log");
+        let backup_path = temp.path().join("daemon.stdout.log.1");
+
+        // Missing file is a clean no-op.
+        assert!(!rotate_log_if_oversized(&log_path, 512).unwrap());
+        assert!(!backup_path.exists());
+
+        // Simulate launchd / systemd holding an O_APPEND FD open across rotation.
+        let mut append_writer = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o644)
+            .open(&log_path)
+            .unwrap();
+        writeln!(append_writer, "small line").unwrap();
+        assert!(!rotate_log_if_oversized(&log_path, 512).unwrap());
+        assert!(!backup_path.exists());
+
+        for index in 0..80 {
+            writeln!(append_writer, "log line {index:04} payload-aaaa-bbbb").unwrap();
+        }
+        append_writer.flush().unwrap();
+        assert!(fs::metadata(&log_path).unwrap().len() > 512);
+
+        assert!(rotate_log_if_oversized(&log_path, 512).unwrap());
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let backup_text = fs::read_to_string(&backup_path).unwrap();
+        assert!(backup_text.len() <= 512);
+        assert!(backup_text.starts_with("log line "));
+        assert!(backup_text.contains("log line 0079"));
+        assert!(!backup_text.contains("small line"));
+
+        // Next write through the already-open O_APPEND FD lands cleanly at offset 0 with no NULs.
+        writeln!(append_writer, "after rotation").unwrap();
+        append_writer.flush().unwrap();
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "after rotation\n");
+    }
+
+    #[test]
+    fn log_rotation_refuses_symlinks_on_active_log_and_backup() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("outside.log");
+        fs::write(&target, "x".repeat(256)).unwrap();
+
+        let symlink_log = temp.path().join("daemon.stdout.log");
+        std::os::unix::fs::symlink(&target, &symlink_log).unwrap();
+        assert!(rotate_log_if_oversized(&symlink_log, 64).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().len(), 256);
+
+        fs::remove_file(&symlink_log).unwrap();
+        fs::write(&symlink_log, "y".repeat(256)).unwrap();
+        let symlink_backup = temp.path().join("daemon.stdout.log.1");
+        std::os::unix::fs::symlink(&target, &symlink_backup).unwrap();
+        assert!(rotate_log_if_oversized(&symlink_log, 64).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "x".repeat(256));
     }
 }

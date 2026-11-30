@@ -2,93 +2,17 @@
 use super::{
     OrcaConfig, Runtime,
     session::{resolve, valid_pane},
-    uuid,
 };
-use crate::host_protocol::{
-    HostProtocolError, valid_session_name, valid_tab_label, validate_request_id,
-};
-use serde::Deserialize;
+pub use crate::host_protocol::orca_protocol::{Action, Request};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
 
-pub const METHOD: &str = "orca.manage.v1";
 const RETAIN_BRANCH: &str = "worktree.remove-branch-policy.v1";
 pub(super) fn can_retain(status: &Value) -> bool {
     status["capabilities"]
         .as_array()
         .is_some_and(|caps| caps.iter().any(|cap| cap == RETAIN_BRANCH))
-}
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Request {
-    v: u8,
-    #[serde(rename = "type")]
-    kind: String,
-    pub request_id: String,
-    method: String,
-    pub params: Action,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Action {
-    CreateWorktree {
-        repo: String,
-        name: String,
-    },
-    RemoveWorktree {
-        repo: String,
-        workspace: String,
-    },
-    CreateTab {
-        repo: String,
-        workspace: String,
-    },
-    RenameTab {
-        repo: String,
-        workspace: String,
-        pane: String,
-        name: String,
-    },
-    CloseTab {
-        repo: String,
-        workspace: String,
-        pane: String,
-    },
-}
-impl Request {
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HostProtocolError> {
-        let req: Self =
-            serde_json::from_slice(bytes).map_err(|_| HostProtocolError::MalformedJson)?;
-        validate_request_id(&req.request_id)?;
-        if req.v != 1 || req.kind != "request" || req.method != METHOD {
-            return Err(HostProtocolError::InvalidControlValue);
-        }
-        let valid = match &req.params {
-            Action::CreateWorktree { repo, name } => uuid(repo) && valid_session_name(name),
-            Action::RemoveWorktree { repo, workspace } | Action::CreateTab { repo, workspace } => {
-                uuid(repo) && uuid(workspace)
-            }
-            Action::CloseTab {
-                repo,
-                workspace,
-                pane,
-            } => uuid(repo) && uuid(workspace) && valid_pane(pane),
-            Action::RenameTab {
-                repo,
-                workspace,
-                pane,
-                name,
-            } => {
-                uuid(repo)
-                    && uuid(workspace)
-                    && valid_pane(pane)
-                    && valid_tab_label(name)
-                    && name.trim() == name
-            }
-        };
-        valid.then_some(req).ok_or(HostProtocolError::InvalidTarget)
-    }
 }
 #[derive(Debug)]
 pub(crate) enum Failure {
@@ -359,13 +283,10 @@ mod tests {
     async fn apply(config: &OrcaConfig, params: Action) -> Result<Value, Failure> {
         execute(
             config,
-            &Request {
-                v: 1,
-                kind: "request".into(),
-                method: METHOD.into(),
-                request_id: crate::protocol::base64url(&rand::random::<[u8; 16]>()),
+            &Request::for_test(
+                crate::protocol::base64url(&rand::random::<[u8; 16]>()),
                 params,
-            },
+            ),
         )
         .await
     }

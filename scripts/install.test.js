@@ -41,17 +41,25 @@ function sign(key, file, namespace = "ciao-release") {
 	return fs.readFileSync(`${file}.sig`);
 }
 
-function install(env) {
-	const child = Bun.spawnSync(["/bin/sh", SCRIPT], {
+// Must derive the same target install.sh derives from uname on the machine running the
+// tests: aarch64 Mac for a dev checkout, x86_64 Linux in CI.
+const CURRENT_TARGET =
+	process.platform === "darwin" ? "aarch64-apple-darwin" : "x86_64-unknown-linux-gnu";
+const OTHER_TARGET =
+	process.platform === "darwin" ? "x86_64-unknown-linux-gnu" : "aarch64-apple-darwin";
+
+async function install(env) {
+	const child = Bun.spawn(["/bin/sh", SCRIPT], {
 		env: { PATH: process.env.PATH, ...env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	return {
-		code: child.exitCode,
-		out: child.stdout.toString(),
-		err: child.stderr.toString(),
-	};
+	const [out, err, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	return { code, out, err };
 }
 
 test.each([
@@ -59,8 +67,8 @@ test.each([
 	["file:///etc", "a local path"],
 	["ftp://example.invalid", "another scheme entirely"],
 	["ciaooo.app/dist", "a bare host with no scheme"],
-])("a release base over %s is refused (%s)", (base) => {
-	const { code, err } = install({ CIAO_BASE_URL: base });
+])("a release base over %s is refused (%s)", async (base) => {
+	const { code, err } = await install({ CIAO_BASE_URL: base });
 
 	expect(code).toBe(1);
 	expect(err).toContain("refusing a non-https release base");
@@ -68,10 +76,10 @@ test.each([
 	expect(err).toContain("CIAO_ALLOW_INSECURE_BASE=1");
 });
 
-test("the opt-out warns loudly and then proceeds", () => {
+test("the opt-out warns loudly and then proceeds", async () => {
 	// Port 9 is discard: the guard is passed, and the run dies at the download instead. That
 	// distinction is the assertion — reaching curl proves the base was accepted.
-	const { code, err } = install({
+	const { code, err } = await install({
 		CIAO_BASE_URL: "http://127.0.0.1:9/dist",
 		CIAO_ALLOW_INSECURE_BASE: "1",
 	});
@@ -83,14 +91,50 @@ test("the opt-out warns loudly and then proceeds", () => {
 	expect(code).not.toBe(0);
 });
 
-test("an https base is not diverted by the guard", () => {
+test("an https base is not diverted by the guard", async () => {
 	// Same discard port, so this also stops at the download rather than installing anything.
-	const { code, err } = install({ CIAO_BASE_URL: "https://127.0.0.1:9/dist" });
+	const { code, err } = await install({ CIAO_BASE_URL: "https://127.0.0.1:9/dist" });
 
 	expect(err).not.toContain("refusing");
 	expect(err).not.toContain("WARNING");
 	expect(err).toContain("could not read version");
 	expect(code).not.toBe(0);
+});
+
+test("https downloads lock curl protocols and redirects to https unless opt-out is set", async () => {
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-curl-mock-"));
+	const log = path.join(bin, "curl.log");
+	try {
+		fs.writeFileSync(
+			path.join(bin, "curl"),
+			`#!/bin/sh\nprintf '%s\\n' "$@" >> ${JSON.stringify(log)}\nexit 22\n`,
+			{ mode: 0o755 },
+		);
+
+		const strict = await install({
+			CIAO_BASE_URL: "https://example.invalid/dist",
+			PATH: `${bin}:${process.env.PATH}`,
+		});
+		expect(strict.code).toBe(1);
+		const strictArgs = fs.readFileSync(log, "utf8").trim().split("\n");
+		expect(strictArgs).toContain("--proto");
+		expect(strictArgs).toContain("--proto-redir");
+		expect(strictArgs[strictArgs.indexOf("--proto") + 1]).toBe("=https");
+		expect(strictArgs[strictArgs.indexOf("--proto-redir") + 1]).toBe("=https");
+
+		fs.writeFileSync(log, "");
+		const insecure = await install({
+			CIAO_BASE_URL: "http://127.0.0.1:9/dist",
+			CIAO_ALLOW_INSECURE_BASE: "1",
+			PATH: `${bin}:${process.env.PATH}`,
+		});
+		expect(insecure.code).toBe(1);
+		const insecureArgs = fs.readFileSync(log, "utf8").trim().split("\n");
+		expect(insecureArgs).not.toContain("--proto");
+		expect(insecureArgs).not.toContain("--proto-redir");
+	} finally {
+		fs.rmSync(bin, { recursive: true, force: true });
+	}
 });
 
 // The existing-install guard. Dropping a new binary beside an already-running daemon leaves the
@@ -100,16 +144,22 @@ test("an https base is not diverted by the guard", () => {
 //
 // These serve a real manifest from a local port so the script gets past its version lookup, and
 // assert on what it does with a `ciao` it finds already there.
-function withManifest(version, run) {
+async function withManifest(manifest, run) {
+	const body =
+		typeof manifest === "string"
+			? manifest.trimStart().startsWith("{")
+				? manifest
+				: JSON.stringify({
+						v: 1,
+						artifacts: [{ version: manifest, target: CURRENT_TARGET, file: "f", sha256: "d" }],
+					})
+			: JSON.stringify(manifest);
 	const server = Bun.serve({
 		port: 0,
-		fetch: () =>
-			new Response(
-				JSON.stringify({ v: 1, artifacts: [{ version, target: "x", file: "f", sha256: "d" }] }),
-			),
+		fetch: () => new Response(body),
 	});
 	try {
-		return run(`http://127.0.0.1:${server.port}/dist`);
+		return await run(`http://127.0.0.1:${server.port}/dist`);
 	} finally {
 		server.stop(true);
 	}
@@ -124,10 +174,10 @@ function fakeHome(version) {
 	return { home, binary };
 }
 
-test("an install already at the offered version is left alone", () => {
+test("an install already at the offered version is left alone", async () => {
 	const { home, binary } = fakeHome("0.9.9");
 	const before = fs.readFileSync(binary, "utf8");
-	const { code, out } = withManifest("0.9.9", (base) =>
+	const { code, out } = await withManifest("0.9.9", (base) =>
 		install({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }),
 	);
 
@@ -137,6 +187,66 @@ test("an install already at the offered version is left alone", () => {
 	expect(fs.readFileSync(binary, "utf8")).toBe(before);
 });
 
+test("single-line multi-artifact manifests pick the version for this target, not the last one", async () => {
+	const { home } = fakeHome("0.2.1");
+	// Target is first on a compact single line; a greedy sed `.*"version"...` grabs 0.2.0 instead.
+	const compactFirst = JSON.stringify({
+		v: 1,
+		artifacts: [
+			{ version: "0.2.1", target: CURRENT_TARGET, file: "a", sha256: "1" },
+			{ version: "0.2.0", target: OTHER_TARGET, file: "b", sha256: "2" },
+		],
+	});
+	const resFirst = await withManifest(compactFirst, (base) =>
+		install({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }),
+	);
+	expect(resFirst.code).toBe(0);
+	expect(resFirst.out).toContain("ciao 0.2.1 is already installed");
+
+	// Target is second with reversed key order ("target" before "version").
+	const compactSecond = JSON.stringify({
+		v: 1,
+		artifacts: [
+			{ target: OTHER_TARGET, version: "0.2.0", file: "b", sha256: "2" },
+			{ target: CURRENT_TARGET, version: "0.2.1", file: "a", sha256: "1" },
+		],
+	});
+	const resSecond = await withManifest(compactSecond, (base) =>
+		install({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }),
+	);
+	expect(resSecond.code).toBe(0);
+	expect(resSecond.out).toContain("ciao 0.2.1 is already installed");
+
+	// Pretty-printed multi-artifact manifest matching release_build.py output.
+	const pretty = JSON.stringify(
+		{
+			v: 1,
+			artifacts: [
+				{ version: "0.2.0", target: OTHER_TARGET, file: "b", sha256: "2" },
+				{ version: "0.2.1", target: CURRENT_TARGET, file: "a", sha256: "1" },
+			],
+		},
+		null,
+		2,
+	);
+	const resPretty = await withManifest(pretty, (base) =>
+		install({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }),
+	);
+	expect(resPretty.code).toBe(0);
+	expect(resPretty.out).toContain("ciao 0.2.1 is already installed");
+
+	// Manifest without this machine's target fails cleanly instead of using another platform's version.
+	const wrongTarget = JSON.stringify({
+		v: 1,
+		artifacts: [{ version: "0.2.1", target: OTHER_TARGET, file: "b", sha256: "2" }],
+	});
+	const resMissing = await withManifest(wrongTarget, (base) =>
+		install({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }),
+	);
+	expect(resMissing.code).toBe(1);
+	expect(resMissing.err).toContain("could not read version");
+});
+
 // The fresh-install tail. The app's Pair screen sends a newcomer here with the phone already
 // in hand, so a completed install offers to end at the pairing QR itself instead of naming one
 // more command to type. These run the whole script against a served fake dist whose "binary"
@@ -144,11 +254,8 @@ test("an install already at the offered version is left alone", () => {
 // `signature` picks what the dist serves as `<file>.sig`: the release key's (the default),
 // another key's, a signature in another namespace, none at all, or — the attack this exists
 // for — a genuine signature beside an archive and checksum that were both rewritten after it.
-function withDist(version, run, { signature = "good" } = {}) {
-	// Must derive the same target install.sh derives from uname on the machine running the
-	// tests: aarch64 Mac for a dev checkout, x86_64 Linux in CI.
-	const target =
-		process.platform === "darwin" ? "aarch64-apple-darwin" : "x86_64-unknown-linux-gnu";
+async function withDist(version, run, { signature = "good" } = {}) {
+	const target = CURRENT_TARGET;
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-dist-"));
 	fs.writeFileSync(path.join(dir, "ciao"), '#!/bin/sh\necho "stub-ciao $*"\n', { mode: 0o755 });
 	const file = `ciao-${version}-${target}.tar`;
@@ -184,7 +291,7 @@ function withDist(version, run, { signature = "good" } = {}) {
 		},
 	});
 	try {
-		return { ...run(`http://127.0.0.1:${server.port}/dist`), requests };
+		return { ...(await run(`http://127.0.0.1:${server.port}/dist`)), requests };
 	} finally {
 		server.stop(true);
 		fs.rmSync(dir, { recursive: true, force: true });
@@ -198,22 +305,29 @@ function freshHome() {
 // python3's pty module gives the run a real terminal, so `[ -t 1 ]` and `/dev/tty` are live
 // the way they are for a person who pasted the curl line. Keystrokes arrive via the pty.
 // (script(1) would be the obvious tool, but the macOS one insists its own stdin is a tty.)
-function installPTY(env, keys) {
-	const child = Bun.spawnSync(
+async function installPTY(env, keys) {
+	const child = Bun.spawn(
 		["python3", "-c", "import pty,sys; pty.spawn(sys.argv[1:])", "sh", SCRIPT],
 		{
 			env: { PATH: process.env.PATH, ...env },
-			stdin: Buffer.from(keys),
+			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 		},
 	);
-	return { out: child.stdout.toString() + child.stderr.toString() };
+	child.stdin.write(keys);
+	child.stdin.end();
+	const [out, err] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	return { out: out + err };
 }
 
-test("a fresh non-interactive install lands the binary and names `ciao pair` as the next step", () => {
+test("a fresh non-interactive install lands the binary and names `ciao pair` as the next step", async () => {
 	const home = freshHome();
-	const { code, out } = withDist("0.9.9", (base) =>
+	const { code, out } = await withDist("0.9.9", (base) =>
 		install({
 			CIAO_BASE_URL: base,
 			CIAO_ALLOW_INSECURE_BASE: "1",
@@ -232,11 +346,30 @@ test("a fresh non-interactive install lands the binary and names `ciao pair` as 
 	expect(installed.stdout.toString()).toContain("stub-ciao");
 });
 
-test("a piped fresh install never prompts", () => {
+test("a fresh install under fish persists conf.d and prints a fish PATH hint", async () => {
+	const home = freshHome();
+	const { code, out } = await withDist("0.9.9", (base) =>
+		install({
+			CIAO_BASE_URL: base,
+			CIAO_ALLOW_INSECURE_BASE: "1",
+			HOME: home,
+			SHELL: "/usr/bin/fish",
+			CIAO_NONINTERACTIVE: "1",
+		}),
+	);
+
+	expect(code).toBe(0);
+	const fishConf = path.join(home, ".config", "fish", "conf.d", "ciao.fish");
+	expect(fs.existsSync(fishConf)).toBe(true);
+	expect(fs.readFileSync(fishConf, "utf8")).toContain('fish_add_path "$HOME/.local/bin"');
+	expect(out).toContain('fish_add_path "$HOME/.local/bin"; and ciao pair');
+});
+
+test("a piped fresh install never prompts", async () => {
 	// No CIAO_NONINTERACTIVE: piped stdout alone must keep provisioning scripts off the
 	// prompt, because `read < /dev/tty` would hang or steal input where a terminal exists.
 	const home = freshHome();
-	const { code, out } = withDist("0.9.9", (base) =>
+	const { code, out } = await withDist("0.9.9", (base) =>
 		install({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }),
 	);
 
@@ -245,9 +378,9 @@ test("a piped fresh install never prompts", () => {
 	expect(out).not.toContain("stub-ciao");
 });
 
-test("a fresh install at a terminal offers pairing and Enter hands over to the binary", () => {
+test("a fresh install at a terminal offers pairing and Enter hands over to the binary", async () => {
 	const home = freshHome();
-	const { out } = withDist("0.9.9", (base) =>
+	const { out } = await withDist("0.9.9", (base) =>
 		installPTY({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }, "\n"),
 	);
 
@@ -259,9 +392,9 @@ test("a fresh install at a terminal offers pairing and Enter hands over to the b
 	expect(out).toContain("stub-ciao setup --yes");
 });
 
-test("declining the pairing offer still names the next command", () => {
+test("declining the pairing offer still names the next command", async () => {
 	const home = freshHome();
-	const { out } = withDist("0.9.9", (base) =>
+	const { out } = await withDist("0.9.9", (base) =>
 		installPTY({ CIAO_BASE_URL: base, CIAO_ALLOW_INSECURE_BASE: "1", HOME: home }, "n\n"),
 	);
 
@@ -269,10 +402,10 @@ test("declining the pairing offer still names the next command", () => {
 	expect(out).toContain("ciao pair");
 });
 
-test("an older install is never overwritten unattended", () => {
+test("an older install is never overwritten unattended", async () => {
 	const { home, binary } = fakeHome("0.1.7");
 	const before = fs.readFileSync(binary, "utf8");
-	const { code, out, err } = withManifest("0.1.14", (base) =>
+	const { code, out, err } = await withManifest("0.1.14", (base) =>
 		install({
 			CIAO_BASE_URL: base,
 			CIAO_ALLOW_INSECURE_BASE: "1",
@@ -298,9 +431,9 @@ test.each([
 	["otherKey", "not signed by Ciao's release key"],
 	["otherNamespace", "not signed by Ciao's release key"],
 	["rewritten", "not signed by Ciao's release key"],
-])("a release whose signature is %s is refused and nothing is installed", (signature, message) => {
+])("a release whose signature is %s is refused and nothing is installed", async (signature, message) => {
 	const home = freshHome();
-	const { code, err } = withDist(
+	const { code, err } = await withDist(
 		"0.9.9",
 		(base) =>
 			install({
@@ -317,14 +450,14 @@ test.each([
 	expect(fs.existsSync(path.join(home, ".local", "bin", "ciao"))).toBe(false);
 });
 
-test("without ssh-keygen the install refuses before downloading the archive", () => {
+test("without ssh-keygen the install refuses before downloading the archive", async () => {
 	// A PATH holding only what the script runs before its check, so `ssh-keygen` is absent.
 	const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-bin-"));
-	for (const tool of ["uname", "curl", "sed", "head"]) {
+	for (const tool of ["uname", "curl", "awk"]) {
 		fs.symlinkSync(Bun.which(tool), path.join(bin, tool));
 	}
 	const home = freshHome();
-	const { code, err, requests } = withDist("0.9.9", (base) =>
+	const { code, err, requests } = await withDist("0.9.9", (base) =>
 		install({
 			CIAO_BASE_URL: base,
 			CIAO_ALLOW_INSECURE_BASE: "1",
@@ -337,6 +470,28 @@ test("without ssh-keygen the install refuses before downloading the archive", ()
 	expect(code).toBe(1);
 	expect(err).toContain("ssh-keygen is needed");
 	expect(err).toContain("openssh-client");
+	expect(requests.some((p) => p.endsWith(".tar"))).toBe(false);
+	expect(fs.existsSync(path.join(home, ".local", "bin", "ciao"))).toBe(false);
+});
+
+test("without sha256sum or shasum the install refuses before downloading the archive", async () => {
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-bin-"));
+	for (const tool of ["uname", "curl", "awk", "ssh-keygen"]) {
+		fs.symlinkSync(Bun.which(tool), path.join(bin, tool));
+	}
+	const home = freshHome();
+	const { code, err, requests } = await withDist("0.9.9", (base) =>
+		install({
+			CIAO_BASE_URL: base,
+			CIAO_ALLOW_INSECURE_BASE: "1",
+			HOME: home,
+			CIAO_NONINTERACTIVE: "1",
+			PATH: bin,
+		}),
+	);
+
+	expect(code).toBe(1);
+	expect(err).toContain("sha256sum or shasum is needed");
 	expect(requests.some((p) => p.endsWith(".tar"))).toBe(false);
 	expect(fs.existsSync(path.join(home, ".local", "bin", "ciao"))).toBe(false);
 });

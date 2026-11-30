@@ -5,7 +5,7 @@
 //! and bounded command receipts.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,19 +27,20 @@ use crate::{
         AGENT_PROTOCOL_VERSION, AgentAdapterMetadata, AgentCapabilities, AgentCommand,
         AgentDeltaChange, AgentModelOption, AgentProtocolError, AgentServerFrame,
         AgentSessionDelta, AgentSessionDescriptor, AgentSessionList, AgentSessionSnapshot,
-        CommandCapabilities, CommandReceipt, DriftNote, MAX_COMMAND_RECEIPTS,
-        MAX_PENDING_INTERACTIONS, MAX_RECENT_PROMPT_BYTES, MAX_RETAINED_TEXT_BYTES,
-        MAX_TIMELINE_PAGE_BYTES, MAX_TIMELINE_PAGE_ENTRIES, Observation, PendingInteraction,
-        TRUNCATION_BODY_AVAILABLE, TerminalFallback, TimelineBody, TimelineEntry, TimelinePage,
-        TimelineWindow, Truncation, TurnState, bounded_session_list, encoded_frame_len,
-        fit_entry_alone, fit_entry_to_frame, fit_snapshot_to_frame, valid_opaque_id, valid_token,
+        BackendLineage, CommandCapabilities, CommandReceipt, ContractFuture, DerivedAdmissionProof,
+        DriftNote, MAX_COMMAND_RECEIPTS, MAX_PENDING_INTERACTIONS, MAX_RECENT_PROMPT_BYTES,
+        MAX_RETAINED_TEXT_BYTES, MAX_TIMELINE_PAGE_BYTES, MAX_TIMELINE_PAGE_ENTRIES,
+        NotificationFacts, Observation, PendingInteraction, TRUNCATION_BODY_AVAILABLE,
+        TerminalBinding, TerminalBindingProbe, TerminalFallback, TimelineBody, TimelineEntry,
+        TimelinePage, TimelineWindow, Truncation, TurnState, bounded_session_list,
+        encoded_frame_len, fit_entry_alone, fit_entry_to_frame, fit_snapshot_to_frame,
+        valid_opaque_id, valid_token,
     },
     agent_route::{
         AgentRouteProof, AgentSighting, AgentTerminalPlan, RouteCheck, RouteContinuity,
         TerminalRouteResolver,
     },
     host_protocol::AgentTabIndex,
-    notify::NotificationFacts,
     process::exists as process_exists,
     storage::{atomic_write_private, validate_private_file},
     whereabouts::{Announced, Whereabouts},
@@ -52,6 +53,7 @@ const RECEIPT_TTL_SECONDS: u64 = 24 * 60 * 60;
 const SUBSCRIPTION_FRAME_CAPACITY: usize = 16; // 16 × 64 KiB = the 1 MiB queue bound.
 const MAX_HOST_TIMELINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HOST_TIMELINE_ENTRIES: usize = 4096;
+const MAX_CARRIED_HISTORY_ENTRIES: usize = 16;
 const MAX_AGENT_METADATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UPSTREAM_SOURCE_ID_BYTES: usize = 128;
 /// How long a hook-reported `Running` survives without a single further hook event before the
@@ -104,7 +106,7 @@ pub(crate) struct NormalizedRegistration {
     pub(crate) process_id: u32,
     /// A separately authenticated terminal for a shared Codex event producer. Host-only and
     /// ephemeral: a PID or a cached route alone cannot preserve this association.
-    pub(crate) terminal_binding: Option<crate::codex_terminal_status::TerminalBinding>,
+    pub(crate) terminal_binding: Option<TerminalBinding>,
     pub(crate) adapter_family: String,
     pub(crate) adapter_version: String,
     /// `attached` for user-owned TUI bridges; `managed` for daemon-owned workers; `adopted`
@@ -250,12 +252,42 @@ pub(crate) struct RegisteredAgentSession {
     pub(crate) disconnect_token: String,
 }
 
+#[derive(Clone)]
+struct CodeModeTerminalOnlyProbe(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for CodeModeTerminalOnlyProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CodeModeTerminalOnlyProbe")
+    }
+}
+
+#[derive(Debug, Default)]
+struct FailClosedTerminalBindingProbe;
+
+impl TerminalBindingProbe for FailClosedTerminalBindingProbe {
+    fn revalidate<'a>(&'a self, _binding: &'a TerminalBinding) -> ContractFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn live_bindings<'a>(
+        &'a self,
+        _directory: &'a Path,
+    ) -> ContractFuture<'a, Vec<TerminalBinding>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AgentSessionSupervisor {
     inner: Arc<Mutex<SupervisorInner>>,
     metadata: Arc<Mutex<AgentMetadataStore>>,
+    /// Serializes `atomic_write_private` (`fsync`) calls for `agent-metadata.json` outside
+    /// `inner` and `metadata` locks so disk I/O never stalls reads or in-memory session updates.
+    metadata_persist: Arc<Mutex<()>>,
     registration_gate: Arc<AsyncMutex<()>>,
     routes: TerminalRouteResolver,
+    terminal_binding_probe: Arc<dyn TerminalBindingProbe>,
+    code_mode_terminal_only: CodeModeTerminalOnlyProbe,
     /// Where the person is, as the daemon last observed it (Spec 025). One per daemon: the
     /// evidence is about the host and its paired devices, not about any one session.
     whereabouts: Whereabouts,
@@ -271,6 +303,7 @@ struct SupervisorInner {
     /// without this the owner watches their own history disappear at the moment they adopt it.
     /// Consumed by the first bridge snapshot and never persisted.
     carried_history: HashMap<String, Vec<TimelineEntry>>,
+    carried_history_order: VecDeque<String>,
     /// Sessions this daemon watched end, keyed to when. Removal alone erased the evidence: a
     /// Live Activity row whose session vanished read `unknown` ("Watching") forever, when the
     /// daemon had stood there and seen the process die. Any registration for the ID revokes the
@@ -287,7 +320,7 @@ struct SupervisorInner {
 struct SharedRecoveryCandidate {
     ticket: String,
     registration: NormalizedRegistration,
-    derived: Option<crate::codex_terminal_status::DerivedAdmission>,
+    derived: Option<Arc<dyn DerivedAdmissionProof>>,
 }
 
 /// Immutable pre-I/O receipt, including absence. Only a final locked CAS may replace it.
@@ -296,11 +329,11 @@ pub(crate) struct SharedRecoveryReceipt {
     mapping: IdentityMapping,
     candidate: Option<SharedRecoveryCandidate>,
     live: Option<SessionFence>,
-    derived: Option<crate::codex_terminal_status::DerivedAdmission>,
+    derived: Option<Arc<dyn DerivedAdmissionProof>>,
 }
 
 impl SharedRecoveryReceipt {
-    pub(crate) fn lineage(&self) -> &crate::codex_terminal_status::BackendLineage {
+    pub(crate) fn lineage(&self) -> &BackendLineage {
         self.mapping.backend_lineage.as_ref().unwrap()
     }
     pub(crate) fn directory(&self) -> Option<&Path> {
@@ -313,15 +346,12 @@ impl SharedRecoveryReceipt {
                 .map(|binding| binding.status_directory.as_path())
         })
     }
-    pub(crate) fn unchanged(
-        &self,
-        binding: &crate::codex_terminal_status::TerminalBinding,
-    ) -> bool {
+    pub(crate) fn unchanged(&self, binding: &TerminalBinding) -> bool {
         self.live
             .as_ref()
             .is_some_and(|live| live.binding.as_ref() == Some(binding))
     }
-    pub(crate) fn derived(&self) -> Option<&crate::codex_terminal_status::DerivedAdmission> {
+    pub(crate) fn derived(&self) -> Option<&Arc<dyn DerivedAdmissionProof>> {
         self.derived.as_ref()
     }
 }
@@ -329,7 +359,7 @@ impl SharedRecoveryReceipt {
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveredSharedRow {
     pub(crate) registered: RegisteredAgentSession,
-    pub(crate) binding: crate::codex_terminal_status::TerminalBinding,
+    pub(crate) binding: TerminalBinding,
     fence: SessionFence,
 }
 
@@ -350,7 +380,7 @@ struct SessionFence {
     registered: RegisteredAgentSession,
     process_id: u32,
     proof_revision: u64,
-    binding: Option<crate::codex_terminal_status::TerminalBinding>,
+    binding: Option<TerminalBinding>,
 }
 
 impl SessionFence {
@@ -388,13 +418,13 @@ struct LiveSession {
     /// negative scans started during this very connection's pending event.
     proof_revision: u64,
     process_id: u32,
-    terminal_binding: Option<crate::codex_terminal_status::TerminalBinding>,
+    terminal_binding: Option<TerminalBinding>,
     /// The conversation is in Claude Code's experimental Code Mode, as its transcript last
     /// said. The directory tests headless capability before offering promotion.
     code_mode: bool,
     /// Required at-use evidence belongs to live authority, never solely to an evictable
     /// recovery candidate. Only an actual hook may replace it with hook authority.
-    derived_admission: Option<crate::codex_terminal_status::DerivedAdmission>,
+    derived_admission: Option<Arc<dyn DerivedAdmissionProof>>,
     compatible: bool,
     offered_commands: CommandCapabilities,
     bridge_sender: Option<mpsc::Sender<BridgeCommandEnvelope>>,
@@ -468,7 +498,7 @@ struct SourceEntryMapping {
 struct RouteRecord {
     session_id: String,
     process_generation: u64,
-    terminal_binding: Option<crate::codex_terminal_status::TerminalBinding>,
+    terminal_binding: Option<TerminalBinding>,
     proof: AgentRouteProof,
 }
 
@@ -481,16 +511,36 @@ impl AgentSessionSupervisor {
                 routes: HashMap::new(),
                 server_epoch: nonzero_random_u64(),
                 carried_history: HashMap::new(),
+                carried_history_order: VecDeque::new(),
                 ended: HashMap::new(),
                 shared_recovery: HashMap::new(),
                 unanswered_routes: HashMap::new(),
             })),
             metadata: Arc::new(Mutex::new(metadata)),
+            metadata_persist: Arc::new(Mutex::new(())),
             registration_gate: Arc::new(AsyncMutex::new(())),
             routes: TerminalRouteResolver::new(workspace)
                 .with_orca_pairing(path.with_file_name(crate::storage::ORCA_PAIRING_FILE)),
+            terminal_binding_probe: Arc::new(FailClosedTerminalBindingProbe),
+            code_mode_terminal_only: CodeModeTerminalOnlyProbe(Arc::new(|| true)),
             whereabouts: Whereabouts::default(),
         })
+    }
+
+    pub(crate) fn with_terminal_binding_probe(
+        mut self,
+        probe: Arc<dyn TerminalBindingProbe>,
+    ) -> Self {
+        self.terminal_binding_probe = probe;
+        self
+    }
+
+    pub(crate) fn with_code_mode_terminal_only(
+        mut self,
+        probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.code_mode_terminal_only = CodeModeTerminalOnlyProbe(probe);
+        self
     }
 
     pub(crate) fn server_epoch(&self) -> u64 {
@@ -572,7 +622,10 @@ impl AgentSessionSupervisor {
             Some(registered) => registered,
             None => self.register_new(registration.clone(), None)?,
         };
-        self.metadata.lock().record_hook_lineage(&registration)?;
+        self.metadata
+            .lock()
+            .record_hook_lineage_in_memory(&registration);
+        self.flush_metadata()?;
         self.remember_shared_recovery(&registered.session_id, registration);
         if self
             .inner
@@ -684,7 +737,7 @@ impl AgentSessionSupervisor {
         &self,
         upstream: &str,
         nonce: &str,
-    ) -> Option<crate::codex_terminal_status::BackendLineage> {
+    ) -> Option<BackendLineage> {
         let metadata = self.metadata.lock();
         metadata.mapping_for_process(upstream, nonce)?;
         metadata.mapping_for(upstream)?.backend_lineage.clone()
@@ -724,7 +777,7 @@ impl AgentSessionSupervisor {
     pub(crate) fn recovery_matches_thread(
         &self,
         receipt: &SharedRecoveryReceipt,
-        binding: &crate::codex_terminal_status::TerminalBinding,
+        binding: &TerminalBinding,
     ) -> bool {
         receipt.mapping.upstream_digest == self.metadata.lock().digest(&binding.thread_id)
             && receipt.lineage().matches_backend(binding)
@@ -756,11 +809,18 @@ impl AgentSessionSupervisor {
         &self,
         receipt: &SharedRecoveryReceipt,
         registration: NormalizedRegistration,
-        derived: Option<crate::codex_terminal_status::DerivedAdmission>,
+        derived: Option<Arc<dyn DerivedAdmissionProof>>,
     ) -> Option<RecoveredSharedRow> {
         // Never wait behind a pending hook, nor hold this gate over native I/O.
         let _guard = self.registration_gate.try_lock().ok()?;
-        self.commit_shared_recovery_locked(&mut self.inner.lock(), receipt, registration, derived)
+        let row = {
+            let mut inner = self.inner.lock();
+            self.commit_shared_recovery_locked(&mut inner, receipt, registration, derived)
+        };
+        if row.is_some() {
+            self.flush_metadata().ok()?;
+        }
+        row
     }
 
     fn commit_shared_recovery_locked(
@@ -768,7 +828,7 @@ impl AgentSessionSupervisor {
         inner: &mut SupervisorInner,
         receipt: &SharedRecoveryReceipt,
         mut registration: NormalizedRegistration,
-        derived: Option<crate::codex_terminal_status::DerivedAdmission>,
+        derived: Option<Arc<dyn DerivedAdmissionProof>>,
     ) -> Option<RecoveredSharedRow> {
         let binding = registration.terminal_binding.as_ref()?.clone();
         // FINAL CAS and replacement share this one inner critical section. History, proof
@@ -878,28 +938,37 @@ impl AgentSessionSupervisor {
         entries: Vec<NormalizedTimelineEntry>,
         complete: bool,
     ) -> Result<RecoveredSharedRow> {
-        let mut inner = self.inner.lock();
-        self.reconcile_bridge_history_locked(
-            &mut inner,
-            &row.registered.session_id,
-            Some(row.registered.process_generation),
-            entries,
-            ReconcileMode::Backfill { complete },
-            None,
-            TurnScope::default(),
-            Some(&row.fence),
-        )?;
-        let fence = SessionFence::capture(
-            inner
-                .sessions
-                .get(&row.registered.session_id)
-                .ok_or_else(|| anyhow!("recovered row unavailable"))?,
-        );
-        Ok(RecoveredSharedRow {
-            registered: fence.registered.clone(),
-            binding: row.binding.clone(),
-            fence,
-        })
+        let (dirty, recovered) = {
+            let mut inner = self.inner.lock();
+            let dirty = self.reconcile_bridge_history_locked(
+                &mut inner,
+                &row.registered.session_id,
+                Some(row.registered.process_generation),
+                entries,
+                ReconcileMode::Backfill { complete },
+                None,
+                TurnScope::default(),
+                Some(&row.fence),
+            )?;
+            let fence = SessionFence::capture(
+                inner
+                    .sessions
+                    .get(&row.registered.session_id)
+                    .ok_or_else(|| anyhow!("recovered row unavailable"))?,
+            );
+            (
+                dirty,
+                RecoveredSharedRow {
+                    registered: fence.registered.clone(),
+                    binding: row.binding.clone(),
+                    fence,
+                },
+            )
+        };
+        if dirty {
+            self.flush_metadata()?;
+        }
+        Ok(recovered)
     }
 
     /// Agents herdr says are running, for a startup re-adoption to check against the metadata.
@@ -1060,9 +1129,19 @@ impl AgentSessionSupervisor {
         if let Some(revision) = revision_to_persist {
             self.metadata
                 .lock()
-                .update_revision(&session_id, revision)?;
+                .update_revision_in_memory(&session_id, revision);
+            self.flush_metadata()?;
         }
         Ok(Some(registered))
+    }
+
+    fn flush_metadata(&self) -> Result<()> {
+        let _persist = self.metadata_persist.lock();
+        let (path, encoded) = {
+            let metadata = self.metadata.lock();
+            metadata.encode_for_persist()?
+        };
+        atomic_write_private(&path, &encoded)
     }
 
     fn register_new(
@@ -1070,7 +1149,12 @@ impl AgentSessionSupervisor {
         registration: NormalizedRegistration,
         sender: Option<mpsc::Sender<BridgeCommandEnvelope>>,
     ) -> Result<RegisteredAgentSession> {
-        self.register_new_locked(&mut self.inner.lock(), registration, sender, None)
+        let registered = {
+            let mut inner = self.inner.lock();
+            self.register_new_locked(&mut inner, registration, sender, None)?
+        };
+        self.flush_metadata()?;
+        Ok(registered)
     }
 
     fn register_new_locked(
@@ -1078,7 +1162,7 @@ impl AgentSessionSupervisor {
         inner: &mut SupervisorInner,
         registration: NormalizedRegistration,
         sender: Option<mpsc::Sender<BridgeCommandEnvelope>>,
-        lineage: Option<crate::codex_terminal_status::BackendLineage>,
+        lineage: Option<BackendLineage>,
     ) -> Result<RegisteredAgentSession> {
         registration
             .validate()
@@ -1110,7 +1194,7 @@ impl AgentSessionSupervisor {
                         reason_code: Some("bridge_superseded".into()),
                         application_evidence: None,
                     };
-                    self.persist_and_publish_receipt(session, receipt)?;
+                    self.record_and_publish_receipt(session, receipt);
                 }
                 session.in_flight_commands.clear();
                 Some(session.snapshot.revision)
@@ -1127,7 +1211,7 @@ impl AgentSessionSupervisor {
         let preferred_session_id = matches!(registration.topology.as_str(), "managed" | "adopted")
             .then_some(registration.upstream_identity.as_str());
         let (session_id, process_generation, snapshot_epoch, revision) =
-            self.metadata.lock().register_with_lineage(
+            self.metadata.lock().register_with_lineage_in_memory(
                 &registration.upstream_identity,
                 preferred_session_id,
                 &process_nonce_digest,
@@ -1494,15 +1578,32 @@ impl AgentSessionSupervisor {
 
     /// Hold a transcript for a session that has not registered yet. Must be called before the
     /// worker is spawned: its first snapshot consumes this, and a snapshot that arrives first
-    /// would leave the history behind for good.
+    /// would leave the history behind for good. Bounded so failed promotions cannot leak buffers.
     pub(crate) fn carry_history_into(&self, session_id: &str, history: Vec<TimelineEntry>) {
         if history.is_empty() {
             return;
         }
-        self.inner
-            .lock()
-            .carried_history
-            .insert(session_id.to_owned(), history);
+        let mut inner = self.inner.lock();
+        if inner.carried_history.contains_key(session_id) {
+            inner.carried_history_order.retain(|id| id != session_id);
+        } else {
+            while inner.carried_history.len() >= MAX_CARRIED_HISTORY_ENTRIES {
+                let Some(evicted) = inner.carried_history_order.pop_front() else {
+                    break;
+                };
+                inner.carried_history.remove(&evicted);
+            }
+        }
+        inner.carried_history_order.push_back(session_id.to_owned());
+        inner.carried_history.insert(session_id.to_owned(), history);
+    }
+
+    /// Drops buffered handover history if a promotion fails before its worker ever registers.
+    pub(crate) fn discard_carried_history(&self, session_id: &str) {
+        let mut inner = self.inner.lock();
+        if inner.carried_history.remove(session_id).is_some() {
+            inner.carried_history_order.retain(|id| id != session_id);
+        }
     }
 
     /// The snapshot with no word on coverage, which is how the reconcile tests drive it; the
@@ -1534,84 +1635,90 @@ impl AgentSessionSupervisor {
                 .validate()
                 .map_err(|_| anyhow!("normalized bridge entry is invalid"))?;
         }
-        let mut inner = self.inner.lock();
-        let mut inner_carried = inner.carried_history.remove(session_id);
-        let session = inner
-            .sessions
-            .get_mut(session_id)
-            .ok_or_else(|| anyhow!("registered session is unavailable"))?;
-        let held = held_sequences(session);
-        let mut source_ids = HashSet::new();
-        let mut history = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            source_ids.insert(entry.source_id.clone());
-            if let Some(previous_revision) = previous_source_revision(session, &entry.source_id)
-                && entry.source_revision <= previous_revision
-            {
-                entry.source_revision = previous_revision.saturating_add(1).max(1);
-            }
-            history.push(normalize_entry(session, entry));
-        }
-        history.sort_by_key(|entry| entry.sequence);
-        session
-            .source_entries
-            .retain(|source_id, _| source_ids.contains(source_id));
-        // A promoted session inherits the transcript Ciao already had only when the worker could
-        // not supply complete history itself. A current managed worker's full snapshot is the
-        // authoritative copy of that same conversation; prepending the attached adapter's copy
-        // would draw every turn twice under unrelated source IDs. A live-tail fallback still puts
-        // the carried entries ahead of the worker's boundary, which is where they happened.
-        //
-        // Both sides of that fallback were numbered from their own session's counter, so both
-        // start at 1. A client requires one strictly increasing order over the window, so the
-        // worker's entries are shifted above the inherited ones — and the source mapping and the
-        // counter move with them, or the next upsert would reuse a sequence behind the window.
-        if session.snapshot.capabilities.history != "full"
-            && let Some(carried) = inner_carried.take()
         {
-            let carried_count = carried.len() as u64;
-            for mapping in session.source_entries.values_mut() {
-                mapping.sequence = mapping.sequence.saturating_add(carried_count);
+            let mut inner = self.inner.lock();
+            let mut inner_carried = inner.carried_history.remove(session_id);
+            if inner_carried.is_some() {
+                inner.carried_history_order.retain(|id| id != session_id);
             }
-            for entry in &mut history {
-                entry.sequence = entry.sequence.saturating_add(carried_count);
+            let session = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| anyhow!("registered session is unavailable"))?;
+            let held = held_sequences(session);
+            let mut source_ids = HashSet::new();
+            let mut history = Vec::with_capacity(entries.len());
+            for mut entry in entries {
+                source_ids.insert(entry.source_id.clone());
+                if let Some(previous_revision) = previous_source_revision(session, &entry.source_id)
+                    && entry.source_revision <= previous_revision
+                {
+                    entry.source_revision = previous_revision.saturating_add(1).max(1);
+                }
+                history.push(normalize_entry(session, entry));
             }
-            session.next_sequence = session.next_sequence.saturating_add(carried_count);
-            let mut combined = Vec::with_capacity(carried.len() + history.len());
-            for (index, mut entry) in carried.into_iter().enumerate() {
-                entry.sequence = index as u64 + 1;
-                combined.push(entry);
+            history.sort_by_key(|entry| entry.sequence);
+            session
+                .source_entries
+                .retain(|source_id, _| source_ids.contains(source_id));
+            // A promoted session inherits the transcript Ciao already had only when the worker could
+            // not supply complete history itself. A current managed worker's full snapshot is the
+            // authoritative copy of that same conversation; prepending the attached adapter's copy
+            // would draw every turn twice under unrelated source IDs. A live-tail fallback still puts
+            // the carried entries ahead of the worker's boundary, which is where they happened.
+            //
+            // Both sides of that fallback were numbered from their own session's counter, so both
+            // start at 1. A client requires one strictly increasing order over the window, so the
+            // worker's entries are shifted above the inherited ones — and the source mapping and the
+            // counter move with them, or the next upsert would reuse a sequence behind the window.
+            if session.snapshot.capabilities.history != "full"
+                && let Some(carried) = inner_carried.take()
+            {
+                let carried_count = carried.len() as u64;
+                for mapping in session.source_entries.values_mut() {
+                    mapping.sequence = mapping.sequence.saturating_add(carried_count);
+                }
+                for entry in &mut history {
+                    entry.sequence = entry.sequence.saturating_add(carried_count);
+                }
+                session.next_sequence = session.next_sequence.saturating_add(carried_count);
+                let mut combined = Vec::with_capacity(carried.len() + history.len());
+                for (index, mut entry) in carried.into_iter().enumerate() {
+                    entry.sequence = index as u64 + 1;
+                    combined.push(entry);
+                }
+                combined.extend(history);
+                history = combined;
             }
-            combined.extend(history);
-            history = combined;
+            session.history = history;
+            // The adapter's word on whether its snapshot was whole, and the host's own bound either
+            // way: evicting the start withdraws `full` whatever the adapter said. Run bound eviction
+            // *before* `fence_rewritten_history` so an interior eviction (when index 0 stays streaming)
+            // bumps `snapshot_epoch`.
+            let eviction = enforce_history_bound(session);
+            let _ = fence_rewritten_history(&self.metadata, session, &held);
+            let cut_by_bound = eviction.any;
+            match history_complete {
+                Some(complete) => {
+                    set_history_coverage(session, complete && !cut_by_bound);
+                }
+                None if cut_by_bound => {
+                    set_history_coverage(session, false);
+                }
+                None => {}
+            }
+            bump_revision(session);
+            refresh_snapshot_window(session);
+            let _ = session.updates.send(AgentServerFrame::ResyncRequired {
+                v: AGENT_PROTOCOL_VERSION,
+                session_id: session.snapshot.session_id.clone(),
+                reason_code: "snapshot_reconciled".into(),
+            });
+            self.metadata
+                .lock()
+                .update_revision_in_memory(session_id, session.snapshot.revision);
         }
-        session.history = history;
-        // The adapter's word on whether its snapshot was whole, and the host's own bound either
-        // way: evicting the start withdraws `full` whatever the adapter said. Run bound eviction
-        // *before* `fence_rewritten_history` so an interior eviction (when index 0 stays streaming)
-        // bumps `snapshot_epoch`.
-        let eviction = enforce_history_bound(session);
-        fence_rewritten_history(&self.metadata, session, &held)?;
-        let cut_by_bound = eviction.any;
-        match history_complete {
-            Some(complete) => {
-                set_history_coverage(session, complete && !cut_by_bound);
-            }
-            None if cut_by_bound => {
-                set_history_coverage(session, false);
-            }
-            None => {}
-        }
-        bump_revision(session);
-        refresh_snapshot_window(session);
-        let _ = session.updates.send(AgentServerFrame::ResyncRequired {
-            v: AGENT_PROTOCOL_VERSION,
-            session_id: session.snapshot.session_id.clone(),
-            reason_code: "snapshot_reconciled".into(),
-        });
-        self.metadata
-            .lock()
-            .update_revision(session_id, session.snapshot.revision)?;
+        self.flush_metadata()?;
         Ok(())
     }
 
@@ -1745,16 +1852,23 @@ impl AgentSessionSupervisor {
         live_only_prefix: Option<&str>,
         scope: TurnScope,
     ) -> Result<()> {
-        self.reconcile_bridge_history_locked(
-            &mut self.inner.lock(),
-            session_id,
-            process_generation,
-            authority,
-            mode,
-            live_only_prefix,
-            scope,
-            None,
-        )
+        let dirty = {
+            let mut inner = self.inner.lock();
+            self.reconcile_bridge_history_locked(
+                &mut inner,
+                session_id,
+                process_generation,
+                authority,
+                mode,
+                live_only_prefix,
+                scope,
+                None,
+            )?
+        };
+        if dirty {
+            self.flush_metadata()?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1768,7 +1882,7 @@ impl AgentSessionSupervisor {
         live_only_prefix: Option<&str>,
         scope: TurnScope,
         recovery_fence: Option<&SessionFence>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if authority.len() > MAX_HOST_TIMELINE_ENTRIES {
             bail!("bridge history entry count exceeds the host memory bound");
         }
@@ -1789,7 +1903,7 @@ impl AgentSessionSupervisor {
         if process_generation
             .is_some_and(|generation| generation != session.snapshot.process_generation)
         {
-            return Ok(());
+            return Ok(false);
         }
         // A mark taken under another epoch was taken over other numbers; without it, every held
         // row counts as part of the ended turn, which is the old, merely less precise, reading.
@@ -1824,13 +1938,13 @@ impl AgentSessionSupervisor {
                 session = %session_id,
                 "vendor history could not be aligned with the live tail; left as delivered"
             );
-            return Ok(());
+            return Ok(false);
         };
         let before = held_sequences(session);
         let rewritten = apply_reconcile_plan(session, &plan, &authority);
         let eviction = enforce_history_bound(session);
         let cut_by_bound = eviction.any;
-        let fenced = fence_rewritten_history(&self.metadata, session, &before)?;
+        let fenced = fence_rewritten_history(&self.metadata, session, &before);
         let coverage_changed = match mode {
             ReconcileMode::Backfill { complete } => {
                 set_history_coverage(session, complete && !cut_by_bound)
@@ -1838,7 +1952,7 @@ impl AgentSessionSupervisor {
             ReconcileMode::Turn { .. } => cut_by_bound && set_history_coverage(session, false),
         };
         if !rewritten && !fenced && !cut_by_bound && !coverage_changed {
-            return Ok(());
+            return Ok(false);
         }
         bump_revision(session);
         refresh_snapshot_window(session);
@@ -1849,8 +1963,8 @@ impl AgentSessionSupervisor {
         });
         self.metadata
             .lock()
-            .update_revision(session_id, session.snapshot.revision)?;
-        Ok(())
+            .update_revision_in_memory(session_id, session.snapshot.revision);
+        Ok(true)
     }
 
     pub(crate) fn upsert_bridge_entry(
@@ -1861,49 +1975,59 @@ impl AgentSessionSupervisor {
         entry
             .validate()
             .map_err(|_| anyhow!("normalized bridge entry is invalid"))?;
-        let mut inner = self.inner.lock();
-        let session = inner
-            .sessions
-            .get_mut(session_id)
-            .ok_or_else(|| anyhow!("registered session is unavailable"))?;
-        let canonical = normalize_entry(session, entry);
-        if let Some(existing) = session
-            .history
-            .iter_mut()
-            .find(|candidate| candidate.entry_id == canonical.entry_id)
+        let mut flush_epoch = false;
         {
-            if canonical.entry_revision <= existing.entry_revision {
-                return Ok(());
+            let mut inner = self.inner.lock();
+            let session = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| anyhow!("registered session is unavailable"))?;
+            let canonical = normalize_entry(session, entry);
+            if let Some(existing) = session
+                .history
+                .iter_mut()
+                .find(|candidate| candidate.entry_id == canonical.entry_id)
+            {
+                if canonical.entry_revision <= existing.entry_revision {
+                    return Ok(());
+                }
+                *existing = canonical.clone();
+            } else {
+                directory_preview::observe_new_entry(session, &canonical);
+                session.history.push(canonical.clone());
+                session.history.sort_by_key(|candidate| candidate.sequence);
             }
-            *existing = canonical.clone();
-        } else {
-            directory_preview::observe_new_entry(session, &canonical);
-            session.history.push(canonical.clone());
-            session.history.sort_by_key(|candidate| candidate.sequence);
-        }
-        let eviction = enforce_history_bound(session);
-        let base_revision = session.snapshot.revision;
-        bump_revision(session);
-        if eviction.interior {
-            if eviction.any {
-                set_history_coverage(session, false);
+            let eviction = enforce_history_bound(session);
+            let base_revision = session.snapshot.revision;
+            bump_revision(session);
+            if eviction.interior {
+                if eviction.any {
+                    set_history_coverage(session, false);
+                }
+                bump_snapshot_epoch(&self.metadata, session);
+                flush_epoch = true;
+                refresh_snapshot_window(session);
+                let _ = clear_hook_attention(session);
+                let _ = session.updates.send(AgentServerFrame::ResyncRequired {
+                    v: AGENT_PROTOCOL_VERSION,
+                    session_id: session.snapshot.session_id.clone(),
+                    reason_code: "history_reconciled".into(),
+                });
+            } else {
+                refresh_snapshot_window(session);
+                let attention = clear_hook_attention(session);
+                let _ = session.updates.send(entry_delta(
+                    session,
+                    base_revision,
+                    &canonical,
+                    attention,
+                ));
+                publish_evicted_start(session, eviction.any);
             }
-            bump_snapshot_epoch(&self.metadata, session)?;
-            refresh_snapshot_window(session);
-            let _ = clear_hook_attention(session);
-            let _ = session.updates.send(AgentServerFrame::ResyncRequired {
-                v: AGENT_PROTOCOL_VERSION,
-                session_id: session.snapshot.session_id.clone(),
-                reason_code: "history_reconciled".into(),
-            });
-            return Ok(());
         }
-        refresh_snapshot_window(session);
-        let attention = clear_hook_attention(session);
-        let _ = session
-            .updates
-            .send(entry_delta(session, base_revision, &canonical, attention));
-        publish_evicted_start(session, eviction.any);
+        if flush_epoch {
+            self.flush_metadata()?;
+        }
         Ok(())
     }
 
@@ -2163,7 +2287,7 @@ impl AgentSessionSupervisor {
             if eviction.any {
                 set_history_coverage(session, false);
             }
-            bump_snapshot_epoch(&self.metadata, session)?;
+            bump_snapshot_epoch(&self.metadata, session);
             refresh_snapshot_window(session);
             let _ = clear_hook_attention(session);
             let _ = session.updates.send(AgentServerFrame::ResyncRequired {
@@ -2171,6 +2295,8 @@ impl AgentSessionSupervisor {
                 session_id: session.snapshot.session_id.clone(),
                 reason_code: "history_reconciled".into(),
             });
+            drop(inner);
+            self.flush_metadata()?;
             return Ok(());
         }
         refresh_snapshot_window(session);
@@ -2207,38 +2333,43 @@ impl AgentSessionSupervisor {
     /// session have nothing arbitrating between them, and the result is a silent fork rather
     /// than an error, which is worse.
     pub(crate) fn promotion_target(&self, session_id: &str) -> Result<PromotionTarget, &str> {
-        let inner = self.inner.lock();
-        let session = inner.sessions.get(session_id).ok_or("unknown_session")?;
-        if session.snapshot.topology != "attached" {
-            return Err("not_attached");
-        }
-        if session.snapshot.adapter.family != "Claude" {
-            // Pi already accepts native control in-process; there is nothing to promote.
-            return Err("promotion_unsupported");
-        }
-        let workspace_path = session
-            .workspace_path
-            .clone()
-            .ok_or("workspace_path_unknown")?;
-        // A session that never prompted has nothing in Claude's store to resume, the same
-        // condition release refuses on from the other direction.
-        //
-        // In-memory history alone is not evidence of that. Hook delivery is best-effort and is
-        // dropped under load — a single IPC step blowing its deadline loses the frame, and a
-        // lost `UserPromptSubmit` never comes back, so a conversation with turns behind it can
-        // hold no `user_message` here at all. Refusing on that made a dropped hook cost the
-        // whole takeover, permanently, for a session Claude still has on disk. Falling back to
-        // the transcript is the same one Ciao already trusts to *name* these rows, so a row
-        // showing a title can no longer refuse to be promoted.
-        let observed_a_prompt = session
-            .history
-            .iter()
-            .any(|entry| entry.kind == "user_message");
-        let resumable = has_resumable_conversation(observed_a_prompt, || {
-            crate::claude_transcript::recent_prompt(
-                &session.upstream_identity,
-                MAX_RECENT_PROMPT_BYTES,
+        let (workspace_path, upstream_identity, process_id, observed_a_prompt) = {
+            let inner = self.inner.lock();
+            let session = inner.sessions.get(session_id).ok_or("unknown_session")?;
+            if session.snapshot.topology != "attached" {
+                return Err("not_attached");
+            }
+            if session.snapshot.adapter.family != "Claude" {
+                // Pi already accepts native control in-process; there is nothing to promote.
+                return Err("promotion_unsupported");
+            }
+            let workspace_path = session
+                .workspace_path
+                .clone()
+                .ok_or("workspace_path_unknown")?;
+            // A session that never prompted has nothing in Claude's store to resume, the same
+            // condition release refuses on from the other direction.
+            //
+            // In-memory history alone is not evidence of that. Hook delivery is best-effort and is
+            // dropped under load — a single IPC step blowing its deadline loses the frame, and a
+            // lost `UserPromptSubmit` never comes back, so a conversation with turns behind it can
+            // hold no `user_message` here at all. Refusing on that made a dropped hook cost the
+            // whole takeover, permanently, for a session Claude still has on disk. Falling back to
+            // the transcript is the same one Ciao already trusts to *name* these rows, so a row
+            // showing a title can no longer refuse to be promoted.
+            let observed_a_prompt = session
+                .history
+                .iter()
+                .any(|entry| entry.kind == "user_message");
+            (
+                workspace_path,
+                session.upstream_identity.clone(),
+                session.process_id,
+                observed_a_prompt,
             )
+        };
+        let resumable = has_resumable_conversation(observed_a_prompt, || {
+            crate::claude_transcript::recent_prompt(&upstream_identity, MAX_RECENT_PROMPT_BYTES)
         });
         // A live terminal is no longer a refusal. Taking over means Ciao ends it, which the
         // caller does after this resolves — together with `promotion_preflight`, which settles
@@ -2248,9 +2379,9 @@ impl AgentSessionSupervisor {
             // The adapter's identity, not Ciao's: resuming Ciao's opaque session ID would
             // ask Claude for a conversation that never existed. Absent entirely when the
             // conversation itself never existed, which starts one rather than refusing.
-            vendor_session_id: resumable.then(|| session.upstream_identity.clone()),
+            vendor_session_id: resumable.then_some(upstream_identity),
             workspace_path,
-            process_id: session.process_id,
+            process_id,
         })
     }
 
@@ -2285,9 +2416,7 @@ impl AgentSessionSupervisor {
         live_vendor_owners: &std::collections::HashMap<String, String>,
     ) -> AgentSessionList {
         self.list_with_prompt_reader(live_vendor_owners, read_transcript_prompt, || {
-            crate::storage::CiaoPaths::discover().map_or(true, |paths| {
-                crate::claude_code_mode::terminal_only(&paths.managed_sdk_prefix)
-            })
+            (self.code_mode_terminal_only.0)()
         })
     }
 
@@ -2724,7 +2853,9 @@ impl AgentSessionSupervisor {
                     .is_some_and(|revision| revision != session.snapshot.revision);
             if stale {
                 let receipt = rejected_receipt(&command, "stale", "snapshot_stale", now);
-                let _ = self.persist_and_publish_receipt(session, receipt.clone());
+                self.record_and_publish_receipt(session, receipt.clone());
+                drop(inner);
+                let _ = self.flush_metadata();
                 return receipt;
             }
             // `AgentCapabilities::permits`, not the inner `commands.permits`. The outer one
@@ -2737,7 +2868,9 @@ impl AgentSessionSupervisor {
             if !session.snapshot.capabilities.permits(&command.kind) {
                 let receipt =
                     rejected_receipt(&command, "unavailable", "command_not_advertised", now);
-                let _ = self.persist_and_publish_receipt(session, receipt.clone());
+                self.record_and_publish_receipt(session, receipt.clone());
+                drop(inner);
+                let _ = self.flush_metadata();
                 return receipt;
             }
             let receipt = CommandReceipt {
@@ -2750,17 +2883,26 @@ impl AgentSessionSupervisor {
                 reason_code: None,
                 application_evidence: None,
             };
-            if self
-                .persist_and_publish_receipt(session, receipt.clone())
-                .is_err()
-            {
-                return rejected_receipt(&command, "unavailable", "receipt_store_unavailable", now);
-            }
+            self.record_and_publish_receipt(session, receipt.clone());
             session
                 .in_flight_commands
                 .insert(command.command_id.clone());
             (session.bridge_sender.clone(), receipt)
         };
+        if self.flush_metadata().is_err() {
+            let rejected =
+                rejected_receipt(&command, "unavailable", "receipt_store_unavailable", now);
+            let mut inner = self.inner.lock();
+            if let Some(session) = inner.sessions.get_mut(&command.session_id) {
+                session.in_flight_commands.remove(&command.command_id);
+                self.record_and_publish_receipt(session, rejected.clone());
+            } else {
+                self.metadata
+                    .lock()
+                    .upsert_receipt_in_memory(rejected.clone());
+            }
+            return rejected;
+        }
 
         let Some(sender) = sender else {
             return self.mark_outcome_unknown(&command, "bridge_disconnected");
@@ -2802,38 +2944,42 @@ impl AgentSessionSupervisor {
         {
             return None;
         }
-        let mut inner = self.inner.lock();
-        let session = inner.sessions.get_mut(session_id)?;
-        if !session.in_flight_commands.contains(command_id) {
-            return session
-                .snapshot
-                .latest_command_receipts
-                .iter()
-                .find(|receipt| receipt.command_id == command_id)
-                .cloned();
-        }
-        let receipt = CommandReceipt {
-            command_id: command_id.to_owned(),
-            session_id: session_id.to_owned(),
-            process_generation: session.snapshot.process_generation,
-            snapshot_epoch: session.snapshot.snapshot_epoch,
-            state: state.into(),
-            updated_at: unix_now(),
-            reason_code: reason_code.map(str::to_owned),
-            application_evidence: evidence.map(str::to_owned),
+        let receipt = {
+            let mut inner = self.inner.lock();
+            let session = inner.sessions.get_mut(session_id)?;
+            if !session.in_flight_commands.contains(command_id) {
+                return session
+                    .snapshot
+                    .latest_command_receipts
+                    .iter()
+                    .find(|receipt| receipt.command_id == command_id)
+                    .cloned();
+            }
+            let receipt = CommandReceipt {
+                command_id: command_id.to_owned(),
+                session_id: session_id.to_owned(),
+                process_generation: session.snapshot.process_generation,
+                snapshot_epoch: session.snapshot.snapshot_epoch,
+                state: state.into(),
+                updated_at: unix_now(),
+                reason_code: reason_code.map(str::to_owned),
+                application_evidence: evidence.map(str::to_owned),
+            };
+            self.record_and_publish_receipt(session, receipt.clone());
+            // Unknown is as final as applied or rejected: the peer has said its last word about
+            // this command, and an entry left in flight would leak until the session ends.
+            if matches!(state, "applied" | "rejected" | "outcome_unknown") {
+                session.in_flight_commands.remove(command_id);
+            }
+            receipt
         };
-        self.persist_and_publish_receipt(session, receipt.clone())
-            .ok()?;
-        // Unknown is as final as applied or rejected: the peer has said its last word about
-        // this command, and an entry left in flight would leak until the session ends.
-        if matches!(state, "applied" | "rejected" | "outcome_unknown") {
-            session.in_flight_commands.remove(command_id);
-        }
+        self.flush_metadata().ok()?;
         Some(receipt)
     }
 
-    fn settle_in_flight_commands(&self, session: &mut LiveSession, reason_code: &str) {
+    fn settle_in_flight_commands(&self, session: &mut LiveSession, reason_code: &str) -> bool {
         let in_flight: Vec<_> = session.in_flight_commands.drain().collect();
+        let dirty = !in_flight.is_empty();
         for command_id in in_flight {
             let receipt = CommandReceipt {
                 command_id,
@@ -2845,13 +2991,9 @@ impl AgentSessionSupervisor {
                 reason_code: Some(reason_code.into()),
                 application_evidence: None,
             };
-            if self
-                .persist_and_publish_receipt(session, receipt.clone())
-                .is_err()
-            {
-                self.publish_receipt(session, receipt);
-            }
+            self.record_and_publish_receipt(session, receipt);
         }
+        dirty
     }
 
     pub(crate) fn bridge_disconnected(
@@ -2860,44 +3002,56 @@ impl AgentSessionSupervisor {
         disconnect_token: &str,
         process_exited: bool,
     ) {
-        let mut inner = self.inner.lock();
-        let Some(session) = inner.sessions.get_mut(session_id) else {
-            return;
-        };
-        if session.bridge_disconnect_token != disconnect_token {
-            return;
-        }
-        if process_exited {
-            self.settle_in_flight_commands(session, "bridge_disconnected");
-            if let Some(route_id) = session.route_id.take() {
-                inner.routes.remove(&route_id);
+        let dirty = {
+            let mut inner = self.inner.lock();
+            let Some(session) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if session.bridge_disconnect_token != disconnect_token {
+                return;
             }
-            inner.sessions.remove(session_id);
-            record_ended_verdict(&mut inner.ended, session_id);
-            return;
-        }
-        session.bridge_sender = None;
-        session.adapter_active = false;
-        self.settle_in_flight_commands(session, "bridge_disconnected");
-        let topology_changed = session.snapshot.topology == "adopted";
-        if topology_changed {
-            // An abrupt bridge loss ends the hold as surely as a clean release; the record
-            // left behind takes the attached shape, mirroring end_adopted_session, so the
-            // adopted-implies-resumable invariant never sees a downgraded row. Because
-            // SessionDelta cannot mutate `topology`, bump the epoch and request a resync.
-            session.snapshot.topology = "attached".into();
-        }
-        let cleared_interactions: Vec<String> = session
-            .snapshot
-            .pending_interactions
-            .drain(..)
-            .map(|interaction| interaction.interaction_id)
-            .collect();
-        if topology_changed {
-            let _ = bump_snapshot_epoch(&self.metadata, session);
-            downgrade_session_requiring_resync(session, "bridge_disconnected");
-        } else {
-            downgrade_session_clearing(session, "bridge_disconnected", cleared_interactions);
+            if process_exited {
+                let dirty = self.settle_in_flight_commands(session, "bridge_disconnected");
+                if let Some(route_id) = session.route_id.take() {
+                    inner.routes.remove(&route_id);
+                }
+                inner.sessions.remove(session_id);
+                record_ended_verdict(&mut inner.ended, session_id);
+                dirty
+            } else {
+                session.bridge_sender = None;
+                session.adapter_active = false;
+                let mut dirty = self.settle_in_flight_commands(session, "bridge_disconnected");
+                let topology_changed = session.snapshot.topology == "adopted";
+                if topology_changed {
+                    // An abrupt bridge loss ends the hold as surely as a clean release; the record
+                    // left behind takes the attached shape, mirroring end_adopted_session, so the
+                    // adopted-implies-resumable invariant never sees a downgraded row. Because
+                    // SessionDelta cannot mutate `topology`, bump the epoch and request a resync.
+                    session.snapshot.topology = "attached".into();
+                }
+                let cleared_interactions: Vec<String> = session
+                    .snapshot
+                    .pending_interactions
+                    .drain(..)
+                    .map(|interaction| interaction.interaction_id)
+                    .collect();
+                if topology_changed {
+                    bump_snapshot_epoch(&self.metadata, session);
+                    dirty = true;
+                    downgrade_session_requiring_resync(session, "bridge_disconnected");
+                } else {
+                    downgrade_session_clearing(
+                        session,
+                        "bridge_disconnected",
+                        cleared_interactions,
+                    );
+                }
+                dirty
+            }
+        };
+        if dirty {
+            let _ = self.flush_metadata();
         }
     }
 
@@ -2956,29 +3110,32 @@ impl AgentSessionSupervisor {
         process_generation: u64,
         reason: &str,
     ) {
-        let mut inner = self.inner.lock();
-        let route_id = {
-            let Some(session) = inner.sessions.get_mut(session_id) else {
-                return;
+        {
+            let mut inner = self.inner.lock();
+            let route_id = {
+                let Some(session) = inner.sessions.get_mut(session_id) else {
+                    return;
+                };
+                if session.snapshot.topology != "adopted"
+                    || session.snapshot.process_generation != process_generation
+                {
+                    return;
+                }
+                session.bridge_sender = None;
+                session.adapter_active = false;
+                let _ = self.settle_in_flight_commands(session, reason);
+                let route_id = session.route_id.take();
+                session.snapshot.topology = "attached".into();
+                session.snapshot.pending_interactions.clear();
+                bump_snapshot_epoch(&self.metadata, session);
+                downgrade_session_requiring_resync(session, reason);
+                route_id
             };
-            if session.snapshot.topology != "adopted"
-                || session.snapshot.process_generation != process_generation
-            {
-                return;
+            if let Some(route_id) = route_id {
+                inner.routes.remove(&route_id);
             }
-            session.bridge_sender = None;
-            session.adapter_active = false;
-            self.settle_in_flight_commands(session, reason);
-            let route_id = session.route_id.take();
-            session.snapshot.topology = "attached".into();
-            session.snapshot.pending_interactions.clear();
-            let _ = bump_snapshot_epoch(&self.metadata, session);
-            downgrade_session_requiring_resync(session, reason);
-            route_id
-        };
-        if let Some(route_id) = route_id {
-            inner.routes.remove(&route_id);
         }
+        let _ = self.flush_metadata();
     }
 
     pub(crate) async fn terminal_plan(
@@ -3111,20 +3268,11 @@ impl AgentSessionSupervisor {
         self.registration_gate.clone().lock_owned().await
     }
 
-    pub(crate) async fn associate_readonly_hook(
+    pub(crate) fn finish_readonly_hook_association(
         &self,
         registered: &RegisteredAgentSession,
-        association: &crate::codex_terminal_status::HookAssociation,
-    ) -> Option<RegisteredAgentSession> {
-        let fresh = association.resolve().await;
-        self.finish_readonly_hook_association(registered, &association.binding, fresh)
-    }
-
-    fn finish_readonly_hook_association(
-        &self,
-        registered: &RegisteredAgentSession,
-        expected: &crate::codex_terminal_status::TerminalBinding,
-        fresh: Option<crate::codex_terminal_status::TerminalBinding>,
+        expected: &TerminalBinding,
+        fresh: Option<TerminalBinding>,
     ) -> Option<RegisteredAgentSession> {
         // Hook bodies carry no UI cursor/epoch. Only fresh, complete endpoint proof may
         // mint a current-epoch receipt for this SAME opaque connection and process. History
@@ -3154,8 +3302,8 @@ impl AgentSessionSupervisor {
     fn commit_readonly_hook_association(
         &self,
         registered: &RegisteredAgentSession,
-        expected: &crate::codex_terminal_status::TerminalBinding,
-        fresh: Option<crate::codex_terminal_status::TerminalBinding>,
+        expected: &TerminalBinding,
+        fresh: Option<TerminalBinding>,
     ) -> bool {
         let mut inner = self.inner.lock();
         let Some(session) = inner.sessions.get_mut(&registered.session_id) else {
@@ -3213,10 +3361,7 @@ impl AgentSessionSupervisor {
 
     async fn revalidate_terminal_binding_with<F, Fut>(&self, session_id: &str, native: F) -> bool
     where
-        F: FnOnce(
-            crate::codex_terminal_status::DerivedAdmission,
-            crate::codex_terminal_status::TerminalBinding,
-        ) -> Fut,
+        F: FnOnce(Arc<dyn DerivedAdmissionProof>, TerminalBinding) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
         let (fence, derived) = {
@@ -3236,7 +3381,7 @@ impl AgentSessionSupervisor {
             Some(proof) => native(proof, binding.clone()).await,
             None => true,
         };
-        if image_current && crate::codex_terminal_status::revalidate(binding).await {
+        if image_current && self.terminal_binding_probe.revalidate(binding).await {
             return self
                 .inner
                 .lock()
@@ -3271,21 +3416,27 @@ impl AgentSessionSupervisor {
     /// and a killed process-scoped observer both need this bounded fallback because neither is
     /// guaranteed to deliver its explicit shutdown event.
     pub(crate) fn sweep_dead_sessions(&self) {
-        let mut inner = self.inner.lock();
-        let dead: Vec<String> = inner
-            .sessions
-            .iter()
-            .filter(|(_, session)| !process_exists(session.process_id))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in dead {
-            if let Some(mut old) = inner.sessions.remove(&id) {
-                self.settle_in_flight_commands(&mut old, "process_exited");
-                if let Some(route_id) = old.route_id {
-                    inner.routes.remove(&route_id);
+        let mut dirty = false;
+        {
+            let mut inner = self.inner.lock();
+            let dead: Vec<String> = inner
+                .sessions
+                .iter()
+                .filter(|(_, session)| !process_exists(session.process_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in dead {
+                if let Some(mut old) = inner.sessions.remove(&id) {
+                    dirty |= self.settle_in_flight_commands(&mut old, "process_exited");
+                    if let Some(route_id) = old.route_id {
+                        inner.routes.remove(&route_id);
+                    }
+                    record_ended_verdict(&mut inner.ended, &id);
                 }
-                record_ended_verdict(&mut inner.ended, &id);
             }
+        }
+        if dirty {
+            let _ = self.flush_metadata();
         }
     }
 
@@ -3334,10 +3485,10 @@ impl AgentSessionSupervisor {
     /// The daemon calls this periodically so a replaced pane removes native controls even when
     /// no command or terminal request happens to expose the loss first.
     pub(crate) async fn revalidate_live_routes(&self) {
-        self.revalidate_shared_with(|directory| async move {
-            crate::codex_terminal_status::live_bindings(&directory)
-                .await
-                .unwrap_or_default()
+        let probe = self.terminal_binding_probe.clone();
+        self.revalidate_shared_with(|directory| {
+            let probe = probe.clone();
+            async move { probe.live_bindings(&directory).await }
         })
         .await;
         self.revalidate_provider_routes().await;
@@ -3346,7 +3497,7 @@ impl AgentSessionSupervisor {
     async fn revalidate_shared_with<F, Fut>(&self, mut discover: F)
     where
         F: FnMut(PathBuf) -> Fut,
-        Fut: std::future::Future<Output = Vec<crate::codex_terminal_status::TerminalBinding>>,
+        Fut: std::future::Future<Output = Vec<TerminalBinding>>,
     {
         // A live TUI can change its displayed thread without exiting or moving panes. Such
         // a change invalidates the observation itself, including rows with no resolved route.
@@ -3481,10 +3632,10 @@ impl AgentSessionSupervisor {
     /// Test driver for same-TUI peer controls; production polling lives in agent_bridge.
     #[cfg(test)]
     async fn recover_known_shared(&self) {
-        self.recover_shared_with(|directory| async move {
-            crate::codex_terminal_status::live_bindings(&directory)
-                .await
-                .unwrap_or_default()
+        let probe = self.terminal_binding_probe.clone();
+        self.recover_shared_with(|directory| {
+            let probe = probe.clone();
+            async move { probe.live_bindings(&directory).await }
         })
         .await;
     }
@@ -3493,7 +3644,7 @@ impl AgentSessionSupervisor {
     async fn recover_shared_with<F, Fut>(&self, mut discover: F)
     where
         F: FnMut(PathBuf) -> Fut,
-        Fut: std::future::Future<Output = Vec<crate::codex_terminal_status::TerminalBinding>>,
+        Fut: std::future::Future<Output = Vec<TerminalBinding>>,
     {
         let mut directories: HashMap<PathBuf, Vec<_>> = HashMap::new();
         for receipt in self.shared_recovery_receipts() {
@@ -3778,14 +3929,11 @@ impl AgentSessionSupervisor {
         }
     }
 
-    fn persist_and_publish_receipt(
-        &self,
-        session: &mut LiveSession,
-        receipt: CommandReceipt,
-    ) -> Result<()> {
-        self.metadata.lock().upsert_receipt(receipt.clone())?;
+    fn record_and_publish_receipt(&self, session: &mut LiveSession, receipt: CommandReceipt) {
+        self.metadata
+            .lock()
+            .upsert_receipt_in_memory(receipt.clone());
         self.publish_receipt(session, receipt);
-        Ok(())
     }
 
     fn publish_receipt(&self, session: &mut LiveSession, receipt: CommandReceipt) {
@@ -3829,18 +3977,17 @@ impl AgentSessionSupervisor {
     }
 
     fn mark_outcome_unknown(&self, command: &AgentCommand, reason: &str) -> CommandReceipt {
-        let mut inner = self.inner.lock();
-        let Some(session) = inner.sessions.get_mut(&command.session_id) else {
-            return rejected_receipt(command, "outcome_unknown", reason, unix_now());
+        let receipt = {
+            let mut inner = self.inner.lock();
+            let Some(session) = inner.sessions.get_mut(&command.session_id) else {
+                return rejected_receipt(command, "outcome_unknown", reason, unix_now());
+            };
+            session.in_flight_commands.remove(&command.command_id);
+            let receipt = rejected_receipt(command, "outcome_unknown", reason, unix_now());
+            self.record_and_publish_receipt(session, receipt.clone());
+            receipt
         };
-        session.in_flight_commands.remove(&command.command_id);
-        let receipt = rejected_receipt(command, "outcome_unknown", reason, unix_now());
-        if self
-            .persist_and_publish_receipt(session, receipt.clone())
-            .is_err()
-        {
-            self.publish_receipt(session, receipt.clone());
-        }
+        let _ = self.flush_metadata();
         receipt
     }
 }
@@ -4397,10 +4544,7 @@ fn held_sequences(session: &LiveSession) -> HashMap<String, u64> {
 /// Dropping only the oldest entries is the shape bound eviction already has, and a client
 /// tolerates it the same way; dropping one from the middle leaves the client a row the host no
 /// longer has, which is a rewrite like any other.
-fn bump_snapshot_epoch(
-    metadata: &Mutex<AgentMetadataStore>,
-    session: &mut LiveSession,
-) -> Result<()> {
+fn bump_snapshot_epoch(metadata: &Mutex<AgentMetadataStore>, session: &mut LiveSession) {
     let previous = session.snapshot.snapshot_epoch;
     let epoch = std::iter::repeat_with(nonzero_random_u64)
         .find(|candidate| *candidate != previous)
@@ -4409,15 +4553,14 @@ fn bump_snapshot_epoch(
     session.snapshot.latest_command_receipts.clear();
     metadata
         .lock()
-        .update_epoch(&session.snapshot.session_id, epoch)?;
-    Ok(())
+        .update_epoch_in_memory(&session.snapshot.session_id, epoch);
 }
 
 fn fence_rewritten_history(
     metadata: &Mutex<AgentMetadataStore>,
     session: &mut LiveSession,
     before: &HashMap<String, u64>,
-) -> Result<bool> {
+) -> bool {
     let after = held_sequences(session);
     let renumbered = before.iter().any(|(entry_id, sequence)| {
         after
@@ -4433,10 +4576,10 @@ fn fence_rewritten_history(
         !after.contains_key(entry_id) && oldest_survivor.is_some_and(|oldest| *sequence > oldest)
     });
     if !renumbered && !removed_from_the_middle {
-        return Ok(false);
+        return false;
     }
-    bump_snapshot_epoch(metadata, session)?;
-    Ok(true)
+    bump_snapshot_epoch(metadata, session);
+    true
 }
 
 fn truncate_utf8(value: &mut String, maximum_bytes: usize) -> bool {
@@ -5029,7 +5172,7 @@ struct IdentityMapping {
     adapter_family: String,
     adapter_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    backend_lineage: Option<crate::codex_terminal_status::BackendLineage>,
+    backend_lineage: Option<BackendLineage>,
     process_generation: u64,
     snapshot_epoch: u64,
     revision_seed: u64,
@@ -5141,7 +5284,7 @@ impl AgentMetadataStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn register_with_lineage(
+    fn register_with_lineage_in_memory(
         &mut self,
         upstream_identity: &str,
         preferred_session_id: Option<&str>,
@@ -5150,7 +5293,7 @@ impl AgentMetadataStore {
         adapter_version: &str,
         live_revision: Option<u64>,
         now: u64,
-        preserved_lineage: Option<crate::codex_terminal_status::BackendLineage>,
+        preserved_lineage: Option<BackendLineage>,
     ) -> Result<(String, u64, u64, u64)> {
         if let Some(preferred) = preferred_session_id {
             valid_opaque_id(preferred).map_err(|_| anyhow!("preferred session ID is invalid"))?;
@@ -5236,11 +5379,10 @@ impl AgentMetadataStore {
             self.mappings.push(mapping);
             values
         };
-        self.persist()?;
         Ok(values)
     }
 
-    fn record_hook_lineage(&mut self, registration: &NormalizedRegistration) -> Result<()> {
+    fn record_hook_lineage_in_memory(&mut self, registration: &NormalizedRegistration) {
         let digest = self.digest(&registration.upstream_identity);
         if let Some(mapping) = self
             .mappings
@@ -5248,10 +5390,7 @@ impl AgentMetadataStore {
             .find(|m| m.upstream_digest == digest)
         {
             mapping.backend_lineage = registration.terminal_binding.as_ref().map(|binding| {
-                crate::codex_terminal_status::BackendLineage::from_hook(
-                    binding,
-                    registration.adapter_version.clone(),
-                )
+                BackendLineage::from_hook(binding, registration.adapter_version.clone())
             });
             mapping
                 .adapter_family
@@ -5260,10 +5399,15 @@ impl AgentMetadataStore {
                 .adapter_version
                 .clone_from(&registration.adapter_version);
         }
+    }
+
+    #[cfg(test)]
+    fn record_hook_lineage(&mut self, registration: &NormalizedRegistration) -> Result<()> {
+        self.record_hook_lineage_in_memory(registration);
         self.persist()
     }
 
-    fn update_revision(&mut self, session_id: &str, revision: u64) -> Result<()> {
+    fn update_revision_in_memory(&mut self, session_id: &str, revision: u64) {
         if let Some(mapping) = self
             .mappings
             .iter_mut()
@@ -5271,14 +5415,12 @@ impl AgentMetadataStore {
         {
             mapping.revision_seed = mapping.revision_seed.max(revision);
             mapping.updated_at = unix_now();
-            self.persist()?;
         }
-        Ok(())
     }
 
     /// Moves a live mapping to the epoch its session was just fenced into, so the next
     /// registration of the same process still recognises it (see `fence_rewritten_history`).
-    fn update_epoch(&mut self, session_id: &str, epoch: u64) -> Result<()> {
+    fn update_epoch_in_memory(&mut self, session_id: &str, epoch: u64) {
         if let Some(mapping) = self
             .mappings
             .iter_mut()
@@ -5286,9 +5428,7 @@ impl AgentMetadataStore {
         {
             mapping.snapshot_epoch = epoch;
             mapping.updated_at = unix_now();
-            self.persist()?;
         }
-        Ok(())
     }
 
     fn receipt(&self, command_id: &str) -> Option<CommandReceipt> {
@@ -5315,7 +5455,7 @@ impl AgentMetadataStore {
             .collect()
     }
 
-    fn upsert_receipt(&mut self, receipt: CommandReceipt) -> Result<()> {
+    fn upsert_receipt_in_memory(&mut self, receipt: CommandReceipt) {
         if let Some(existing) = self
             .receipts
             .iter_mut()
@@ -5334,10 +5474,9 @@ impl AgentMetadataStore {
         while self.receipts.len() > MAX_IDENTITY_MAPPINGS * MAX_COMMAND_RECEIPTS {
             self.receipts.remove(0);
         }
-        self.persist()
     }
 
-    fn persist(&self) -> Result<()> {
+    fn encode_for_persist(&self) -> Result<(PathBuf, Vec<u8>)> {
         let encoded = serde_json::to_vec_pretty(&AgentMetadataFile {
             v: METADATA_VERSION,
             key: hex(&self.key),
@@ -5347,7 +5486,12 @@ impl AgentMetadataStore {
         if encoded.len() as u64 > MAX_AGENT_METADATA_FILE_BYTES {
             bail!("Agent metadata encoding exceeds its byte bound");
         }
-        atomic_write_private(&self.path, &encoded)
+        Ok((self.path.clone(), encoded))
+    }
+
+    fn persist(&self) -> Result<()> {
+        let (path, encoded) = self.encode_for_persist()?;
+        atomic_write_private(&path, &encoded)
     }
 }
 
@@ -5922,18 +6066,20 @@ mod tests {
             // Deterministic final-lock boundary, not a pre-await check. The exact production
             // commit primitive receives this same lock, held continuously through replacement.
             match change {
-                0 => s
-                    .reconcile_bridge_history_locked(
-                        &mut inner,
-                        &first.session_id,
-                        Some(first.process_generation),
-                        recovered_entries(),
-                        ReconcileMode::Backfill { complete: true },
-                        None,
-                        TurnScope::default(),
-                        None,
-                    )
-                    .unwrap(),
+                0 => {
+                    let _ = s
+                        .reconcile_bridge_history_locked(
+                            &mut inner,
+                            &first.session_id,
+                            Some(first.process_generation),
+                            recovered_entries(),
+                            ReconcileMode::Backfill { complete: true },
+                            None,
+                            TurnScope::default(),
+                            None,
+                        )
+                        .unwrap();
+                }
                 1 => {
                     inner
                         .sessions
@@ -7133,12 +7279,12 @@ int main(int argc,char **argv) {
         let mut other_version = registration.clone();
         other_version.adapter_version = "0.168.0".into();
         assert!(
-            s.commit_shared_recovery(&receipt, other_version, Some(proof.clone()))
+            s.commit_shared_recovery(&receipt, other_version, Some(Arc::new(proof.clone())))
                 .is_none()
         );
         assert!(status::revalidate(&binding).await);
         let row = s
-            .commit_shared_recovery(&receipt, registration.clone(), Some(proof))
+            .commit_shared_recovery(&receipt, registration.clone(), Some(Arc::new(proof)))
             .unwrap();
         assert!(s.session_for_route(&token).is_none());
         assert!(row.registered.process_generation > old.process_generation);
@@ -7180,7 +7326,7 @@ int main(int argc,char **argv) {
         );
         assert!(status::revalidate(&binding).await);
         let recovered = restarted
-            .commit_shared_recovery(&receipt, registration.clone(), Some(proof))
+            .commit_shared_recovery(&receipt, registration.clone(), Some(Arc::new(proof)))
             .unwrap();
         assert_eq!(
             recovered.registered.process_generation,
@@ -7261,7 +7407,7 @@ int main(int argc,char **argv) {
             .await
         );
         let victim_row = evicted
-            .commit_shared_recovery(&receipt, admitted.clone(), Some(native))
+            .commit_shared_recovery(&receipt, admitted.clone(), Some(Arc::new(native)))
             .unwrap();
         let victim_route = install_fixture_route(&evicted, &victim_row.registered);
         assert_eq!(
@@ -7284,7 +7430,14 @@ int main(int argc,char **argv) {
             evicted
                 .revalidate_terminal_binding_with(&victim, |proof, binding| {
                     let executable = executable.clone();
-                    async move { proof.revalidate_fixture(&binding, executable).await }
+                    async move {
+                        proof
+                            .as_any()
+                            .downcast_ref::<DerivedAdmission>()
+                            .unwrap()
+                            .revalidate_fixture(&binding, executable)
+                            .await
+                    }
                 })
                 .await
         );
@@ -7312,7 +7465,14 @@ int main(int argc,char **argv) {
             !evicted
                 .revalidate_terminal_binding_with(&victim, |proof, binding| {
                     let executable = executable.clone();
-                    async move { proof.revalidate_fixture(&binding, executable).await }
+                    async move {
+                        proof
+                            .as_any()
+                            .downcast_ref::<DerivedAdmission>()
+                            .unwrap()
+                            .revalidate_fixture(&binding, executable)
+                            .await
+                    }
                 })
                 .await,
             "capacity eviction must not convert native-required authority to hook authority"
@@ -7376,7 +7536,7 @@ int main(int argc,char **argv) {
         registration.terminal_binding = Some(binding);
         let receipt = s.shared_recovery_receipts().pop().unwrap();
         assert!(
-            s.commit_shared_recovery(&receipt, registration, Some(proof))
+            s.commit_shared_recovery(&receipt, registration, Some(Arc::new(proof)))
                 .is_some()
         );
         victim_doc["generation"] = 14.into();
@@ -7407,7 +7567,7 @@ int main(int argc,char **argv) {
                 );
                 assert!(status::revalidate(&victim_binding).await);
                 let row = evicted
-                    .commit_shared_recovery(&receipt, admitted.clone(), Some(proof))
+                    .commit_shared_recovery(&receipt, admitted.clone(), Some(Arc::new(proof)))
                     .unwrap();
                 install_fixture_route(&evicted, &row.registered);
             }
@@ -7418,7 +7578,12 @@ int main(int argc,char **argv) {
             };
             let valid = evicted
                 .revalidate_terminal_binding_with(&victim, |proof, binding| async move {
-                    proof.revalidate_fixture(&binding, helper).await
+                    proof
+                        .as_any()
+                        .downcast_ref::<DerivedAdmission>()
+                        .unwrap()
+                        .revalidate_fixture(&binding, helper)
+                        .await
                 })
                 .await;
             assert_eq!(valid, helper_available);
@@ -8239,7 +8404,11 @@ int main(int argc,char **argv) {
     }
 
     fn supervisor(path: &Path) -> AgentSessionSupervisor {
-        AgentSessionSupervisor::load(path, WorkspaceConfig::with_binary_dirs(Vec::new())).unwrap()
+        AgentSessionSupervisor::load(path, WorkspaceConfig::with_binary_dirs(Vec::new()))
+            .unwrap()
+            .with_terminal_binding_probe(Arc::new(
+                crate::codex_terminal_status::CodexTerminalBindingProbe,
+            ))
     }
 
     /// An attached row kept advertising the takeover that had already created a managed
@@ -11345,5 +11514,60 @@ int main(int argc,char **argv) {
             .unwrap();
         drop(oversized);
         assert!(AgentMetadataStore::load(&link).is_err());
+    }
+
+    #[test]
+    fn carried_history_is_bounded_and_discardable_on_failed_promotion() {
+        let temp = tempdir().unwrap();
+        let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
+        let sample_entry = TimelineEntry {
+            entry_id: "entry-1".into(),
+            sequence: 1,
+            entry_revision: 1,
+            timestamp: 1,
+            state: "complete".into(),
+            kind: "user_message".into(),
+            body: TimelineBody::Text {
+                text: "hello".into(),
+            },
+            truncation: Truncation {
+                truncated: false,
+                reason_code: None,
+                original_bytes: None,
+            },
+        };
+
+        for idx in 0..(MAX_CARRIED_HISTORY_ENTRIES + 4) {
+            supervisor.carry_history_into(&format!("session-{idx}"), vec![sample_entry.clone()]);
+        }
+        {
+            let inner = supervisor.inner.lock();
+            assert_eq!(inner.carried_history.len(), MAX_CARRIED_HISTORY_ENTRIES);
+            assert_eq!(
+                inner.carried_history_order.len(),
+                MAX_CARRIED_HISTORY_ENTRIES
+            );
+            assert!(!inner.carried_history.contains_key("session-0"));
+            assert!(!inner.carried_history.contains_key("session-3"));
+            assert!(inner.carried_history.contains_key("session-4"));
+            assert!(
+                inner
+                    .carried_history
+                    .contains_key(&format!("session-{}", MAX_CARRIED_HISTORY_ENTRIES + 3))
+            );
+        }
+
+        supervisor.discard_carried_history("session-4");
+        {
+            let inner = supervisor.inner.lock();
+            assert!(!inner.carried_history.contains_key("session-4"));
+            assert!(
+                !inner
+                    .carried_history_order
+                    .iter()
+                    .any(|id| id == "session-4")
+            );
+            assert_eq!(inner.carried_history.len(), MAX_CARRIED_HISTORY_ENTRIES - 1);
+        }
     }
 }

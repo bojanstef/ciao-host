@@ -10,7 +10,6 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -102,6 +101,13 @@ pub fn uninstall_claude_plugin(paths: &CiaoPaths) -> Result<bool> {
 }
 
 pub fn claude_integration_status(paths: &CiaoPaths) -> Result<ClaudeIntegrationStatus> {
+    claude_integration_status_with_version(paths, None)
+}
+
+pub(crate) fn claude_integration_status_with_version(
+    paths: &CiaoPaths,
+    preprobed_version: Option<Option<String>>,
+) -> Result<ClaudeIntegrationStatus> {
     let target = claude_plugin_path(paths)?;
     let expected = expected_plugin(paths)?;
     let Some(existing) = read_existing_owned(&target)? else {
@@ -111,7 +117,11 @@ pub fn claude_integration_status(paths: &CiaoPaths) -> Result<ClaudeIntegrationS
         return Ok(ClaudeIntegrationStatus::UpdateAvailable);
     }
     validate_installed(&target, &expected)?;
-    Ok(match installed_claude_version(paths)? {
+    let version = match preprobed_version {
+        Some(version) => version,
+        None => installed_claude_version(paths)?,
+    };
+    Ok(match version {
         None => ClaudeIntegrationStatus::ClaudeUnavailable,
         Some(version) => match claude_version_state(&version) {
             // Claude has no prover, so `Carried` is unreachable here; mapping it like
@@ -487,7 +497,7 @@ pub(crate) fn installed_claude_version(paths: &CiaoPaths) -> Result<Option<Strin
     let Some(binary) = claude_binary(paths) else {
         return Ok(None);
     };
-    let output = match Command::new(&binary).arg("--version").output() {
+    let output = match crate::process::run_version_probe(&binary) {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("inspect Claude Code version"),
@@ -503,15 +513,27 @@ pub(crate) fn installed_claude_version(paths: &CiaoPaths) -> Result<Option<Strin
 /// installed Claude Code reported as "Claude Code is unavailable", which is a false negative in
 /// the first place anyone looks when a session is not showing up.
 ///
-/// Same-user regular files only, and only this one extra path: an absent binary must keep
-/// reading as absent rather than as any executable named `claude` that happens to be reachable.
+/// Resolves via filesystem metadata without spawning a probe subprocess so detection never
+/// doubles or quadruples `claude --version` launches.
 fn claude_binary(paths: &CiaoPaths) -> Option<PathBuf> {
-    if Command::new("claude").arg("--version").output().is_ok() {
-        return Some(PathBuf::from("claude"));
+    resolve_claude_binary(paths, env::var_os("PATH").as_deref())
+}
+
+fn resolve_claude_binary(paths: &CiaoPaths, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(binary) = path.and_then(|path| {
+        env::split_paths(path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join("claude"))
+            .find(|candidate| {
+                fs::metadata(candidate).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+            })
+    }) {
+        return Some(binary);
     }
     let candidate = paths.home.join(".local/bin/claude");
     let metadata = fs::metadata(&candidate).ok()?;
-    (metadata.is_file() && metadata.uid() == current_uid()).then_some(candidate)
+    (metadata.is_file() && metadata.uid() == current_uid() && metadata.mode() & 0o111 != 0)
+        .then_some(candidate)
 }
 
 pub(crate) fn parse_claude_version_output(output: &std::process::Output) -> Result<String> {
@@ -741,7 +763,7 @@ mod tests {
         let temporary = tempdir().unwrap();
         let plugin = temporary.path().join(PLUGIN_DIRECTORY_NAME);
         write_plugin_tree(&plugin, &files(temporary.path())).unwrap();
-        let output = Command::new("claude")
+        let output = std::process::Command::new("claude")
             .args(["plugin", "validate"])
             .arg(&plugin)
             .arg("--strict")

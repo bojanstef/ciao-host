@@ -12,7 +12,9 @@ permissions:
 
 concurrency:
   group: host-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseding a pull request run is free; superseding a main run skips saving the Rust cache
+  # and can leave release_host.py waiting on a cancelled check run at main.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   host:
@@ -30,6 +32,7 @@ jobs:
           rustup show
           rustc -Vv
           cargo -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Resolve and build the standalone tree
         run: |
           cargo metadata --locked --format-version 1 > /dev/null

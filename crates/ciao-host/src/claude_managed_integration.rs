@@ -159,7 +159,7 @@ const SDK_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Reuse only an install that passes the same version/digest gate as a worker launch. Setup
 /// used to delete even a healthy 137 MB Linux runtime and download it on every repair.
 async fn ensure_managed_sdk(prefix: &Path, worker: &Path, mut npm: Command) -> Result<()> {
-    if ManagedRuntime::resolve(prefix, worker).is_ok() {
+    if ManagedRuntime::resolve_async(prefix, worker).await.is_ok() {
         println!("Claude runtime verified; no download needed.");
         return Ok(());
     }
@@ -177,7 +177,8 @@ async fn ensure_managed_sdk(prefix: &Path, worker: &Path, mut npm: Command) -> R
     ])
     .current_dir(prefix);
     run_npm(npm, SDK_INSTALL_TIMEOUT).await?;
-    ManagedRuntime::resolve(prefix, worker)
+    ManagedRuntime::resolve_async(prefix, worker)
+        .await
         .map_err(|reason| anyhow::anyhow!("the installed Claude runtime is unusable: {reason}"))?;
     Ok(())
 }

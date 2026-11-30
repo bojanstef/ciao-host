@@ -272,6 +272,13 @@ pub(crate) async fn process_is_local_app_server(pid: u32) -> bool {
 pub(crate) enum CodexHookEventFrame {
     Heartbeat {
         v: u8,
+        /// The vendor's name for an unrecognized Codex hook event (Spec 017 §4.2), forwarded from
+        /// the short-lived hook subprocess so the daemon records it in the durable drift ledger.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unrecognized_event: Option<String>,
+        /// Unrecognized `SessionStart` source token forwarded for daemon drift accounting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unrecognized_source: Option<String>,
         /// `SessionStart` from anything but a fresh start (Spec 025). Absent when false, so every
         /// other heartbeat keeps its canonical unit bytes.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -303,16 +310,25 @@ pub(crate) enum CodexHookEventFrame {
     },
 }
 
-/// The heartbeat, whose one field beyond the unit shape is the context-reset flag (Spec 025).
-/// Strict like every hook frame. Unlike Claude's it carries no drift name: Codex hook novelty is
-/// tallied in the hook process, never dispatched.
-fn decode_heartbeat_frame(value: &Value) -> Result<bool, AgentProtocolError> {
+struct DecodedHeartbeat {
+    unrecognized_event: Option<String>,
+    unrecognized_source: Option<String>,
+    context_reset: bool,
+}
+
+/// The heartbeat with its optional drift names and context-reset flag (Spec 017 §4.2, Spec 025).
+/// Strict like every hook frame: unknown fields are still rejected.
+fn decode_heartbeat_frame(value: &Value) -> Result<DecodedHeartbeat, AgentProtocolError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Frame {
         v: u8,
         #[serde(rename = "type")]
         message_type: String,
+        #[serde(default)]
+        unrecognized_event: Option<String>,
+        #[serde(default)]
+        unrecognized_source: Option<String>,
         #[serde(default)]
         context_reset: bool,
     }
@@ -324,7 +340,11 @@ fn decode_heartbeat_frame(value: &Value) -> Result<bool, AgentProtocolError> {
         &frame.message_type,
         "heartbeat",
     )?;
-    Ok(frame.context_reset)
+    Ok(DecodedHeartbeat {
+        unrecognized_event: frame.unrecognized_event,
+        unrecognized_source: frame.unrecognized_source,
+        context_reset: frame.context_reset,
+    })
 }
 
 impl AttachedAgentAdapter for CodexAttachedAdapter {
@@ -407,7 +427,14 @@ impl AttachedAgentAdapter for CodexAttachedAdapter {
                 NormalizedAdapterEvent::Registration
             }
             "heartbeat" => {
-                if decode_heartbeat_frame(&value)? {
+                let heartbeat = decode_heartbeat_frame(&value)?;
+                if let Some(name) = heartbeat.unrecognized_event {
+                    crate::drift::note("codex", "hook_event", "unknown_event", &name, None);
+                }
+                if let Some(source) = heartbeat.unrecognized_source {
+                    crate::drift::note("codex", "session_start", "unknown_source", &source, None);
+                }
+                if heartbeat.context_reset {
                     NormalizedAdapterEvent::ContextReset
                 } else {
                     NormalizedAdapterEvent::Heartbeat

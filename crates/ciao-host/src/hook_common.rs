@@ -332,26 +332,18 @@ pub(crate) fn emit_prompt_context(context: &str) -> Result<()> {
 /// context from a summary or a stored history, so what Ciao last told it may be gone (Spec 025).
 const SESSION_START_SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"];
 
-pub(crate) fn session_start_resets_context(
-    vendor: &str,
-    object: &Map<String, Value>,
-    adapter_version: &str,
-) -> bool {
+/// Returns `(resets_context, unrecognized_source)`. An unfamiliar source still resets context
+/// and forwards its sanitized name on the hook heartbeat so the daemon records it in the durable
+/// drift ledger (Spec 017 §4.2) instead of dropping it when this short-lived hook exits.
+pub(crate) fn session_start_resets_context(object: &Map<String, Value>) -> (bool, Option<String>) {
     match object.get("source").and_then(Value::as_str) {
-        None | Some("startup") => false,
+        None | Some("startup") => (false, None),
         Some(source) => {
             // An unfamiliar source still resets: saying where the person is once more is cheap,
-            // and a context Ciao cannot name is not one it can vouch for. Spec 017: tallied.
-            if !SESSION_START_SOURCES.contains(&source) {
-                crate::drift::note(
-                    vendor,
-                    "session_start",
-                    "unknown_source",
-                    source,
-                    Some(adapter_version),
-                );
-            }
-            true
+            // and a context Ciao cannot name is not one it can vouch for.
+            let unrecognized = (!SESSION_START_SOURCES.contains(&source))
+                .then(|| crate::drift::sanitize_name(source));
+            (true, unrecognized)
         }
     }
 }
@@ -439,10 +431,27 @@ fn cut_named(text: &mut String, truncation: &mut Truncation, bound: usize) -> bo
 /// that never lands leaves the conversation unnamed, with nothing anywhere saying why. This
 /// records the categorical outcome when — and only when — the owner has asked for it.
 pub(crate) fn trace_outcome(paths: &CiaoPaths, file_name: &str, event: &str, result: &Result<()>) {
+    trace_outcome_bounded(
+        paths,
+        file_name,
+        event,
+        result,
+        crate::storage::MAX_HOOK_TRACE_LOG_BYTES,
+    );
+}
+
+fn trace_outcome_bounded(
+    paths: &CiaoPaths,
+    file_name: &str,
+    event: &str,
+    result: &Result<()>,
+    max_bytes: u64,
+) {
     let path = paths.logs_dir.join(file_name);
     if !path.exists() {
         return;
     }
+    let _ = crate::storage::rotate_log_if_oversized(&path, max_bytes);
     let event = if event.is_empty() { "?" } else { event };
     // The full chain, not just the outermost layer: this file exists only because the owner
     // asked a question that the categorical answer did not settle. No prompt or message text
@@ -1204,13 +1213,54 @@ mod tests {
             if let Some(source) = source {
                 object.insert("source".into(), Value::String(source.into()));
             }
-            session_start_resets_context("claude", &object, "2.1.282")
+            session_start_resets_context(&object)
         };
-        assert!(!start(None));
-        assert!(!start(Some("startup")));
+        assert_eq!(start(None), (false, None));
+        assert_eq!(start(Some("startup")), (false, None));
         for source in ["resume", "clear", "compact", "fork"] {
-            assert!(start(Some(source)), "{source}");
+            assert_eq!(start(Some(source)), (true, None), "{source}");
         }
-        assert!(start(Some("teleport")), "unfamiliar is not vouched for");
+        assert_eq!(
+            start(Some("teleport")),
+            (true, Some("teleport".into())),
+            "unfamiliar is not vouched for and is forwarded for daemon drift accounting"
+        );
+        assert_eq!(
+            start(Some("hostile source\nvalue")),
+            (true, Some("invalid".into())),
+            "hostile unknown source tokens are sanitized before crossing the hook wire"
+        );
+    }
+
+    #[test]
+    fn trace_outcome_bounds_opt_in_trace_logs_and_leaves_absent_files_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = CiaoPaths::for_home(home.path());
+        crate::storage::ensure_private_directory(&paths.logs_dir).unwrap();
+        let trace = paths.logs_dir.join("agy-hook.trace.log");
+
+        // Absent file remains absent (opt-in by existence).
+        trace_outcome_bounded(&paths, "agy-hook.trace.log", "PreInvocation", &Ok(()), 128);
+        assert!(!trace.exists());
+
+        fs::write(&trace, "old trace line\n".repeat(20)).unwrap();
+        assert!(fs::metadata(&trace).unwrap().len() > 128);
+
+        trace_outcome_bounded(&paths, "agy-hook.trace.log", "Stop", &Ok(()), 128);
+        let backup = paths.logs_dir.join("agy-hook.trace.log.1");
+        assert!(backup.exists());
+        assert!(fs::metadata(&backup).unwrap().len() <= 128);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&trace).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let active = fs::read_to_string(&trace).unwrap();
+        assert!(active.contains(" Stop ok\n"));
+        assert!(active.len() < 64);
     }
 }
