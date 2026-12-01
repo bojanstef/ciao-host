@@ -686,8 +686,8 @@ export class SessionBridge {
 	start() {
 		if (this.started) return;
 		this.started = true;
-		this.hydrateTurn();
 		if (this.sessionDirectory() !== undefined) {
+			this.hydrateTurn();
 			this.connect();
 			return;
 		}
@@ -702,9 +702,11 @@ export class SessionBridge {
 		}
 		void withTimeout(loading, SYNC_TIMEOUT_MS).then(() => {
 			if (this.stopped) return;
-			// The first read saw an empty store, so a run or a pending question went unseen. Read
-			// again unless an event during the wait already said what the turn is.
-			if (!this.openRunID && this.restingTurn.state === "idle") this.hydrateTurn();
+			// Read the turn only now, from a store that holds the session: its status can load before
+			// its permissions, and a run read early would hide the question it waits on. A run that
+			// ended during the wait keeps its ending; one that started keeps its ID and gains any
+			// question already pending.
+			if (this.restingTurn.state === "idle") this.hydrateTurn();
 			this.connect();
 		});
 	}

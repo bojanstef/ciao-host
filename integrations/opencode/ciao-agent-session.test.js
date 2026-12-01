@@ -259,9 +259,10 @@ function fakeApi(
 	sessionID,
 	messages,
 	route = { type: "session", sessionID },
-	{ loadAfterMs = 0, never = false, hang = false, running = false, permissions = [], directory = "/Users/u/work" } = {},
+	{ loadAfterMs = 0, never = false, hang = false, running = false, statusEarly = false, permissions = [], directory = "/Users/u/work" } = {},
 ) {
 	const synthetic = [];
+	const calls = { sync: 0 };
 	let loaded = loadAfterMs === 0 && !never && !hang;
 	const api = {
 		app: { version: "2.4.2" },
@@ -274,12 +275,13 @@ function fakeApi(
 			session: {
 				get: () => (loaded ? storeProxy({ location: { directory } }) : undefined),
 				sync: async () => {
+					calls.sync += 1;
 					if (hang) await new Promise(() => {});
 					if (never) return;
 					await Bun.sleep(loadAfterMs);
 					loaded = true;
 				},
-				status: () => (loaded && running ? "running" : "idle"),
+				status: () => ((loaded || statusEarly) && running ? "running" : "idle"),
 				root: (id) => id,
 				family: () => [],
 				permission: { list: () => (loaded ? permissions.map((id) => storeProxy({ id })) : []) },
@@ -288,7 +290,7 @@ function fakeApi(
 			},
 		},
 	};
-	return { api, synthetic };
+	return { api, synthetic, calls };
 }
 
 test("the bridge registers read-only, snapshots the store, reports turns, relays a note, and says goodbye", async () => {
@@ -418,7 +420,7 @@ test("a conversation opened mid-run reports the run and its pending question onc
 	// The turn used to be read once, from the empty store, so the phone said idle for the whole run.
 	const daemon = await fakeDaemon();
 	const sessionID = "ses_midrun";
-	const { api } = fakeApi(sessionID, FIXTURE.messages.native, undefined, {
+	const { api, calls } = fakeApi(sessionID, FIXTURE.messages.native, undefined, {
 		loadAfterMs: 150,
 		running: true,
 		permissions: ["per_pending"],
@@ -433,9 +435,39 @@ test("a conversation opened mid-run reports the run and its pending question onc
 	const [turn] = daemon.ofType("turn");
 	expect(turn.state).toBe("awaiting_interaction");
 	expect(turn.run_id).toMatch(/^run-attach-/);
-	// `start()` twice is one bridge: one connection, one registration.
+	// `start()` twice is one bridge: one wait on the store, one connection, one registration.
 	await Bun.sleep(150);
+	expect(calls.sync).toBe(1);
 	expect(daemon.ofType("register")).toHaveLength(1);
+});
+
+test("a run status that loads before the session's questions still reports the question", async () => {
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_status_first";
+	const { api } = fakeApi(sessionID, FIXTURE.messages.native, undefined, {
+		loadAfterMs: 150,
+		running: true,
+		statusEarly: true,
+		permissions: ["per_pending"],
+	});
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	resources.push(() => bridge.stop("process_exit"));
+	bridge.start();
+	await eventually(() => daemon.ofType("register").length === 1);
+	daemon.send(FIXTURE.registered);
+	await eventually(() => daemon.ofType("turn").length === 1);
+	expect(daemon.ofType("turn")[0].state).toBe("awaiting_interaction");
+});
+
+test("a bridge stopped while it waits on the store never connects", async () => {
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_stopped_early";
+	const { api } = fakeApi(sessionID, FIXTURE.messages.native, undefined, { loadAfterMs: 100 });
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	bridge.start();
+	bridge.stop("session_switched");
+	await Bun.sleep(300);
+	expect(daemon.frames).toEqual([]);
 });
 
 test("a store that never answers delays registration by the bound, then names the TUI's directory", async () => {
@@ -493,10 +525,15 @@ test("every turn and control frame in the shared fixture is one the plugin sends
 	const sent = daemon.frames.map((frame) => JSON.stringify(anyRun(frame)));
 	for (const frame of [...FIXTURE.turn_frames, ...FIXTURE.other_frames]) {
 		if (frame.type === "shutdown" && frame.reason === "process_exit") continue;
-		if (frame.type === "whereabouts_query") continue;
 		expect(sent).toContain(JSON.stringify(anyRun(frame)));
 	}
-	expect(daemon.ofType("whereabouts_query").every((frame) => /^whereabouts-[0-9]+$/.test(frame.query_id))).toBe(true);
+	// One query per run start, each shaped exactly like the fixture's (the host refuses unknown keys).
+	const queries = daemon.ofType("whereabouts_query");
+	expect(queries).toHaveLength(3);
+	const fixtureQuery = FIXTURE.other_frames.find((frame) => frame.type === "whereabouts_query");
+	for (const [index, query] of queries.entries()) {
+		expect(query).toEqual({ ...fixtureQuery, query_id: `whereabouts-${index + 1}` });
+	}
 });
 
 test("a refused registration sends nothing but another registration later", async () => {
