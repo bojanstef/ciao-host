@@ -1,8 +1,9 @@
 //! Spec 029: which agent integrations this host has, as `workspace.snapshot.v3` tells the phone.
 //!
-//! A host learns that an attached Claude, Codex, Pi, or Antigravity session exists only through
-//! Ciao's integration for that agent. This module delegates straight to `PRODUCTION_HARNESSES`,
-//! so the phone's view and `ciao agent status` always share one owner and one answer.
+//! A host learns that an attached Claude, Codex, Pi, Antigravity, or OpenCode session exists only
+//! through Ciao's integration for that agent. This module delegates straight to
+//! `PRODUCTION_HARNESSES`, so the phone's view and `ciao agent status` always share one owner and
+//! one answer.
 //!
 //! Detection spawns vendor CLIs while snapshots run on every sweep, so a snapshot only ever reads
 //! a cached answer; the probe runs in the background, once at start and then at most every
@@ -175,11 +176,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent_harness::{agy_state, claude_state, codex_state, pi_state},
+        agent_harness::{agy_state, claude_state, codex_state, opencode_state, pi_state},
         agy_integration::AgyIntegrationStatus,
         claude_integration::ClaudeIntegrationStatus,
         codex_integration::CodexIntegrationStatus,
         host_protocol::{IntegrationAgent, IntegrationState},
+        opencode_integration::OpencodeIntegrationStatus,
         pi_integration::PiIntegrationStatus,
     };
 
@@ -432,6 +434,29 @@ mod tests {
             Some(IntegrationState::UnsupportedVersion)
         );
         assert_eq!(agy_state(A::AgyUnavailable), None);
+
+        use OpencodeIntegrationStatus as O;
+        assert_eq!(
+            opencode_state(O::NotInstalled),
+            Some(IntegrationState::Missing)
+        );
+        assert_eq!(
+            opencode_state(O::Installed),
+            Some(IntegrationState::Installed)
+        );
+        assert_eq!(
+            opencode_state(O::AheadOfTested),
+            Some(IntegrationState::Installed)
+        );
+        assert_eq!(
+            opencode_state(O::UpdateAvailable),
+            Some(IntegrationState::Outdated)
+        );
+        assert_eq!(
+            opencode_state(O::UnsupportedOpencodeVersion),
+            Some(IntegrationState::UnsupportedVersion)
+        );
+        assert_eq!(opencode_state(O::OpencodeUnavailable), None);
     }
 
     #[test]
@@ -453,23 +478,15 @@ mod tests {
                 herdr_core: None,
             },
             omitted_sessions: 0,
-            agent_integrations: Some(
-                [
-                    IntegrationState::Installed,
-                    IntegrationState::Missing,
-                    IntegrationState::NeedsApproval,
-                    IntegrationState::Outdated,
-                    IntegrationState::UnsupportedVersion,
-                ]
-                .into_iter()
-                .map(|state| entry(IntegrationAgent::Codex, state))
-                .chain([
-                    entry(IntegrationAgent::Claude, IntegrationState::Installed),
-                    entry(IntegrationAgent::Pi, IntegrationState::Installed),
-                    entry(IntegrationAgent::Agy, IntegrationState::Installed),
-                ])
-                .collect(),
-            ),
+            // Every agent and every state the host emits, within the eight-entry bound: one
+            // entry per harness, as the probe sends.
+            agent_integrations: Some(vec![
+                entry(IntegrationAgent::Claude, IntegrationState::Installed),
+                entry(IntegrationAgent::Codex, IntegrationState::NeedsApproval),
+                entry(IntegrationAgent::Pi, IntegrationState::Missing),
+                entry(IntegrationAgent::Agy, IntegrationState::UnsupportedVersion),
+                entry(IntegrationAgent::Opencode, IntegrationState::Outdated),
+            ]),
         };
         result.validate().unwrap();
     }

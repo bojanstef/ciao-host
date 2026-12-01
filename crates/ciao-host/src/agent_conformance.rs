@@ -717,10 +717,114 @@ fn agy_events() -> Vec<(EventKind, Vec<u8>)> {
     ]
 }
 
+fn opencode_registration() -> Vec<u8> {
+    frame(json!({
+        "v": 1,
+        "type": "register",
+        "adapter": "opencode",
+        "adapter_version": crate::opencode_adapter::PINNED_OPENCODE_VERSION,
+        "mode": "tui",
+        "session_id": "conformance-opencode-session",
+        "process_nonce": "0123456789abcdef0123456789abcdef",
+        "process_id": CONFORMANCE_PROCESS,
+        "workspace_display": "Conformance workspace",
+        "workspace_path": "/private/synthetic/conformance",
+        "frame_bytes": crate::agent_protocol::MAX_BRIDGE_FRAME_BYTES,
+        "whereabouts": true
+    }))
+}
+
+fn opencode_events() -> Vec<(EventKind, Vec<u8>)> {
+    vec![
+        (
+            EventKind::SnapshotStart,
+            frame(json!({ "v": 1, "type": "snapshot_start" })),
+        ),
+        (
+            EventKind::SnapshotEntry,
+            frame(json!({ "v": 1, "type": "snapshot_entry", "entry": entry_payload() })),
+        ),
+        (
+            EventKind::SnapshotEnd,
+            frame(json!({ "v": 1, "type": "snapshot_end", "history_complete": true })),
+        ),
+        (
+            EventKind::UpsertEntry,
+            frame(json!({ "v": 1, "type": "upsert_entry", "entry": entry_payload() })),
+        ),
+        (
+            EventKind::Turn,
+            frame(json!({
+                "v": 1, "type": "turn",
+                "state": "running", "run_id": "conformance-run-a", "activity": "responding"
+            })),
+        ),
+        (
+            EventKind::Shutdown,
+            frame(json!({ "v": 1, "type": "shutdown", "reason": "session_switched" })),
+        ),
+        (
+            EventKind::ContextReset,
+            frame(json!({ "v": 1, "type": "context_reset" })),
+        ),
+        (
+            EventKind::WhereaboutsQuery,
+            frame(
+                json!({ "v": 1, "type": "whereabouts_query", "query_id": "conformance-query-a" }),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn future_shaped_input_opencode_store_is_accounted() {
+    let contract = contracts()
+        .into_iter()
+        .find(|row| row.id == "opencode")
+        .unwrap();
+    for (reason, surface, name) in [
+        ("opencode_message_unknown", "session_message", "type"),
+        ("opencode_content_unknown", "assistant_content", "type"),
+        ("opencode_tool_state_unknown", "tool_state", "status"),
+        ("opencode_idle_outcome_unknown", "idle_message", "outcome"),
+        (
+            "opencode_compaction_status_unknown",
+            "compaction_message",
+            "status",
+        ),
+    ] {
+        let mut entry = entry_payload();
+        entry["kind"] = "unsupported".into();
+        entry["body"] = json!({"type": "unsupported", "reason_code": reason});
+        for frame_type in ["snapshot_entry", "upsert_entry"] {
+            let decoded = contract
+                .adapter()
+                .decode_event(&frame(json!({
+                    "v": 1, "type": frame_type, "entry": entry,
+                })))
+                .unwrap();
+            assert!(matches!(
+                decoded,
+                NormalizedAdapterEvent::SnapshotEntry(_) | NormalizedAdapterEvent::UpsertEntry(_)
+            ));
+        }
+        let ledger = crate::drift::snapshot();
+        assert!(
+            ledger.vendors["opencode"]
+                .signatures
+                .iter()
+                .any(|signature| signature.surface == surface
+                    && signature.name == name
+                    && signature.count > 0),
+            "{reason}"
+        );
+    }
+}
+
 /// The ledger. One row per production adapter, in `PRODUCTION_ADAPTERS` order; the adopted-Codex
 /// path is registration-only and has its own test below because it does not implement the trait —
 /// itself a `GAP(parity):` recorded in the audit.
-fn contracts() -> [ParityContract; 5] {
+fn contracts() -> [ParityContract; 6] {
     [
         ParityContract {
             id: "pi",
@@ -969,6 +1073,48 @@ fn contracts() -> [ParityContract; 5] {
             whereabouts: WhereaboutsDelivery::HookAcknowledgement,
             registration: agy_registration,
             events: agy_events,
+        },
+        ParityContract {
+            id: "opencode",
+            configuration_source: ConfigurationSource::ExistingProcess,
+            // OpenCode 2.x attached read-only terminal plugin, grounded at
+            // `PINNED_OPENCODE_VERSION`. The plugin runs inside the TUI process and follows the
+            // root session it shows over one persistent bridge.
+            family: "OpenCode",
+            topology: "attached",
+            connection: AdapterConnectionKind::PersistentBridge,
+            restart_recovery: RestartRecovery::Reconnects,
+            requires_tui: true,
+            accepts_legacy: false,
+            coverage: "partial",
+            control_owner: "terminal",
+            history: "full",
+            pending_rehydration: "none",
+            reports_workspace_path: true,
+            takeover: None,
+            commands: CommandCapabilities::none(),
+            interactions: &[],
+            encodes: &[],
+            // GAP(parity): one bridge per TUI follows the session that TUI shows; a run in
+            // another open tab is not mirrored until the TUI shows it, so it cannot alert.
+            // Subagent (child) sessions are seen only as their parent's `task` tool entry, not
+            // as `ChildActivity`. Permission and form waits surface as `awaiting_interaction`
+            // with no interaction capability. No streamed `AppendText`: live prose arrives as
+            // coalesced upserts of the whole entry.
+            speaks: &[
+                EventKind::SnapshotStart,
+                EventKind::SnapshotEntry,
+                EventKind::SnapshotEnd,
+                EventKind::UpsertEntry,
+                EventKind::Turn,
+                EventKind::Shutdown,
+                // Spec 025: compaction, and the query when the root session starts a run.
+                EventKind::ContextReset,
+                EventKind::WhereaboutsQuery,
+            ],
+            whereabouts: WhereaboutsDelivery::BridgeQuery,
+            registration: opencode_registration,
+            events: opencode_events,
         },
     ]
 }

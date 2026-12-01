@@ -36,6 +36,7 @@ use crate::{
     managed_session::ManagedSessionDirectory,
     managed_worker::SharedWorkerTable,
     notify::Notifier,
+    opencode_adapter::OpencodeAttachedAdapter,
     pi_adapter::PiAttachedAdapter,
     process::descends_from as process_descends_from,
 };
@@ -48,12 +49,14 @@ static CLAUDE_ADAPTER: ClaudeAttachedAdapter = ClaudeAttachedAdapter;
 static CLAUDE_MANAGED_ADAPTER: ClaudeManagedAdapter = ClaudeManagedAdapter;
 static CODEX_ADAPTER: CodexAttachedAdapter = CodexAttachedAdapter;
 static AGY_ADAPTER: AgyAttachedAdapter = AgyAttachedAdapter;
-pub(crate) static PRODUCTION_ADAPTERS: [&'static dyn AttachedAgentAdapter; 5] = [
+static OPENCODE_ADAPTER: OpencodeAttachedAdapter = OpencodeAttachedAdapter;
+pub(crate) static PRODUCTION_ADAPTERS: [&'static dyn AttachedAgentAdapter; 6] = [
     &PI_ADAPTER,
     &CLAUDE_ADAPTER,
     &CLAUDE_MANAGED_ADAPTER,
     &CODEX_ADAPTER,
     &AGY_ADAPTER,
+    &OPENCODE_ADAPTER,
 ];
 
 #[derive(Clone, Copy)]

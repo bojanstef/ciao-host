@@ -31,6 +31,13 @@ use crate::{
         uninstall_codex_hooks,
     },
     host_protocol::{IntegrationAgent, IntegrationState},
+    opencode_adapter::PINNED_OPENCODE_VERSION,
+    opencode_integration::{
+        OpencodeIntegrationStatus, install_opencode_plugin, installed_opencode_version,
+        opencode_integration_status, opencode_integration_status_with_version,
+        refresh_installed_opencode_plugin, require_pinned_opencode_version,
+        uninstall_opencode_plugin,
+    },
     pi_integration::{
         PiIntegrationStatus, install_pi_extension, pi_detected, pi_integration_status,
         uninstall_pi_extension,
@@ -42,15 +49,22 @@ pub(crate) struct ClaudeHarness;
 pub(crate) struct CodexHarness;
 pub(crate) struct PiHarness;
 pub(crate) struct AgyHarness;
+pub(crate) struct OpencodeHarness;
 
 pub(crate) static CLAUDE_HARNESS: ClaudeHarness = ClaudeHarness;
 pub(crate) static CODEX_HARNESS: CodexHarness = CodexHarness;
 pub(crate) static PI_HARNESS: PiHarness = PiHarness;
 pub(crate) static AGY_HARNESS: AgyHarness = AgyHarness;
+pub(crate) static OPENCODE_HARNESS: OpencodeHarness = OpencodeHarness;
 
 /// Canonical order for setup detection, Spec 029 snapshots, and daemon-startup refreshes.
-pub(crate) static PRODUCTION_HARNESSES: [&'static dyn AgentHarness; 4] =
-    [&CLAUDE_HARNESS, &CODEX_HARNESS, &PI_HARNESS, &AGY_HARNESS];
+pub(crate) static PRODUCTION_HARNESSES: [&'static dyn AgentHarness; 5] = [
+    &CLAUDE_HARNESS,
+    &CODEX_HARNESS,
+    &PI_HARNESS,
+    &AGY_HARNESS,
+    &OPENCODE_HARNESS,
+];
 
 /// Refreshes every already-installed harness integration on daemon startup without opting in any
 /// host that never installed it.
@@ -117,6 +131,20 @@ pub(crate) fn agy_state(status: AgyIntegrationStatus) -> Option<IntegrationState
     })
 }
 
+pub(crate) fn opencode_state(status: OpencodeIntegrationStatus) -> Option<IntegrationState> {
+    Some(match status {
+        OpencodeIntegrationStatus::NotInstalled => IntegrationState::Missing,
+        OpencodeIntegrationStatus::Installed | OpencodeIntegrationStatus::AheadOfTested => {
+            IntegrationState::Installed
+        }
+        OpencodeIntegrationStatus::UpdateAvailable => IntegrationState::Outdated,
+        OpencodeIntegrationStatus::UnsupportedOpencodeVersion => {
+            IntegrationState::UnsupportedVersion
+        }
+        OpencodeIntegrationStatus::OpencodeUnavailable => return None,
+    })
+}
+
 pub(crate) fn install_claude_components(
     install_attached: impl FnOnce() -> Result<()>,
     install_managed: impl FnOnce() -> Result<()>,
@@ -171,6 +199,12 @@ pub(crate) fn codex_pin_miss_note(reason: &anyhow::Error) -> String {
 pub(crate) fn agy_pin_miss_note(reason: &anyhow::Error) -> String {
     format!(
         "○ Antigravity read-only hooks skipped: {reason:#}.\n  Your own Antigravity sessions won't appear in the app until Ciao on this host supports that version. Nothing else about Ciao is affected."
+    )
+}
+
+pub(crate) fn opencode_pin_miss_note(reason: &anyhow::Error) -> String {
+    format!(
+        "○ OpenCode plugin skipped: {reason:#}.\n  Your OpenCode sessions won't appear in the app until Ciao on this host supports that version. Nothing else about Ciao is affected."
     )
 }
 
@@ -513,6 +547,92 @@ impl AgentHarness for AgyHarness {
     }
 }
 
+impl AgentHarness for OpencodeHarness {
+    fn cli_name(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn family(&self) -> &'static str {
+        crate::opencode_adapter::OPENCODE_FAMILY
+    }
+
+    fn integration_agent(&self) -> IntegrationAgent {
+        IntegrationAgent::Opencode
+    }
+
+    fn drift_vendors(&self) -> &'static [&'static str] {
+        &["opencode"]
+    }
+
+    fn detect(&self, paths: &CiaoPaths) -> bool {
+        installed_opencode_version(paths).ok().flatten().is_some()
+    }
+
+    fn install<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(reason) = require_pinned_opencode_version(&paths) {
+                    return Ok(opencode_pin_miss_note(&reason));
+                }
+                install_opencode_plugin(&paths)?;
+                Ok("Ciao's read-only OpenCode plugin is installed. Open a new `opencode` window to load it; your other plugins and settings were left untouched.".into())
+            })
+            .await
+            .context("install the OpenCode plugin")?
+        })
+    }
+
+    fn uninstall<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let paths = paths.clone();
+            let removed = tokio::task::spawn_blocking(move || uninstall_opencode_plugin(&paths))
+                .await
+                .context("uninstall the OpenCode plugin")??;
+            if removed {
+                Ok("Ciao's OpenCode plugin was removed. Every other entry in OpenCode's `cli.json` was preserved.".into())
+            } else {
+                Ok("Ciao's OpenCode plugin is not installed.".into())
+            }
+        })
+    }
+
+    fn cli_status<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let paths = paths.clone();
+            let status = tokio::task::spawn_blocking(move || opencode_integration_status(&paths))
+                .await
+                .context("inspect OpenCode integration status")??;
+            Ok(format!(
+                "Ciao OpenCode plugin (read-only, OpenCode {PINNED_OPENCODE_VERSION}+): {}",
+                status.label()
+            ))
+        })
+    }
+
+    fn integration_state<'a>(
+        &'a self,
+        paths: &'a CiaoPaths,
+    ) -> HarnessFuture<'a, Result<Option<IntegrationState>>> {
+        Box::pin(async move {
+            let paths = paths.clone();
+            let status = tokio::task::spawn_blocking(move || {
+                let Some(version) = installed_opencode_version(&paths).ok().flatten() else {
+                    return Ok(None);
+                };
+                opencode_integration_status_with_version(&paths, Some(Some(version))).map(Some)
+            })
+            .await
+            .context("probe OpenCode integration status")??;
+            Ok(status.and_then(opencode_state))
+        })
+    }
+
+    fn refresh_installed(&self, paths: &CiaoPaths) -> Result<bool> {
+        refresh_installed_opencode_plugin(paths)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -544,7 +664,7 @@ mod tests {
                 harness.cli_name()
             );
         }
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
     }
 
     #[test]

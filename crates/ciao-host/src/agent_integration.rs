@@ -9,7 +9,10 @@ use clap::ValueEnum;
 
 use crate::{
     agent_adapter::AgentHarness,
-    agent_harness::{AGY_HARNESS, CLAUDE_HARNESS, CODEX_HARNESS, PI_HARNESS, PRODUCTION_HARNESSES},
+    agent_harness::{
+        AGY_HARNESS, CLAUDE_HARNESS, CODEX_HARNESS, OPENCODE_HARNESS, PI_HARNESS,
+        PRODUCTION_HARNESSES,
+    },
     claude_managed_integration::{
         install_managed_claude, managed_claude_status, uninstall_managed_claude,
     },
@@ -40,6 +43,9 @@ pub(crate) enum AgentIntegration {
     /// Read-only attached Antigravity CLI (`agy`) sessions. Merges Ciao's own named entry into
     /// `~/.gemini/config/hooks.json` without touching other hooks.
     Agy,
+    /// Read-only attached OpenCode sessions. Installs Ciao's own terminal plugin directory and
+    /// adds its one entry to OpenCode's `cli.json` without touching other plugins.
+    Opencode,
 }
 
 impl AgentIntegration {
@@ -58,6 +64,7 @@ impl AgentIntegration {
             "codex" => Some(Self::Codex),
             "pi" => Some(Self::Pi),
             "agy" => Some(Self::Agy),
+            "opencode" => Some(Self::Opencode),
             _ => None,
         }
     }
@@ -68,6 +75,7 @@ impl AgentIntegration {
             Self::Codex => Some(&CODEX_HARNESS),
             Self::Pi => Some(&PI_HARNESS),
             Self::Agy => Some(&AGY_HARNESS),
+            Self::Opencode => Some(&OPENCODE_HARNESS),
             Self::ClaudeManaged => None,
         }
     }
@@ -172,6 +180,10 @@ mod tests {
             AgentIntegration::from_str("agy", false),
             Ok(AgentIntegration::Agy)
         );
+        assert_eq!(
+            AgentIntegration::from_str("opencode", false),
+            Ok(AgentIntegration::Opencode)
+        );
         let visible: Vec<_> = AgentIntegration::value_variants()
             .iter()
             .copied()
@@ -189,6 +201,7 @@ mod tests {
                 AgentIntegration::Claude,
                 AgentIntegration::Codex,
                 AgentIntegration::Agy,
+                AgentIntegration::Opencode,
             ],
             "help and completions expose each registered harness once"
         );

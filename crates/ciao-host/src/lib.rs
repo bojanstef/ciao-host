@@ -51,6 +51,8 @@ pub mod native_codex_image;
 #[cfg(test)]
 mod netlab;
 pub(crate) mod notify;
+pub(crate) mod opencode_adapter;
+pub mod opencode_integration;
 mod orca;
 pub mod pairing;
 pub(crate) mod peer_cli;

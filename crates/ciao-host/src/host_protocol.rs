@@ -1765,6 +1765,7 @@ pub enum IntegrationAgent {
     Codex,
     Pi,
     Agy,
+    Opencode,
     Other(String),
 }
 
@@ -1790,6 +1791,7 @@ impl IntegrationAgent {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::Agy => "agy",
+            Self::Opencode => "opencode",
             Self::Other(token) => token,
         }
     }
@@ -1820,6 +1822,7 @@ impl TryFrom<String> for IntegrationAgent {
             "codex" => Self::Codex,
             "pi" => Self::Pi,
             "agy" => Self::Agy,
+            "opencode" => Self::Opencode,
             _ => Self::Other(token),
         })
     }
@@ -4913,6 +4916,7 @@ mod tests {
                 (IntegrationAgent::Codex, IntegrationState::NeedsApproval),
                 (IntegrationAgent::Pi, IntegrationState::Outdated),
                 (IntegrationAgent::Agy, IntegrationState::UnsupportedVersion),
+                (IntegrationAgent::Opencode, IntegrationState::Outdated),
             ]
         );
         let future: WorkspaceSnapshotResponse =

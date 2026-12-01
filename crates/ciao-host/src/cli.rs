@@ -1924,6 +1924,9 @@ mod tests {
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "agy"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "status", "agy"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "uninstall", "agy"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "install", "opencode"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "status", "opencode"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "uninstall", "opencode"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "install"]).is_err());
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "unknown"]).is_err());
 
@@ -1967,11 +1970,12 @@ mod tests {
         // A typed list replaces the pre-selection: spaces or commas, any case, duplicates
         // collapsed, and an undetected agent may still be chosen by name.
         assert_eq!(
-            parse_agent_selection("codex, Claude agy claude\n", &detected),
+            parse_agent_selection("codex, Claude agy OpenCode claude\n", &detected),
             Some(vec![
                 AgentIntegration::Codex,
                 AgentIntegration::Claude,
                 AgentIntegration::Agy,
+                AgentIntegration::Opencode,
             ])
         );
         // An unrecognized token rejects the whole answer so the prompt asks again, rather
