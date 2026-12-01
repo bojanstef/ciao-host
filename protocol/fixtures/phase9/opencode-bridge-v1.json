@@ -1,0 +1,586 @@
+{
+  "description": "OpenCode 2.4.2 attached bridge (adapter `opencode`, bridge v1). `messages` are `api.data.session.message.list(sessionID)` as two isolated 2.4.2 TUIs returned them on 2026-12-01: `native` on the free `opencode/seaglass-alpha-free` model, and `claude_code` on a Claude Code provider plugin (provider `claude-code`; its tool-call ID prefix is normalized to `ext_`). `snapshot_frames` are what `integrations/opencode/ciao-agent-session/tui.js` sends for them; the Bun test regenerates them from `messages`, and the Rust adapter decodes every frame here. Change a frame only together with the plugin.",
+  "opencode_version": "2.4.2",
+  "register": {
+    "v": 1,
+    "type": "register",
+    "adapter": "opencode",
+    "adapter_version": "2.4.2",
+    "mode": "tui",
+    "session_id": "ses_dce052b09ffejNoENRJmxfs0GL",
+    "process_nonce": "0123456789abcdef0123456789abcdef",
+    "process_id": 4242,
+    "workspace_display": "work",
+    "workspace_path": "/Users/u/work",
+    "frame_bytes": 2097152,
+    "whereabouts": true
+  },
+  "registered": {
+    "v": 1,
+    "type": "registered",
+    "session_id": "592b8db718c9dc83cae82719ece5e19c",
+    "process_generation": 1,
+    "snapshot_epoch": 1,
+    "frame_bytes": 2097152,
+    "whereabouts": true
+  },
+  "messages": {
+    "native": [
+      {
+        "id": "msg_231fad4f9001pSN0NQJgbkhtfP",
+        "type": "user",
+        "text": "Use the shell tool to run: echo hello-ciao. Then reply with one short sentence.",
+        "files": [],
+        "agents": [],
+        "time": {
+          "created": 1796134851895
+        }
+      },
+      {
+        "id": "msg_231fad541001POVZpL2Vsqs7ut",
+        "type": "assistant",
+        "agent": "build",
+        "model": {
+          "id": "seaglass-alpha-free",
+          "providerID": "opencode",
+          "variant": "default"
+        },
+        "content": [
+          {
+            "type": "reasoning",
+            "text": "The user wants me to run a shell command `echo hello-ciao` and then reply with one short sentence.",
+            "native": {
+              "reasoningField": "reasoning_content"
+            },
+            "time": {
+              "created": 1796134956228,
+              "completed": 1796134957021
+            }
+          },
+          {
+            "type": "tool",
+            "id": "call_306afffeb5974576b50a1612",
+            "name": "shell",
+            "time": {
+              "created": 1796134956895,
+              "ran": 1796134957040,
+              "completed": 1796134957344
+            },
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "echo hello-ciao"
+              },
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello-ciao\n"
+                }
+              ]
+            },
+            "executed": false
+          }
+        ],
+        "time": {
+          "created": 1796134851910,
+          "firstToken": 1796134956223,
+          "streamed": 1796134957043,
+          "completed": 1796134957345
+        },
+        "finish": "tool-calls",
+        "rawFinish": "tool_calls",
+        "cost": 0,
+        "tokens": {
+          "input": 15689,
+          "output": 17,
+          "reasoning": 31,
+          "cache": {
+            "read": 1536,
+            "write": 0
+          }
+        }
+      },
+      {
+        "id": "msg_231fc7128001sTXFwGmncczqtE",
+        "type": "assistant",
+        "agent": "build",
+        "model": {
+          "id": "seaglass-alpha-free",
+          "providerID": "opencode",
+          "variant": "default"
+        },
+        "content": [
+          {
+            "type": "reasoning",
+            "text": "The command ran successfully and output \"hello-ciao\". Now I need to reply with one short sentence.",
+            "native": {
+              "reasoningField": "reasoning_content"
+            },
+            "time": {
+              "created": 1796134966199,
+              "completed": 1796134966452
+            }
+          },
+          {
+            "type": "text",
+            "text": "The command ran and printed `hello-ciao`."
+          }
+        ],
+        "time": {
+          "created": 1796134957355,
+          "firstToken": 1796134966198,
+          "streamed": 1796134966466,
+          "completed": 1796134966468
+        },
+        "finish": "stop",
+        "rawFinish": "stop",
+        "cost": 0,
+        "tokens": {
+          "input": 387,
+          "output": 15,
+          "reasoning": 30,
+          "cache": {
+            "read": 16896,
+            "write": 0
+          }
+        }
+      },
+      {
+        "id": "msg_231fc94ca001jRZe6s9o4L1Psp",
+        "type": "idle",
+        "outcome": "succeeded",
+        "time": {
+          "created": 1796134966474
+        }
+      }
+    ],
+    "claude_code": [
+      {
+        "id": "msg_231fd023a001GIXPqO6M278IOm",
+        "time": {
+          "created": 1796134994490
+        },
+        "type": "model-switched",
+        "model": {
+          "id": "haiku",
+          "providerID": "claude-code",
+          "variant": "low"
+        },
+        "previous": {
+          "id": "seaglass-alpha-free",
+          "providerID": "opencode",
+          "variant": "default"
+        }
+      },
+      {
+        "id": "msg_231fd09fb001ubSGEUqK1XcuFz",
+        "time": {
+          "created": 1796134996491
+        },
+        "text": "Run this with the Bash tool: echo hello-from-claude. Then reply in one short sentence.",
+        "files": [],
+        "agents": [],
+        "type": "user"
+      },
+      {
+        "id": "msg_231fd0a12001M8U2FNnjRsshru",
+        "time": {
+          "created": 1796134996501,
+          "firstToken": 1796134998828,
+          "streamed": 1796135000129,
+          "completed": 1796135000131
+        },
+        "type": "assistant",
+        "agent": "build",
+        "model": {
+          "id": "haiku",
+          "providerID": "claude-code",
+          "variant": "low"
+        },
+        "content": [
+          {
+            "type": "tool",
+            "id": "ext_claude_toolu_01HWoTEUTZZrZhF6duhNRS3o",
+            "name": "bash",
+            "executed": true,
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "echo hello-from-claude",
+                "description": "Echo hello-from-claude"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "```console\nhello-from-claude\n```"
+                }
+              ]
+            },
+            "time": {
+              "created": 1796134998829,
+              "ran": 1796134998830,
+              "completed": 1796134998831
+            }
+          },
+          {
+            "type": "text",
+            "text": "The Bash command printed `hello-from-claude`."
+          }
+        ],
+        "finish": "stop",
+        "rawFinish": "end_turn",
+        "cost": 0,
+        "tokens": {
+          "input": 4,
+          "output": 150,
+          "reasoning": 0,
+          "cache": {
+            "read": 31558,
+            "write": 33528
+          }
+        }
+      },
+      {
+        "id": "msg_231fd1848001L5SVZmAbamdzoa",
+        "time": {
+          "created": 1796135000136
+        },
+        "type": "idle",
+        "outcome": "succeeded"
+      },
+      {
+        "id": "msg_232043bc1001KNAq0YUbDcyJYD",
+        "type": "user",
+        "text": "Use the Bash tool to run: printf \"ciao-fixed\\n\". Then reply with one short sentence.",
+        "files": [],
+        "agents": [],
+        "time": {
+          "created": 1796135467988
+        }
+      },
+      {
+        "id": "msg_232043bd8001b2oDg7M3cfRDvp",
+        "type": "assistant",
+        "agent": "build",
+        "model": {
+          "id": "haiku",
+          "providerID": "claude-code",
+          "variant": "low"
+        },
+        "content": [
+          {
+            "type": "tool",
+            "id": "ext_claude_toolu_01XPZQULeGeJSXTTBPJ2tFbe",
+            "name": "bash",
+            "time": {
+              "created": 1796135471152,
+              "ran": 1796135471155,
+              "completed": 1796135471163
+            },
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "printf \"ciao-fixed\\n\"",
+                "description": "Print ciao-fixed"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "```console\nciao-fixed\n```"
+                }
+              ]
+            },
+            "executed": true
+          },
+          {
+            "type": "text",
+            "text": "The command printed `ciao-fixed`."
+          }
+        ],
+        "time": {
+          "created": 1796135467996,
+          "firstToken": 1796135471150,
+          "streamed": 1796135472181,
+          "completed": 1796135472181
+        },
+        "finish": "stop",
+        "rawFinish": "end_turn",
+        "cost": 0,
+        "tokens": {
+          "input": 4,
+          "output": 104,
+          "reasoning": 0,
+          "cache": {
+            "read": 68710,
+            "write": 5318
+          }
+        }
+      },
+      {
+        "id": "msg_232044c38001HybEpOQ6WTPd0h",
+        "type": "idle",
+        "outcome": "succeeded",
+        "time": {
+          "created": 1796135472184
+        }
+      }
+    ]
+  },
+  "snapshot_frames": {
+    "native": [
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.message.1fe0cad002277a42bcf59037cd6b2a88e0ca6f1e",
+          "source_revision": 1,
+          "timestamp": 1796134851,
+          "state": "complete",
+          "kind": "user_message",
+          "body": {
+            "type": "text",
+            "text": "Use the shell tool to run: echo hello-ciao. Then reply with one short sentence."
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.tool.0a20161fff117ab0aa4ba2714b2a05159eedef78",
+          "source_revision": 1,
+          "timestamp": 1796134956,
+          "state": "complete",
+          "kind": "tool",
+          "body": {
+            "type": "tool",
+            "tool": {
+              "name": "shell",
+              "status": "complete",
+              "input_preview": "{\"command\":\"echo hello-ciao\"}",
+              "result_preview": "hello-ciao\n"
+            }
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.message.674156ad8637a453140f744db39894480931121b",
+          "source_revision": 1,
+          "timestamp": 1796134957,
+          "state": "complete",
+          "kind": "assistant_message",
+          "body": {
+            "type": "text",
+            "text": "The command ran and printed `hello-ciao`."
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      }
+    ],
+    "claude_code": [
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.message.b44521bb19b0669fef441615a06faf658f6b91b3",
+          "source_revision": 1,
+          "timestamp": 1796134996,
+          "state": "complete",
+          "kind": "user_message",
+          "body": {
+            "type": "text",
+            "text": "Run this with the Bash tool: echo hello-from-claude. Then reply in one short sentence."
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.tool.58ead3a83af660a7563de98e6e10e45829dcd71f",
+          "source_revision": 1,
+          "timestamp": 1796134998,
+          "state": "complete",
+          "kind": "tool",
+          "body": {
+            "type": "tool",
+            "tool": {
+              "name": "bash",
+              "status": "complete",
+              "input_preview": "{\"command\":\"echo hello-from-claude\",\"description\":\"Echo hello-from-claude\"}",
+              "result_preview": "```console\nhello-from-claude\n```"
+            }
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.message.4947b15eb602e50bab224a45687fa90f319fff47",
+          "source_revision": 1,
+          "timestamp": 1796134996,
+          "state": "complete",
+          "kind": "assistant_message",
+          "body": {
+            "type": "text",
+            "text": "The Bash command printed `hello-from-claude`."
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.message.c7e9d4cd3eee964962f8c374600fd75af5782771",
+          "source_revision": 1,
+          "timestamp": 1796135467,
+          "state": "complete",
+          "kind": "user_message",
+          "body": {
+            "type": "text",
+            "text": "Use the Bash tool to run: printf \"ciao-fixed\\n\". Then reply with one short sentence."
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.tool.65e3abc09a20b746d5f1f179a6a2eb27a7715c81",
+          "source_revision": 1,
+          "timestamp": 1796135471,
+          "state": "complete",
+          "kind": "tool",
+          "body": {
+            "type": "tool",
+            "tool": {
+              "name": "bash",
+              "status": "complete",
+              "input_preview": "{\"command\":\"printf \\\"ciao-fixed\\\\n\\\"\",\"description\":\"Print ciao-fixed\"}",
+              "result_preview": "```console\nciao-fixed\n```"
+            }
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      },
+      {
+        "v": 1,
+        "type": "snapshot_entry",
+        "entry": {
+          "source_id": "opencode.message.eaa69cd64b35e8548587e37515be36fd75abd6ba",
+          "source_revision": 1,
+          "timestamp": 1796135467,
+          "state": "complete",
+          "kind": "assistant_message",
+          "body": {
+            "type": "text",
+            "text": "The command printed `ciao-fixed`."
+          },
+          "truncation": {
+            "truncated": false
+          }
+        }
+      }
+    ]
+  },
+  "turn_frames": [
+    {
+      "v": 1,
+      "type": "turn",
+      "state": "idle"
+    },
+    {
+      "v": 1,
+      "type": "turn",
+      "state": "running",
+      "run_id": "run-evt_231fad52a001PkQevfMp6hcYbK",
+      "activity": "responding"
+    },
+    {
+      "v": 1,
+      "type": "turn",
+      "state": "awaiting_interaction",
+      "run_id": "run-evt_231fad52a001PkQevfMp6hcYbK"
+    },
+    {
+      "v": 1,
+      "type": "turn",
+      "state": "completed",
+      "run_id": "run-evt_231fad52a001PkQevfMp6hcYbK"
+    },
+    {
+      "v": 1,
+      "type": "turn",
+      "state": "interrupted",
+      "run_id": "run-evt_231fad52a001PkQevfMp6hcYbK"
+    },
+    {
+      "v": 1,
+      "type": "turn",
+      "state": "failed",
+      "run_id": "run-evt_231fad52a001PkQevfMp6hcYbK",
+      "category": "agent_error"
+    }
+  ],
+  "other_frames": [
+    {
+      "v": 1,
+      "type": "snapshot_start"
+    },
+    {
+      "v": 1,
+      "type": "snapshot_end",
+      "history_complete": true
+    },
+    {
+      "v": 1,
+      "type": "whereabouts_query",
+      "query_id": "whereabouts-1"
+    },
+    {
+      "v": 1,
+      "type": "context_reset"
+    },
+    {
+      "v": 1,
+      "type": "shutdown",
+      "reason": "session_switched"
+    },
+    {
+      "v": 1,
+      "type": "shutdown",
+      "reason": "process_exit"
+    }
+  ]
+}

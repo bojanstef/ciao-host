@@ -785,4 +785,88 @@ mod tests {
                     && signature.name == "type")
         );
     }
+
+    fn bridge_fixture() -> Value {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/fixtures/phase9/opencode-bridge-v1.json"
+        )))
+        .unwrap()
+    }
+
+    /// The frames the plugin sends for two real 2.4.2 sessions, one on a native model and one on
+    /// a Claude Code provider plugin (`claude-code`), decode here as recognized entries. The Bun test rebuilds
+    /// the same frames from the same messages, so a plugin change this decoder would refuse fails
+    /// one side or the other.
+    #[test]
+    fn frames_from_real_sessions_in_the_shared_fixture_decode_as_recognized_entries() {
+        use OpencodeBridgeInbound::*;
+        let fixture = bridge_fixture();
+        assert_eq!(fixture["opencode_version"], PINNED_OPENCODE_VERSION);
+
+        let Register(register) =
+            decode_opencode_bridge_frame(&encode(&fixture["register"])).unwrap()
+        else {
+            panic!("register frame");
+        };
+        assert!(register.normalize(Some(4242)).unwrap().compatible);
+
+        for name in ["native", "claude_code"] {
+            let mut kinds = Vec::new();
+            for frame in fixture["snapshot_frames"][name].as_array().unwrap() {
+                let SnapshotEntry(entry) = decode_opencode_bridge_frame(&encode(frame)).unwrap()
+                else {
+                    panic!("{name}: {frame}");
+                };
+                assert!(
+                    matches!(
+                        entry.body,
+                        TimelineBody::Text { .. } | TimelineBody::Tool { .. }
+                    ),
+                    "{name}: {frame}"
+                );
+                kinds.push(entry.kind.clone());
+                entry.normalize().unwrap();
+            }
+            // One turn natively; the provider session's `model-switched` record maps to nothing,
+            // then two turns.
+            let turn = ["user_message", "tool", "assistant_message"];
+            let expected = match name {
+                "native" => turn.to_vec(),
+                _ => [turn, turn].concat(),
+            };
+            assert_eq!(kinds, expected, "{name}");
+        }
+
+        for frame in fixture["turn_frames"].as_array().unwrap() {
+            assert!(
+                matches!(
+                    decode_opencode_bridge_frame(&encode(frame)).unwrap(),
+                    Turn(_)
+                ),
+                "{frame}"
+            );
+        }
+        let others: Vec<_> = fixture["other_frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| decode_opencode_bridge_frame(&encode(frame)).unwrap())
+            .collect();
+        assert_eq!(
+            others,
+            [
+                SnapshotStart,
+                SnapshotEnd {
+                    history_complete: true
+                },
+                WhereaboutsQuery {
+                    query_id: "whereabouts-1".into()
+                },
+                ContextReset,
+                Shutdown,
+                Shutdown,
+            ]
+        );
+    }
 }

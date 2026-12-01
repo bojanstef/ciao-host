@@ -157,8 +157,14 @@ function textPreview(text, maximumBytes) {
 	return truncateUtf8(text, maximumBytes);
 }
 
-/// A preview from bounded plain data only. Accessors, prototypes, functions, cycles, and deep or
-/// large structures become categorical placeholders rather than being invoked.
+/// A preview from bounded data. Prototypes, functions, cycles, and deep or large structures become
+/// categorical placeholders.
+///
+/// Values are read with ordinary property access, not from property descriptors: the TUI's
+/// `api.data` is a Solid store whose proxy reports every property as an accessor (reads are
+/// tracked), so a descriptor-only walk turned each live tool input into `[accessor]`. Observed on
+/// 2.4.2 for a native `shell` call and a provider plugin's `bash` call alike. A read that throws
+/// becomes a placeholder.
 export function jsonPreview(value, maximumBytes) {
 	let nodes = 0;
 	let structurallyTruncated = false;
@@ -189,18 +195,19 @@ export function jsonPreview(value, maximumBytes) {
 			structurallyTruncated = true;
 			return "[unsupported]";
 		}
-		const descriptors = Object.getOwnPropertyDescriptors(candidate);
-		const keys = Object.keys(descriptors).sort();
+		const keys = Object.keys(candidate).sort();
 		if (keys.length > 64) structurallyTruncated = true;
 		const result = Object.create(null);
 		for (const key of keys.slice(0, 64)) {
-			const descriptor = descriptors[key];
-			if (!("value" in descriptor)) {
+			let field;
+			try {
+				field = candidate[key];
+			} catch {
 				structurallyTruncated = true;
-				result[key] = "[accessor]";
-			} else {
-				result[key] = copy(descriptor.value, depth + 1);
+				result[key] = "[unsupported]";
+				continue;
 			}
+			result[key] = copy(field, depth + 1);
 		}
 		return result;
 	};
@@ -488,8 +495,10 @@ export function mapMessage(message) {
 					push(unsupportedEntry(id, "opencode_idle_outcome_unknown", created));
 			}
 			break;
+		// Selection records. 2.4.2 spells the model one `model-switched` (its TypeScript type is
+		// `SessionMessageModelSelected`); a provider plugin that switches models writes one each time.
 		case "agent-switched":
-		case "model-selected":
+		case "model-switched":
 		case "location-switched":
 			break;
 		default:
@@ -648,7 +657,42 @@ export class SessionBridge {
 
 	start() {
 		this.hydrateTurn();
-		this.connect();
+		if (this.sessionDirectory() !== undefined) {
+			this.connect();
+			return;
+		}
+		// A conversation the TUI opened by ID (`-s`, a restored tab) is routed before the store holds
+		// it: on 2.4.2 `session.get` answered undefined for about 200 ms, and a registration sent then
+		// named the row "Workspace". Its directory is worth that short, bounded wait.
+		let loading;
+		try {
+			loading = this.api.data.session.sync?.(this.sessionID);
+		} catch {
+			loading = undefined;
+		}
+		void withTimeout(loading, SYNC_TIMEOUT_MS).then(() => this.connect());
+	}
+
+	sessionDirectory() {
+		try {
+			const directory = this.api.data.session.get(this.sessionID)?.location?.directory;
+			return typeof directory === "string" ? directory : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/// The session's own directory, else where this TUI runs: a TUI-wide plugin has no `api.location`.
+	workspaceDirectory() {
+		const own = this.sessionDirectory();
+		if (own !== undefined) return own;
+		if (typeof this.api.location?.directory === "string") return this.api.location.directory;
+		try {
+			const fallback = this.api.data.location?.default?.()?.directory;
+			return typeof fallback === "string" ? fallback : undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	stop(reason) {
@@ -918,13 +962,7 @@ export class SessionBridge {
 	}
 
 	registration() {
-		let directory;
-		try {
-			directory = this.api.data.session.get(this.sessionID)?.location?.directory;
-		} catch {
-			directory = undefined;
-		}
-		if (typeof directory !== "string") directory = this.api.location?.directory;
+		const directory = this.workspaceDirectory();
 		const workspacePath = typeof directory === "string" && path.isAbsolute(directory) && !directory.includes("\0") && utf8Bytes(directory) <= 4096
 			? directory
 			: undefined;

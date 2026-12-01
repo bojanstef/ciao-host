@@ -71,6 +71,7 @@ jobs:
           for test in \
             scripts/install.test.js \
             integrations/pi/ciao-agent-session.test.ts \
+            integrations/opencode/ciao-agent-session.test.js \
             integrations/claude/attached-hook-conformance.test.ts \
             integrations/codex/attached-hook-conformance.test.ts \
             integrations/codex/write-conformance.test.ts \
