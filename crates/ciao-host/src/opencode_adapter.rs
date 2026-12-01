@@ -748,8 +748,9 @@ mod tests {
 
     #[test]
     fn the_full_bridge_bound_is_granted_and_whereabouts_are_confirmed() {
-        // Like every dialect but Pi, the plugin reads `registered` leniently, so it always hears
-        // the shared grant (`AttachedAgentAdapter::frame_grant`'s default).
+        // The plugin reads `registered` strictly: besides its own keys it accepts exactly
+        // `frame_bytes` and `whereabouts`. The whole reply is held to the shared fixture in
+        // `agent_bridge`'s `the_opencode_registered_reply_is_the_one_the_plugin_accepts`.
         let adapter = OpencodeAttachedAdapter;
         let body = encode(&register(PINNED_OPENCODE_VERSION));
         assert_eq!(adapter.frame_grant(&body), Some(MAX_BRIDGE_FRAME_BYTES));

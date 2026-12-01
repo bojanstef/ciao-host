@@ -131,6 +131,14 @@ test("a preview stays bounded data: functions, instances, cycles, depth and thro
 	expect(preview(cycle)).toEqual({ name: "loop", self: "[cycle]" });
 	expect(JSON.stringify(preview(deep))).toContain("[bounded]");
 	expect(preview(throwing)).toEqual({ boom: "[unsupported]" });
+	// One unreadable element costs that element, not its siblings or the whole preview.
+	const throwingArray = new Proxy(["a", "b"], {
+		get(target, key) {
+			if (key === "1") throw new Error("no");
+			return Reflect.get(target, key);
+		},
+	});
+	expect(preview({ command: "echo hi", args: throwingArray })).toEqual({ command: "echo hi", args: ["a", "[unsupported]"] });
 	expect(preview({ n: Number.NaN })).toEqual({ n: "[number]" });
 	expect(jsonPreview({ run: () => 1 }, 1024).truncated).toBe(true);
 
@@ -165,6 +173,26 @@ test("every entry frame fits the bound a daemon reads before it grants more", ()
 	const toolFrame = fitEntryFrame("snapshot_entry", { ...tool, source_revision: 1 });
 	expect(encodeBridgeFrame(toolFrame).length - 4).toBeLessThanOrEqual(64 * 1024);
 	expect(toolFrame.entry.body.tool.input_preview).toBe('{"command":"cat big"}');
+
+	// A result that doubles when JSON-escaped overflows the frame even at its preview cap; the
+	// tool sheds the result first and keeps what it ran.
+	const [quoted] = mapMessage({
+		id: "msg_quotes",
+		type: "assistant",
+		time: { created: 1, completed: 2 },
+		content: [{
+			type: "tool",
+			id: "call_2",
+			name: "shell",
+			state: { status: "completed", input: { command: "cat quotes" }, content: [{ type: "text", text: '"'.repeat(40_000) }] },
+		}],
+	});
+	expect(Buffer.byteLength(JSON.stringify(quoted), "utf8")).toBeGreaterThan(64 * 1024);
+	const shed = fitEntryFrame("snapshot_entry", { ...quoted, source_revision: 1 });
+	expect(encodeBridgeFrame(shed).length - 4).toBeLessThanOrEqual(64 * 1024);
+	expect(shed.entry.body.tool.result_preview).toBeUndefined();
+	expect(shed.entry.body.tool.input_preview).toBe('{"command":"cat quotes"}');
+	expect(shed.entry.truncation.truncated).toBe(true);
 });
 
 test("selection records are not conversation, and the spelling 2.4.2 stores is the one recognized", () => {
@@ -223,11 +251,18 @@ async function fakeDaemon() {
 
 /// What a TUI-wide plugin is handed: no `api.location` (that is for per-location plugins), the
 /// TUI's own directory from `data.location.default()`, and a store that may not hold the shown
-/// session yet. `loadAfterMs` delays `session.get` until `session.sync` has run that long;
-/// `never` keeps it empty.
-function fakeApi(sessionID, messages, route = { type: "session", sessionID }, { loadAfterMs = 0, never = false } = {}) {
+/// session yet. `loadAfterMs` delays everything about the session (its record, run status and
+/// pending permissions) until `session.sync` has run that long; `never` keeps it empty, and
+/// `hang` makes `session.sync` never settle. `running` and `permissions` describe the loaded
+/// session; `directory` is its stored location.
+function fakeApi(
+	sessionID,
+	messages,
+	route = { type: "session", sessionID },
+	{ loadAfterMs = 0, never = false, hang = false, running = false, permissions = [], directory = "/Users/u/work" } = {},
+) {
 	const synthetic = [];
-	let loaded = loadAfterMs === 0 && !never;
+	let loaded = loadAfterMs === 0 && !never && !hang;
 	const api = {
 		app: { version: "2.4.2" },
 		location: undefined,
@@ -237,16 +272,17 @@ function fakeApi(sessionID, messages, route = { type: "session", sessionID }, { 
 		data: {
 			location: { default: () => ({ directory: "/Users/u/tui-cwd" }) },
 			session: {
-				get: () => (loaded ? storeProxy({ location: { directory: "/Users/u/work" } }) : undefined),
+				get: () => (loaded ? storeProxy({ location: { directory } }) : undefined),
 				sync: async () => {
+					if (hang) await new Promise(() => {});
 					if (never) return;
 					await Bun.sleep(loadAfterMs);
 					loaded = true;
 				},
-				status: () => "idle",
+				status: () => (loaded && running ? "running" : "idle"),
 				root: (id) => id,
 				family: () => [],
-				permission: { list: () => [] },
+				permission: { list: () => (loaded ? permissions.map((id) => storeProxy({ id })) : []) },
 				form: { list: () => [] },
 				message: { list: (id) => (id === sessionID ? storeProxy(messages) : []), sync: async () => {} },
 			},
@@ -378,6 +414,91 @@ test("a session the store never places is named after the TUI's own directory", 
 	expect(daemon.ofType("register")[0]).toMatchObject({ workspace_display: "tui-cwd", workspace_path: "/Users/u/tui-cwd" });
 });
 
+test("a conversation opened mid-run reports the run and its pending question once the store loads", async () => {
+	// The turn used to be read once, from the empty store, so the phone said idle for the whole run.
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_midrun";
+	const { api } = fakeApi(sessionID, FIXTURE.messages.native, undefined, {
+		loadAfterMs: 150,
+		running: true,
+		permissions: ["per_pending"],
+	});
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	resources.push(() => bridge.stop("process_exit"));
+	bridge.start();
+	bridge.start();
+	await eventually(() => daemon.ofType("register").length === 1);
+	daemon.send(FIXTURE.registered);
+	await eventually(() => daemon.ofType("turn").length === 1);
+	const [turn] = daemon.ofType("turn");
+	expect(turn.state).toBe("awaiting_interaction");
+	expect(turn.run_id).toMatch(/^run-attach-/);
+	// `start()` twice is one bridge: one connection, one registration.
+	await Bun.sleep(150);
+	expect(daemon.ofType("register")).toHaveLength(1);
+});
+
+test("a store that never answers delays registration by the bound, then names the TUI's directory", async () => {
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_hung";
+	const { api } = fakeApi(sessionID, FIXTURE.messages.native, undefined, { hang: true });
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	resources.push(() => bridge.stop("process_exit"));
+	const began = Date.now();
+	bridge.start();
+	await eventually(() => daemon.ofType("register").length === 1, 6_000);
+	expect(Date.now() - began).toBeGreaterThanOrEqual(2_900);
+	expect(daemon.ofType("register")[0]).toMatchObject({ workspace_display: "tui-cwd", workspace_path: "/Users/u/tui-cwd" });
+}, 10_000);
+
+test("a stored directory that is empty or relative is not a workspace; the TUI's directory is", async () => {
+	for (const directory of ["", ".", "work"]) {
+		const daemon = await fakeDaemon();
+		const sessionID = `ses_dir_${directory.length}`;
+		const { api } = fakeApi(sessionID, FIXTURE.messages.native, undefined, { directory });
+		const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+		resources.push(() => bridge.stop("process_exit"));
+		bridge.start();
+		await eventually(() => daemon.ofType("register").length === 1, 4_000);
+		expect(daemon.ofType("register")[0]).toMatchObject({ workspace_display: "tui-cwd", workspace_path: "/Users/u/tui-cwd" });
+	}
+}, 15_000);
+
+test("every turn and control frame in the shared fixture is one the plugin sends", async () => {
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_frames";
+	const { api } = fakeApi(sessionID, FIXTURE.messages.native);
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	resources.push(() => bridge.stop("process_exit"));
+	bridge.start();
+	await eventually(() => daemon.ofType("register").length === 1);
+	daemon.send(FIXTURE.registered);
+	await eventually(() => daemon.ofType("snapshot_end").length === 1);
+	const run = (end) => {
+		bridge.observe({ type: "session.execution.started", data: { sessionID } });
+		bridge.observe({ type: "permission.asked", data: { sessionID, id: "per_1" } });
+		bridge.observe({ type: "permission.replied", data: { sessionID, requestID: "per_1" } });
+		bridge.observe({ type: `session.execution.${end}`, data: { sessionID } });
+	};
+	run("succeeded");
+	run("interrupted");
+	run("failed");
+	bridge.observe({ type: "session.compaction.ended", data: { sessionID } });
+	await eventually(() => daemon.ofType("context_reset").length === 1);
+	bridge.stop("session_switched");
+	await eventually(() => daemon.ofType("shutdown").length === 1);
+
+	// Run IDs are minted per run; compare everything else exactly.
+	const anyRun = (frame) => ("run_id" in frame ? { ...frame, run_id: "run" } : frame);
+	const sent = daemon.frames.map((frame) => JSON.stringify(anyRun(frame)));
+	for (const frame of [...FIXTURE.turn_frames, ...FIXTURE.other_frames]) {
+		if (frame.type === "shutdown" && frame.reason === "process_exit") continue;
+		if (frame.type === "whereabouts_query") continue;
+		expect(sent).toContain(JSON.stringify(anyRun(frame)));
+	}
+	expect(daemon.ofType("whereabouts_query").every((frame) => /^whereabouts-[0-9]+$/.test(frame.query_id))).toBe(true);
+});
+
 test("a refused registration sends nothing but another registration later", async () => {
 	const daemon = await fakeDaemon();
 	const sessionID = "ses_refused";
@@ -410,5 +531,11 @@ test("the TUI bridge follows the shown conversation and ends the one it leaves",
 	api.route = { type: "session", sessionID: "ses_b" };
 	tui.sync();
 	await eventually(() => daemon.ofType("shutdown").length === 1);
-	expect(daemon.ofType("shutdown")[0].reason).toBe("session_switched");
+	expect(daemon.ofType("shutdown")[0]).toEqual(FIXTURE.other_frames.find((frame) => frame.reason === "session_switched"));
+
+	// The TUI exiting ends the bridge it holds with the fixture's `process_exit`.
+	await eventually(() => daemon.ofType("register").length === 2);
+	tui.dispose();
+	await eventually(() => daemon.ofType("shutdown").length === 2);
+	expect(daemon.ofType("shutdown")[1]).toEqual(FIXTURE.other_frames.find((frame) => frame.reason === "process_exit"));
 });

@@ -109,6 +109,20 @@ export function truncateUtf8(value, maximumBytes) {
 	return { text: bytes.subarray(0, end).toString("utf8"), truncated: true, originalBytes };
 }
 
+/// A directory the daemon accepts as a workspace path (absolute, no NUL, at most 4 KiB), read from a
+/// source that may be missing, a proxy, or a getter that throws.
+function usableDirectory(read) {
+	let directory;
+	try {
+		directory = read();
+	} catch {
+		return undefined;
+	}
+	return typeof directory === "string" && path.isAbsolute(directory) && !directory.includes("\0") && utf8Bytes(directory) <= 4096
+		? directory
+		: undefined;
+}
+
 function isRecord(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -187,8 +201,21 @@ export function jsonPreview(value, maximumBytes) {
 		}
 		seen.add(candidate);
 		if (Array.isArray(candidate)) {
+			const length = Math.min(candidate.length, 64);
 			if (candidate.length > 64) structurallyTruncated = true;
-			return candidate.slice(0, 64).map((item) => copy(item, depth + 1));
+			const items = [];
+			for (let index = 0; index < length; index += 1) {
+				let item;
+				try {
+					item = candidate[index];
+				} catch {
+					structurallyTruncated = true;
+					items.push("[unsupported]");
+					continue;
+				}
+				items.push(copy(item, depth + 1));
+			}
+			return items;
 		}
 		const prototype = Object.getPrototypeOf(candidate);
 		if (prototype !== Object.prototype && prototype !== null) {
@@ -630,6 +657,7 @@ export class SessionBridge {
 		this.socketPath = socketPath;
 		this.version = typeof api.app?.version === "string" ? api.app.version : "0.0.0";
 		this.compatible = isCompatibleOpencodeVersion(this.version);
+		this.started = false;
 		this.stopped = false;
 		this.socket = undefined;
 		this.registered = false;
@@ -656,6 +684,8 @@ export class SessionBridge {
 	}
 
 	start() {
+		if (this.started) return;
+		this.started = true;
 		this.hydrateTurn();
 		if (this.sessionDirectory() !== undefined) {
 			this.connect();
@@ -670,29 +700,24 @@ export class SessionBridge {
 		} catch {
 			loading = undefined;
 		}
-		void withTimeout(loading, SYNC_TIMEOUT_MS).then(() => this.connect());
+		void withTimeout(loading, SYNC_TIMEOUT_MS).then(() => {
+			if (this.stopped) return;
+			// The first read saw an empty store, so a run or a pending question went unseen. Read
+			// again unless an event during the wait already said what the turn is.
+			if (!this.openRunID && this.restingTurn.state === "idle") this.hydrateTurn();
+			this.connect();
+		});
 	}
 
 	sessionDirectory() {
-		try {
-			const directory = this.api.data.session.get(this.sessionID)?.location?.directory;
-			return typeof directory === "string" ? directory : undefined;
-		} catch {
-			return undefined;
-		}
+		return usableDirectory(() => this.api.data.session.get(this.sessionID)?.location?.directory);
 	}
 
 	/// The session's own directory, else where this TUI runs: a TUI-wide plugin has no `api.location`.
 	workspaceDirectory() {
-		const own = this.sessionDirectory();
-		if (own !== undefined) return own;
-		if (typeof this.api.location?.directory === "string") return this.api.location.directory;
-		try {
-			const fallback = this.api.data.location?.default?.()?.directory;
-			return typeof fallback === "string" ? fallback : undefined;
-		} catch {
-			return undefined;
-		}
+		return this.sessionDirectory()
+			?? usableDirectory(() => this.api.location?.directory)
+			?? usableDirectory(() => this.api.data.location?.default?.()?.directory);
 	}
 
 	stop(reason) {
@@ -962,10 +987,7 @@ export class SessionBridge {
 	}
 
 	registration() {
-		const directory = this.workspaceDirectory();
-		const workspacePath = typeof directory === "string" && path.isAbsolute(directory) && !directory.includes("\0") && utf8Bytes(directory) <= 4096
-			? directory
-			: undefined;
+		const workspacePath = this.workspaceDirectory();
 		return {
 			v: BRIDGE_VERSION,
 			type: "register",

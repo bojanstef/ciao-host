@@ -638,18 +638,7 @@ pub(crate) async fn handle_agent_bridge(
         .register(selected.registration, command_sender)
         .await?;
     log_registration("stream", &adapter_family, &adapter_version, &registered);
-    let mut registered_frame = confirming_whereabouts(
-        granting_frame_bound(
-            selected.codec.registered_frame(&registered)?,
-            selected.codec.frame_grant(&first),
-        ),
-        selected.codec.whereabouts_asked(&first),
-    );
-    if selected.codec.turn_states_asked(&first)
-        && let Some(frame) = registered_frame.as_object_mut()
-    {
-        frame.insert("turn_states".into(), true.into());
-    }
+    let registered_frame = registered_reply(selected.codec, &registered, &first)?;
     write_agent_frame(&mut stream, &registered_frame).await?;
 
     let mut context = AdapterEventContext {
@@ -749,6 +738,29 @@ pub(crate) async fn handle_agent_bridge(
         process_exited,
     );
     result
+}
+
+/// The `registered` reply exactly as the peer receives it: the dialect's own frame plus what the
+/// transport grants and confirms to a peer that asked. One function, so a test can hold a strict
+/// peer (OpenCode's plugin refuses any key it does not know) to the frame production sends.
+fn registered_reply(
+    codec: &dyn AttachedAgentAdapter,
+    registered: &RegisteredAgentSession,
+    first: &[u8],
+) -> Result<Value, AgentProtocolError> {
+    let mut frame = confirming_whereabouts(
+        granting_frame_bound(
+            codec.registered_frame(registered)?,
+            codec.frame_grant(first),
+        ),
+        codec.whereabouts_asked(first),
+    );
+    if codec.turn_states_asked(first)
+        && let Some(object) = frame.as_object_mut()
+    {
+        object.insert("turn_states".into(), true.into());
+    }
+    Ok(frame)
 }
 
 /// Tells a peer the bridge's frame bound, when its dialect says the peer can be told. The bound
@@ -2864,5 +2876,31 @@ mod tests {
             }
         );
         assert_eq!(sessions.active_count(), 1);
+    }
+
+    /// OpenCode's plugin refuses a `registered` carrying any key it does not know, and its Bun test
+    /// proves it accepts the shared fixture's `registered`. Production must send exactly that.
+    #[test]
+    fn the_opencode_registered_reply_is_the_one_the_plugin_accepts() {
+        let fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/fixtures/phase9/opencode-bridge-v1.json"
+        )))
+        .unwrap();
+        let expected = &fixture["registered"];
+        let first = serde_json::to_vec(&fixture["register"]).unwrap();
+        let session = RegisteredAgentSession {
+            session_id: expected["session_id"].as_str().unwrap().into(),
+            process_generation: expected["process_generation"].as_u64().unwrap(),
+            snapshot_epoch: expected["snapshot_epoch"].as_u64().unwrap(),
+            disconnect_token: "never-sent".into(),
+        };
+        let reply = registered_reply(
+            &crate::opencode_adapter::OpencodeAttachedAdapter,
+            &session,
+            &first,
+        )
+        .unwrap();
+        assert_eq!(&reply, expected);
     }
 }
