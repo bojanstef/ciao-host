@@ -257,6 +257,7 @@ fn decode_heartbeat_frame(value: &Value) -> Result<(Option<String>, bool), Agent
 }
 
 impl AttachedAgentAdapter for AgyAttachedAdapter {
+    #[cfg(test)]
     fn configuration_source(&self) -> crate::agent_adapter::ConfigurationSource {
         crate::agent_adapter::ConfigurationSource::ExistingProcess
     }

@@ -13,9 +13,6 @@ use crate::{
         AGY_HARNESS, CLAUDE_HARNESS, CODEX_HARNESS, OPENCODE_HARNESS, PI_HARNESS,
         PRODUCTION_HARNESSES,
     },
-    claude_managed_integration::{
-        install_managed_claude, managed_claude_status, uninstall_managed_claude,
-    },
     storage::CiaoPaths,
 };
 
@@ -31,12 +28,8 @@ pub(crate) fn detect_agents(paths: &CiaoPaths) -> Vec<AgentIntegration> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AgentIntegration {
     Pi,
-    /// Both Ciao-owned Claude surfaces: attached read-only hooks and the managed runtime.
+    /// Read-only attached Claude Code sessions.
     Claude,
-    // Preserve the old managed-only operation for deployed scripts, but do not list it as a
-    // second integration. New instructions and UI always name `claude`.
-    #[value(hide = true)]
-    ClaudeManaged,
     /// Read-only attached Codex sessions (Spec 012). Merges into the user's own
     /// `~/.codex/hooks.json` alongside herdr's entry rather than owning a directory.
     Codex,
@@ -69,56 +62,32 @@ impl AgentIntegration {
         }
     }
 
-    fn harness(self) -> Option<&'static dyn AgentHarness> {
+    fn harness(self) -> &'static dyn AgentHarness {
         match self {
-            Self::Claude => Some(&CLAUDE_HARNESS),
-            Self::Codex => Some(&CODEX_HARNESS),
-            Self::Pi => Some(&PI_HARNESS),
-            Self::Agy => Some(&AGY_HARNESS),
-            Self::Opencode => Some(&OPENCODE_HARNESS),
-            Self::ClaudeManaged => None,
+            Self::Claude => &CLAUDE_HARNESS,
+            Self::Codex => &CODEX_HARNESS,
+            Self::Pi => &PI_HARNESS,
+            Self::Agy => &AGY_HARNESS,
+            Self::Opencode => &OPENCODE_HARNESS,
         }
     }
 
     /// The token a person types for this integration — `ciao agent install <this>` — so setup's
     /// picker and error lines speak the same vocabulary as the CLI surface.
     pub(crate) fn cli_name(self) -> &'static str {
-        match self.harness() {
-            Some(harness) => harness.cli_name(),
-            None => "claude-managed",
-        }
+        self.harness().cli_name()
     }
 
     pub(crate) async fn install(self, paths: &CiaoPaths) -> Result<String> {
-        if let Some(harness) = self.harness() {
-            return harness.install(paths).await;
-        }
-        install_managed_claude(paths).await?;
-        Ok("Ciao's managed Claude runtime is installed. The `claude-managed` spelling is retained for compatibility; use `ciao agent install claude` for normal setup.".into())
+        self.harness().install(paths).await
     }
 
     pub(crate) async fn uninstall(self, paths: &CiaoPaths) -> Result<String> {
-        if let Some(harness) = self.harness() {
-            return harness.uninstall(paths).await;
-        }
-        if uninstall_managed_claude(paths)? {
-            Ok(
-                "Ciao's managed Claude runtime was removed. Your own Claude installation, configuration, and sessions were preserved."
-                    .into(),
-            )
-        } else {
-            Ok("Ciao's managed Claude runtime is not installed.".into())
-        }
+        self.harness().uninstall(paths).await
     }
 
     pub(crate) async fn status(self, paths: &CiaoPaths) -> Result<String> {
-        let mut message = match self.harness() {
-            Some(harness) => harness.cli_status(paths).await?,
-            None => format!(
-                "Ciao managed Claude runtime (headless, no terminal window): {}",
-                managed_claude_status(paths)
-            ),
-        };
+        let mut message = self.harness().cli_status(paths).await?;
         // Spec 017 §4.5: the tally of what this vendor sent that the build did not recognize.
         // Absence of the ledger is absence of drift, never an error.
         if let Some(ledger) =
@@ -138,23 +107,18 @@ impl AgentIntegration {
 
     /// The drift-ledger vendor tokens this integration answers for.
     fn drift_vendors(self) -> &'static [&'static str] {
-        match self.harness() {
-            Some(harness) => harness.drift_vendors(),
-            None => &["claude-managed"],
-        }
+        self.harness().drift_vendors()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use anyhow::anyhow;
 
     use super::*;
     use crate::agent_harness::{
-        codex_pin_miss_note, format_claude_status, install_claude_components,
-        uninstall_claude_components,
+        claude_pin_miss_note, codex_pin_miss_note, format_claude_status,
+        remove_retired_managed_runtime,
     };
 
     #[test]
@@ -167,10 +131,9 @@ mod tests {
             AgentIntegration::from_str("claude", false),
             Ok(AgentIntegration::Claude)
         );
-        assert_eq!(
-            AgentIntegration::from_str("claude-managed", false),
-            Ok(AgentIntegration::ClaudeManaged),
-            "the former managed-only command remains compatible"
+        assert!(
+            AgentIntegration::from_str("claude-managed", false).is_err(),
+            "the managed runtime is retired (Spec 033), so its token is gone"
         );
         assert_eq!(
             AgentIntegration::from_str("codex", false),
@@ -208,48 +171,17 @@ mod tests {
     }
 
     #[test]
-    fn one_claude_install_orchestrates_both_internal_components_in_order() {
-        let calls = RefCell::new(Vec::new());
-        install_claude_components(
-            || {
-                calls.borrow_mut().push("attached");
-                Ok(())
-            },
-            || {
-                calls.borrow_mut().push("managed");
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(calls.into_inner(), ["managed", "attached"]);
-
-        let error =
-            install_claude_components(|| Ok(()), || Err(anyhow!("synthetic managed failure")))
-                .unwrap_err();
-        assert!(error.to_string().contains("read-only hooks are installed"));
-    }
-
-    #[test]
-    fn attached_pin_miss_is_a_skip_note_on_success_not_a_failure() {
-        let message = install_claude_components(
-            || {
-                Err(anyhow!(
-                    "Claude Code 2.2.4 is installed, but this Ciao build supports 2.1.222 and later patches of that same minor"
-                ))
-            },
-            || Ok(()),
-        )
-        .unwrap();
-        assert!(message.contains("Managed Claude runtime installed"));
-        assert!(message.contains("2.2.4"));
-        assert!(message.contains("won't appear in the app"));
-
-        let error = install_claude_components(
-            || Err(anyhow!("synthetic attached failure")),
-            || Err(anyhow!("synthetic managed failure")),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("neither Claude component"));
+    fn a_claude_pin_miss_is_a_skip_note_not_a_red_line() {
+        let note = claude_pin_miss_note(&anyhow!(
+            "Claude Code 3.0.1 is installed, but this Ciao build supports 2.1.222 and later releases of the same major version"
+        ));
+        assert!(note.starts_with("○ "), "a skip glyph, not a failure glyph");
+        assert!(note.contains("3.0.1"), "names the version it found");
+        assert!(note.contains("won't appear in the app"));
+        assert!(
+            !note.contains("Managed"),
+            "no managed runtime remains to mention"
+        );
     }
 
     #[test]
@@ -271,33 +203,24 @@ mod tests {
     }
 
     #[test]
-    fn one_claude_status_names_both_component_states() {
-        let status = format_claude_status("installed", "installed but unusable: fixture");
+    fn claude_status_names_only_the_attached_hooks() {
+        let status = format_claude_status("installed");
         assert!(status.contains("Attached hooks (read-only"));
-        assert!(status.contains("Managed runtime (headless"));
-        assert!(status.contains("installed but unusable: fixture"));
+        assert!(!status.contains("Managed runtime"));
     }
 
+    /// Spec 033 §2.1: the retired runtime's directory goes, and nothing beside it does.
     #[test]
-    fn one_claude_uninstall_removes_whichever_components_exist() {
-        let calls = RefCell::new(Vec::new());
-        let removed = uninstall_claude_components(
-            || {
-                calls.borrow_mut().push("attached");
-                Ok(false)
-            },
-            || {
-                calls.borrow_mut().push("managed");
-                Ok(true)
-            },
-        )
-        .unwrap();
-        assert!(removed);
-        assert_eq!(calls.into_inner(), ["managed", "attached"]);
-
-        let error =
-            uninstall_claude_components(|| Err(anyhow!("synthetic attached failure")), || Ok(true))
-                .unwrap_err();
-        assert!(error.to_string().contains("managed runtime was removed"));
+    fn the_retired_managed_runtime_is_removed_and_nothing_else() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(!remove_retired_managed_runtime(state.path()).unwrap());
+        let runtime = state.path().join("managed/claude-sdk/node_modules");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(state.path().join("managed/worker.mjs"), "// fixture").unwrap();
+        std::fs::write(state.path().join("peers.json"), "{}").unwrap();
+        assert!(remove_retired_managed_runtime(state.path()).unwrap());
+        assert!(!state.path().join("managed").exists());
+        assert!(state.path().join("peers.json").is_file());
+        assert!(!remove_retired_managed_runtime(state.path()).unwrap());
     }
 }

@@ -31,6 +31,7 @@ use std::{
 };
 
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -88,8 +89,6 @@ const METADATA_RECORD_TYPES: &[&str] = &[
     "progress",
     "queue-operation",
     "relocated",
-    // Code Mode's marker. Read for its value (`claude_transcript::repl_mode_value`), never
-    // mapped as conversation.
     "repl-mode",
     "summary",
     "system",
@@ -115,7 +114,8 @@ pub(crate) enum SourceScheme {
     /// as `prompt_id`), a tool by its `tool_use_id`. A reply has no hook-side key to join —
     /// `MessageDisplay` names a random per-display ID — so it gets its own namespace.
     Attached,
-    /// The managed worker's literal source IDs, so its live stream lands on the same rows.
+    /// Canonical fixture source IDs (`protocol/fixtures/phase5/claude-history-v1.json`).
+    #[cfg(test)]
     Managed,
 }
 
@@ -129,9 +129,6 @@ pub(crate) struct TranscriptHistory {
     /// Attached scheme: the run a `Stop` names (`claude_hook::run_id` of the prompt ID), mapped
     /// to the source of the prompt that opened it — where that turn starts in `entries`.
     turn_prompts: HashMap<String, String>,
-    /// Whether the conversation is in Code Mode, from the newest marker this read saw. `None`
-    /// when the read held no marker, which says nothing either way.
-    pub(crate) code_mode: Option<bool>,
 }
 
 impl TranscriptHistory {
@@ -199,10 +196,6 @@ pub(crate) fn spawn_backfill(
         };
         let count = history.entries.len();
         let complete = history.complete;
-        // Before the backfill, whose revision is what tells the phone the row changed.
-        if let Some(code_mode) = history.code_mode {
-            sessions.note_code_mode(&session_id, code_mode);
-        }
         match sessions.backfill_bridge_history(
             &session_id,
             Some(process_generation),
@@ -239,10 +232,6 @@ pub(crate) fn spawn_turn_reconcile(
         let Ok(Some(history)) = read else {
             return;
         };
-        // Code Mode can be switched inside a conversation; each turn's read says where it is now.
-        if let Some(code_mode) = history.code_mode {
-            sessions.note_code_mode(&session_id, code_mode);
-        }
         let (entries, from_turn_start) = history.into_turn(run_id.as_deref());
         if let Err(error) = sessions.reconcile_bridge_turn(
             &session_id,
@@ -262,7 +251,8 @@ pub(crate) fn spawn_turn_reconcile(
 fn live_only_prefix(scheme: SourceScheme) -> Option<&'static str> {
     match scheme {
         SourceScheme::Attached => Some(LIVE_DISPLAY_PREFIX),
-        // A managed worker names its live rows exactly as the record does.
+        // The fixture's canonical IDs name live rows exactly as the record does.
+        #[cfg(test)]
         SourceScheme::Managed => None,
     }
 }
@@ -437,7 +427,6 @@ struct HistoryMapper {
     turn_prompts: HashMap<String, String>,
     messages: usize,
     truncated: bool,
-    code_mode: Option<bool>,
 }
 
 impl HistoryMapper {
@@ -454,14 +443,10 @@ impl HistoryMapper {
             turn_prompts: HashMap::new(),
             messages: 0,
             truncated: false,
-            code_mode: None,
         }
     }
 
     fn push_record(&mut self, record: &Value) {
-        if let Some(code_mode) = crate::claude_transcript::repl_mode_value(record) {
-            self.code_mode = Some(code_mode);
-        }
         if !conversation_record(record) {
             return;
         }
@@ -610,6 +595,7 @@ impl HistoryMapper {
 
     fn source(&self, prefix: &str, key: &str) -> String {
         match (self.scheme, prefix) {
+            #[cfg(test)]
             (SourceScheme::Managed, _) => managed_source_id(prefix, key),
             (SourceScheme::Attached, "assistant") => opaque_digest("reply", key),
             (SourceScheme::Attached, _) => opaque_digest(prefix, key),
@@ -749,7 +735,6 @@ impl HistoryMapper {
             entries,
             complete: !self.truncated,
             turn_prompts: self.turn_prompts,
-            code_mode: self.code_mode,
         }
     }
 }
@@ -913,7 +898,9 @@ fn json_text(value: Option<&Value>) -> String {
     }
 }
 
-/// `sourceID` in worker.mjs: the readable form when it is a valid source ID, a digest otherwise.
+/// The fixture's canonical source ID: the readable form when it is a valid source ID, a digest
+/// otherwise.
+#[cfg(test)]
 fn managed_source_id(prefix: &str, key: &str) -> String {
     let raw = format!("{prefix}-{key}");
     if raw.len() <= 128
@@ -1080,10 +1067,9 @@ mod tests {
         }
     }
 
-    /// The contract with the managed worker: one transcript, one conversation, under either
-    /// adapter's identities. worker.test.ts asserts the same file against canonicalHistory.
+    /// Both sets of source IDs describe the same conversation in the shared fixture.
     #[test]
-    fn both_schemes_draw_the_shared_fixture_exactly_as_the_worker_does() {
+    fn both_source_id_schemes_match_the_canonical_history_fixture() {
         let fixture = fixture();
         let records = fixture["records"].as_array().unwrap();
         let created_at_ms = fixture["created_at_ms"].as_u64().unwrap();
@@ -1244,26 +1230,17 @@ mod tests {
         );
     }
 
-    /// Code Mode's marker (grounded 2026-11-26, see `claude_transcript::code_mode`) is metadata
-    /// this build now reads: the newest record is what a read reports, and it is no longer
-    /// tallied as an unknown record.
     #[test]
-    fn a_read_reports_the_newest_code_mode_marker_and_no_longer_tallies_it() {
+    fn repl_mode_records_are_skipped_as_metadata_without_drift_notes() {
         let marker = |on: bool| serde_json::json!({"type": "repl-mode", "replMode": on});
         let prompt = serde_json::json!({"type": "user", "uuid": "c-1",
             "timestamp": "2023-11-14T22:13:20Z", "message": {"content": "hello"}});
         let mapped = map_records(
-            &[marker(false), prompt.clone(), marker(true)],
+            &[marker(false), prompt, marker(true)],
             SourceScheme::Attached,
             1,
         );
-        assert_eq!(mapped.code_mode, Some(true));
         assert_eq!(mapped.entries.len(), 1);
-        assert_eq!(
-            map_records(&[prompt], SourceScheme::Attached, 1).code_mode,
-            None,
-            "a read without the marker says nothing about the mode"
-        );
         let ledger = crate::drift::snapshot();
         assert!(!ledger.vendors.get("claude").is_some_and(|claude| {
             claude
@@ -1556,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_source_ids_digest_exactly_when_the_worker_does() {
+    fn fixture_source_ids_digest_when_not_valid_source_ids() {
         assert_eq!(managed_source_id("tool", "toolu_01"), "tool-toolu_01");
         let long = "k".repeat(200);
         let digested = managed_source_id("user", &long);

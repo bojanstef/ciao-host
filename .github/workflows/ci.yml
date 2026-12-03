@@ -75,8 +75,7 @@ jobs:
             integrations/claude/attached-hook-conformance.test.ts \
             integrations/codex/attached-hook-conformance.test.ts \
             integrations/codex/write-conformance.test.ts \
-            integrations/codex/generate-conformance.test.ts \
-            integrations/claude/managed-worker/worker.test.ts
+            integrations/codex/generate-conformance.test.ts
           do
             timeout --kill-after=10 180 bun test "$test" 2>&1 | tee "$RUNNER_TEMP/integration-test.log"
             python3 - "$RUNNER_TEMP/integration-test.log" <<'PY'

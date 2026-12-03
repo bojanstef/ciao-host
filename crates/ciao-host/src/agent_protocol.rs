@@ -12,15 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const AGENT_PROTOCOL_VERSION: u8 = 1;
 pub const CAPABILITY_AGENT_SESSION_V1: &str = "agent.session.v1";
-pub const CAPABILITY_AGENT_SESSION_MANAGED_V1: &str = "agent.session.managed.v1";
-/// Spec 013: the pick-up verb for an unheld Codex conversation. A peer that never advertises
-/// it sees the unheld rows — they are ordinary attached descriptors — but has no verb to
-/// adopt one, which degrades quietly instead of breaking.
-pub const CAPABILITY_AGENT_SESSION_ADOPTED_V1: &str = "agent.session.adopted.v1";
 pub const CAPABILITY_TERMINAL_AGENT_ROUTE: &str = "terminal.agent_route.v1";
-/// Shared by takeover, resume, agent discovery, and the worker when this destination cannot run
-/// headless Code Mode.
-pub const CODE_MODE_TERMINAL_ONLY: &str = "code_mode_terminal_only";
 pub const MAX_AGENT_FRAME_BYTES: usize = 64 * 1024;
 /// The local agent bridge's frame bound — the same-user Unix socket adapters register on, never
 /// the phone's stream. It is split from [`MAX_AGENT_FRAME_BYTES`] so an adapter can hand over a
@@ -46,7 +38,6 @@ pub const MAX_TOKEN_BYTES: usize = 64;
 pub const MAX_OPAQUE_ID_BYTES: usize = 64;
 pub const MAX_WORKSPACE_DISPLAY_BYTES: usize = 256;
 pub const MAX_RECENT_PROMPT_BYTES: usize = 200;
-pub const MAX_RESUME_COMMAND_BYTES: usize = 128;
 /// The model catalogue an adapter may publish, bounded so a vendor list cannot grow the snapshot
 /// without a decision here. A catalogue is a menu, not a database: sixteen rows is more than any
 /// pinned vendor offers today, and a longer one is refused rather than truncated so nobody is
@@ -212,7 +203,6 @@ pub const MAX_TIMELINE_ENTRIES_IN_SNAPSHOT: usize = 64;
 pub const MAX_WORKSPACE_LIST_ENTRIES: usize = 64;
 pub const MAX_WORKSPACE_LIST_BYTES: usize = 64 * 1024;
 pub const MAX_WORKSPACE_LABEL_BYTES: usize = 128;
-pub const MAX_LIFECYCLE_RECEIPTS: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum AgentProtocolError {
@@ -230,6 +220,11 @@ pub enum AgentProtocolError {
     InvalidValue,
     #[error("agent message is invalid in this state")]
     UnexpectedMessage,
+    /// An operation this host does not offer, including those Spec 033 retired. Answered as
+    /// `unsupported_operation`, which an older app reads as "protocol unsupported" rather
+    /// than as a malformed frame.
+    #[error("agent operation is not offered by this host")]
+    UnsupportedOperation,
     #[error("agent stream I/O failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -518,25 +513,6 @@ pub struct TerminalFallback {
     pub route_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability_reason: Option<String>,
-    /// The provider session a released conversation was handed back to. Deliberately not
-    /// `route_id`: that is an opaque handle into the attached supervisor's live-pane
-    /// resolver, and a handback is a Phase 2 durable route — a provider session name the
-    /// client already knows how to attach. Non-secret, and never a path or a vendor ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handback_session: Option<String>,
-    /// The vendor command that reopens this conversation in whatever terminal the user
-    /// actually uses — `claude --resume <id>`, `codex resume <id>`.
-    ///
-    /// The third route representation, and the only one that survives everything: a tmux
-    /// handback dies with its session, an opaque resolver dies with the pane, but the vendor
-    /// keeps the conversation and this reaches it from any shell. Ciao cannot type it for
-    /// them, because which multiplexer they are in is not Ciao's to know; the phone copies it.
-    ///
-    /// This is the one place a vendor session ID crosses to a client. It is a local
-    /// conversation name, not a credential, and withholding it is what left a released
-    /// session reachable only from the machine the user is not at.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_command: Option<String>,
 }
 
 impl TerminalFallback {
@@ -545,65 +521,25 @@ impl TerminalFallback {
         if let Some(route_id) = &self.route_id {
             valid_opaque_id(route_id)?;
         }
-        if let Some(session) = &self.handback_session
-            && !crate::host_protocol::valid_session_name(session)
-        {
-            return Err(AgentProtocolError::InvalidValue);
-        }
         if let Some(reason) = &self.availability_reason {
             valid_token(reason)?;
         }
-        if let Some(command) = &self.resume_command {
-            valid_resume_command(command)?;
-        }
         let has_route_id = self.route_id.is_some();
-        let has_handback = self.handback_session.is_some();
-        let has_resume = self.resume_command.is_some();
         match self.continuity.as_str() {
-            "exact_live" | "workspace_only" if !has_route_id || has_handback || has_resume => {
+            "exact_live" | "resumable_session" | "workspace_only" if !has_route_id => {
                 Err(AgentProtocolError::InvalidValue)
             }
-            // A live pane and a durable provider session are alternative claims about the same
-            // terminal, so both together would be ambiguous. The resume command is not a
-            // claim about a terminal at all — it is the conversation's own name — so it
-            // accompanies either, and on its own it is the whole route.
-            "resumable_session"
-                if (has_route_id && has_handback)
-                    || !(has_route_id || has_handback || has_resume) =>
-            {
-                Err(AgentProtocolError::InvalidValue)
-            }
-            "unavailable" if has_route_id || has_handback || has_resume => {
-                Err(AgentProtocolError::InvalidValue)
-            }
+            "unavailable" if has_route_id => Err(AgentProtocolError::InvalidValue),
             // Unknown continuity stays explicit but cannot smuggle any route shape.
             value
                 if !matches!(value, "exact_live" | "resumable_session" | "workspace_only")
-                    && (has_route_id || has_handback || has_resume) =>
+                    && has_route_id =>
             {
                 Err(AgentProtocolError::InvalidValue)
             }
             _ => Ok(()),
         }
     }
-}
-
-/// A literal command line for the user to paste, so the grammar is deliberately narrower than
-/// a shell's: alphanumerics, `-`, `_`, `.` and the spaces between argv elements. No quote, no
-/// slash, no separator, no newline — nothing that could turn a pasted line into two commands.
-pub fn valid_resume_command(value: &str) -> Result<(), AgentProtocolError> {
-    let bytes = value.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > MAX_RESUME_COMMAND_BYTES
-        || bytes.first() == Some(&b' ')
-        || bytes.last() == Some(&b' ')
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b' '))
-    {
-        return Err(AgentProtocolError::InvalidValue);
-    }
-    Ok(())
 }
 
 /// Display-only context for the paired-device directory. Never grants an interaction or command.
@@ -646,8 +582,6 @@ pub struct AgentSessionDescriptor {
     pub adapter_version: String,
     pub topology: String,
     pub presence: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stored_reason: Option<String>,
     pub process_generation: u64,
     pub observation: Observation,
     pub turn: TurnState,
@@ -662,30 +596,7 @@ pub struct AgentSessionDescriptor {
     pub recent_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_preview: Option<DirectoryPreview>,
-    /// The managed session already running this attached session's conversation, when there is
-    /// one. Ciao's own session ID, never the vendor's — the phone uses it to open the
-    /// conversation where it actually lives instead of offering a takeover that has already
-    /// happened. Absent on every other kind of row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub managed_session_id: Option<String>,
-    /// The takeover verb this row honestly offers: `promote` for an attached Claude
-    /// conversation a managed worker can resume, `pickup` for an attached Codex conversation
-    /// the daemon can adopt. Advertised by the host, which is where vendor knowledge lives,
-    /// instead of re-derived from the family name on the phone — POSTMORTEMS records the bug
-    /// that pattern shipped. Absent on every row with nothing to offer and absent from older
-    /// hosts, so only presence grants the verb.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takeover: Option<String>,
-    /// Why a row that would otherwise offer a takeover does not: a reason code, the same one the
-    /// refused lifecycle request would carry (today only `code_mode_terminal_only`, a Claude
-    /// Code Mode conversation this host cannot resume headless). Never beside a
-    /// `takeover`. Additive like it: absent from older hosts, and an older app simply shows no
-    /// offer, which is the truth.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takeover_refusal: Option<String>,
-    /// Present only while this row's vendor runs ahead of the host's grounding (Spec 017
-    /// §4.5). Same additive contract as `takeover`: absent from older hosts, and only
-    /// presence renders the line.
+    /// Present only while this row's vendor runs ahead of the host's grounding (Spec 017 §4.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift: Option<DriftNote>,
     pub revision: u64,
@@ -723,21 +634,6 @@ impl AgentSessionDescriptor {
         {
             return Err(AgentProtocolError::InvalidValue);
         }
-        // The verb's value stays decode-tolerant — a future verb renders as unsupported, not
-        // as a refusal — but only an attached row may carry one at all: a managed or adopted
-        // conversation is already Ciao's, and a takeover offer there is a fabrication.
-        if let Some(takeover) = &self.takeover {
-            valid_token(takeover)?;
-            if self.topology != "attached" {
-                return Err(AgentProtocolError::InvalidValue);
-            }
-        }
-        if let Some(refusal) = &self.takeover_refusal {
-            valid_token(refusal)?;
-            if self.topology != "attached" || self.takeover.is_some() {
-                return Err(AgentProtocolError::InvalidValue);
-            }
-        }
         if let Some(drift) = &self.drift {
             drift.validate()?;
         }
@@ -751,7 +647,6 @@ impl AgentSessionDescriptor {
         validate_topology_presence(
             &self.topology,
             &self.presence,
-            self.stored_reason.as_deref(),
             &self.turn,
             &self.capabilities,
         )?;
@@ -759,27 +654,15 @@ impl AgentSessionDescriptor {
     }
 }
 
-/// Spec 006 §6 invariants shared by descriptors and snapshots: a stored session
-/// is managed-only, advertises no mutation, and cannot be mid-turn. Managed continuity
-/// stays unavailable except for the explicitly released, one-way handback route.
-/// Spec 013 §9 adds the adopted arm: an adopted session exists only while Ciao holds the
-/// thread, so it is live-only, and its way back to a terminal is resuming the conversation —
-/// `resumable_session`, never a claimed pane and never unavailable.
 fn validate_topology_presence(
     topology: &str,
     presence: &str,
-    stored_reason: Option<&str>,
     turn: &TurnState,
     capabilities: &AgentCapabilities,
 ) -> Result<(), AgentProtocolError> {
-    if let Some(reason) = stored_reason {
-        valid_token(reason)?;
-        if presence != "stored" {
-            return Err(AgentProtocolError::InvalidValue);
-        }
-    }
     if presence == "stored"
-        && (topology != "managed"
+        && (topology == "attached"
+            || topology == "adopted"
             || matches!(
                 turn,
                 TurnState::Running { .. }
@@ -788,14 +671,6 @@ fn validate_topology_presence(
             )
             || capabilities.commands != CommandCapabilities::none()
             || capabilities.interactions != InteractionCapabilities::none())
-    {
-        return Err(AgentProtocolError::InvalidValue);
-    }
-    if topology == "managed"
-        && capabilities.terminal_continuity != "unavailable"
-        && !(presence == "stored"
-            && stored_reason == Some("released")
-            && capabilities.terminal_continuity == "resumable_session")
     {
         return Err(AgentProtocolError::InvalidValue);
     }
@@ -1371,8 +1246,6 @@ pub struct AgentSessionSnapshot {
     pub adapter: AgentAdapterMetadata,
     pub topology: String,
     pub presence: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stored_reason: Option<String>,
     pub control_owner: String,
     pub observation: Observation,
     pub turn: TurnState,
@@ -1473,7 +1346,6 @@ impl AgentSessionSnapshot {
         validate_topology_presence(
             &self.topology,
             &self.presence,
-            self.stored_reason.as_deref(),
             &self.turn,
             &self.capabilities,
         )?;
@@ -1964,12 +1836,6 @@ pub struct AgentStreamOpen {
     pub before_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_limit: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lifecycle_command_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_generation: Option<u64>,
     /// `agent.timeline.entry` only: which entry's retained body to send. Absent from every
     /// other operation, and so from every open an older app writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1995,90 +1861,34 @@ impl AgentStreamOpen {
         for capability in &self.capabilities {
             valid_token(capability)?;
         }
-        // (session_id, before_sequence, page_limit, workspace_id, lifecycle_command_id,
-        //  expected_generation, entry_id) — exactly the parameters each operation requires,
-        //  nothing else.
         let shape = (
             self.session_id.is_some(),
             self.before_sequence.is_some(),
             self.page_limit.is_some(),
-            self.workspace_id.is_some(),
-            self.lifecycle_command_id.is_some(),
-            self.expected_generation.is_some(),
             self.entry_id.is_some(),
         );
         let valid_shape = match self.operation.as_str() {
-            "agent.sessions.list" | "agent.workspaces.list" => {
-                shape == (false, false, false, false, false, false, false)
-            }
+            "agent.sessions.list" => shape == (false, false, false, false),
             "agent.session.snapshot" | "agent.session.subscribe" | "agent.command.submit" => {
-                shape == (true, false, false, false, false, false, false)
+                shape == (true, false, false, false)
             }
             "agent.timeline.page" => {
-                shape == (true, true, true, false, false, false, false)
+                shape == (true, true, true, false)
                     && !self.page_limit.is_none_or(|limit| {
                         limit == 0 || usize::from(limit) > MAX_TIMELINE_PAGE_ENTRIES
                     })
             }
-            // Which session and which entry, nothing else. The staleness guards — epoch,
-            // generation, entry revision — ride the `timeline_entry_start` answer, exactly as
-            // the page's ride `timeline_page_start`: the host serves what it holds now and the
-            // phone decides whether that still matches what it is showing.
-            "agent.timeline.entry" => shape == (true, false, false, false, false, false, true),
-            "agent.managed.start" => shape == (false, false, false, true, true, false, false),
-            "agent.managed.stop" => shape == (true, false, false, false, true, true, false),
-            // Promote takes the same parameters as resume: which session, and the command to
-            // correlate it by. Omitting it here rejected every takeover from a phone as a
-            // malformed handshake, while the CLI's IPC route — which never sees this — worked.
-            // Release is the same shape again, and is listed here rather than later for the
-            // same reason: a lifecycle verb that exists only over IPC is not a verb a phone
-            // can use.
-            // Forget is the same shape again, and joins them for the third time for the reason
-            // above: the host has had `managed_forget` since the CLI gained it, so a phone could
-            // accumulate stored rows it had no verb to clear and the only cleanup was walking to
-            // the machine.
-            "agent.managed.resume"
-            | "agent.managed.promote"
-            | "agent.managed.release"
-            | "agent.managed.forget" => shape == (true, false, false, false, true, false, false),
-            // Pick-up takes promote's parameters for promote's reason: which conversation,
-            // and the command to correlate the outcome by (Spec 013 §7).
-            "agent.adopted.pickup" => shape == (true, false, false, false, true, false, false),
-            _ => return Err(AgentProtocolError::UnexpectedMessage),
+            "agent.timeline.entry" => shape == (true, false, false, true),
+            _ => return Err(AgentProtocolError::UnsupportedOperation),
         };
         if !valid_shape {
-            return Err(AgentProtocolError::InvalidValue);
-        }
-        if self.operation.starts_with("agent.managed.")
-            && !self
-                .capabilities
-                .iter()
-                .any(|capability| capability == CAPABILITY_AGENT_SESSION_MANAGED_V1)
-        {
-            return Err(AgentProtocolError::InvalidValue);
-        }
-        if self.operation.starts_with("agent.adopted.")
-            && !self
-                .capabilities
-                .iter()
-                .any(|capability| capability == CAPABILITY_AGENT_SESSION_ADOPTED_V1)
-        {
             return Err(AgentProtocolError::InvalidValue);
         }
         if let Some(session_id) = &self.session_id {
             valid_opaque_id(session_id)?;
         }
-        if let Some(workspace_id) = &self.workspace_id {
-            valid_opaque_id(workspace_id)?;
-        }
-        if let Some(command_id) = &self.lifecycle_command_id {
-            valid_opaque_id(command_id)?;
-        }
         if let Some(entry_id) = &self.entry_id {
             valid_opaque_id(entry_id)?;
-        }
-        if self.expected_generation == Some(0) {
-            return Err(AgentProtocolError::InvalidValue);
         }
         Ok(())
     }
@@ -2256,7 +2066,7 @@ impl AgentWorkspaceList {
     }
 }
 
-/// Receipted outcome of a managed lifecycle operation. `state` is `accepted`
+/// Receipted outcome of a peer delegation lifecycle operation. `state` is `accepted`
 /// or `refused`; a refusal always carries a categorical reason code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2272,15 +2082,6 @@ pub struct LifecycleOutcome {
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deduplicated: Option<bool>,
-    /// The command that reopens a conversation this outcome just surrendered.
-    ///
-    /// Carried on the release response rather than left to be read off the refreshed
-    /// descriptor, because releasing is precisely when that refresh is least likely to
-    /// arrive: the worker it stops takes the connection's traffic with it, and the phone's
-    /// follow-up list raced the teardown and lost. The client copied nothing and showed an
-    /// error, on the one action whose entire purpose is handing over the command.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_command: Option<String>,
 }
 
 impl LifecycleOutcome {
@@ -2294,18 +2095,10 @@ impl LifecycleOutcome {
         if let Some(reason) = &self.reason_code {
             valid_token(reason)?;
         }
-        if let Some(command) = &self.resume_command {
-            valid_resume_command(command)?;
-        }
         match self.state.as_str() {
             "accepted" if self.reason_code.is_some() => Err(AgentProtocolError::InvalidValue),
             "refused" if self.reason_code.is_none() => Err(AgentProtocolError::InvalidValue),
-            // A refusal surrendered nothing, so it has nothing to hand over.
-            "refused"
-                if self.session_id.is_some()
-                    || self.process_generation.is_some()
-                    || self.resume_command.is_some() =>
-            {
+            "refused" if self.session_id.is_some() || self.process_generation.is_some() => {
                 Err(AgentProtocolError::InvalidValue)
             }
             "accepted" | "refused" => Ok(()),
@@ -2323,11 +2116,6 @@ pub enum AgentClientFrame {
     Close,
     #[serde(other)]
     Unknown,
-}
-
-/// `skip_serializing_if` for a flag whose absence means false.
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2416,27 +2204,6 @@ pub enum AgentServerFrame {
         v: u8,
         session_id: String,
         reason_code: String,
-    },
-    WorkspaceList {
-        v: u8,
-        workspaces: Vec<WorkspaceDescriptor>,
-        omitted_workspaces: u32,
-        /// See `AgentWorkspaceList::scan_incomplete`.
-        ///
-        /// Omitted when false, which is the only reason an app built before this field can still
-        /// read this frame: iOS validates the key set of every frame it decodes and rejects one
-        /// carrying a key it does not know. Hosts update on their own schedule and phones update
-        /// through TestFlight, so "always send it" would have broken the New agent sheet on every
-        /// phone that had not caught up yet. The cost is that an old app facing an incomplete
-        /// scan — the rare case — sees the frame refused rather than a short list, and says the
-        /// host offers no managed sessions. Wrong, but it stops, which is more than the hang it
-        /// replaces.
-        #[serde(default, skip_serializing_if = "is_false")]
-        scan_incomplete: bool,
-    },
-    LifecycleOutcome {
-        v: u8,
-        outcome: LifecycleOutcome,
     },
     Error {
         v: u8,
@@ -3014,18 +2781,6 @@ pub struct NotificationFacts {
     pub reply: Option<String>,
 }
 
-/// Bounded, privacy-safe summary of one managed session record, shared across the managed
-/// directory, peer delegation, and Live Activity projection without coupling them.
-#[derive(Debug, Clone)]
-pub(crate) struct ManagedSessionSummary {
-    pub(crate) session_id: String,
-    pub(crate) presence: String,
-    pub(crate) stored_reason: Option<String>,
-    pub(crate) workspace_label: String,
-    pub(crate) process_generation: u64,
-    pub(crate) updated_at: u64,
-}
-
 /// Point-in-time binding between a shared Codex backend and one interactive terminal displaying
 /// a thread. Host-only value type owned by `host.agent_contract` so `host.agent_runtime` never
 /// depends upward on `host.codex_identity`.
@@ -3180,9 +2935,6 @@ mod tests {
         let value = fixture();
         let list: AgentSessionList = serde_json::from_value(value["list"].clone()).unwrap();
         list.validate().unwrap();
-        // The takeover verb is advertised wire state, not a family inference — which is why a
-        // family-neutral fixture row can carry it.
-        assert_eq!(list.sessions[0].takeover.as_deref(), Some("promote"));
         let snapshot = snapshot();
         snapshot.validate().unwrap();
         let page: TimelinePage = serde_json::from_value(value["page"].clone()).unwrap();
@@ -3353,6 +3105,17 @@ mod tests {
     #[test]
     fn unknown_unions_never_enable_authority_or_mutation() {
         let value = fixture();
+        let descriptor: AgentSessionDescriptor =
+            serde_json::from_value(value["list"]["sessions"][0].clone()).unwrap();
+        for (topology, presence) in [("future_topology", "live"), ("attached", "future_presence")] {
+            AgentSessionDescriptor {
+                topology: topology.into(),
+                presence: presence.into(),
+                ..descriptor.clone()
+            }
+            .validate()
+            .unwrap();
+        }
         let mut state = snapshot();
         let delta: AgentSessionDelta =
             serde_json::from_value(value["unknown_delta"].clone()).unwrap();
@@ -3416,77 +3179,6 @@ mod tests {
         // Native commands are bridge-gated: losing the exact terminal route must not
         // silently revoke messaging that the authenticated bridge still advertises.
         assert!(state.capabilities.commands.prompt);
-    }
-
-    /// The resume command is the third route representation and the only one that outlives the
-    /// terminal it was created for. It joins a live route or stands alone, it never appears on
-    /// a continuity that promises a pane, and it cannot carry anything a paste would split
-    /// into two commands.
-    #[test]
-    fn a_resume_command_is_a_route_of_its_own_but_never_a_pane() {
-        let resumable = |route_id: Option<&str>, resume: Option<&str>| TerminalFallback {
-            continuity: "resumable_session".into(),
-            route_id: route_id.map(str::to_owned),
-            availability_reason: None,
-            handback_session: None,
-            resume_command: resume.map(str::to_owned),
-        };
-        // Alone it is the whole route — the released-with-no-terminal case.
-        resumable(None, Some("claude --resume abc123"))
-            .validate()
-            .unwrap();
-        // Alongside a live resolver it is the durable second way in.
-        resumable(Some("route-1"), Some("codex resume abc123"))
-            .validate()
-            .unwrap();
-        // Neither is still nothing.
-        assert!(resumable(None, None).validate().is_err());
-
-        // A pane is an exact claim; a resume command is not, so the two never coexist.
-        assert!(
-            TerminalFallback {
-                continuity: "exact_live".into(),
-                route_id: Some("route-1".into()),
-                availability_reason: None,
-                handback_session: None,
-                resume_command: Some("claude --resume abc123".into()),
-            }
-            .validate()
-            .is_err()
-        );
-        // Nothing available means nothing available.
-        assert!(
-            TerminalFallback {
-                continuity: "unavailable".into(),
-                route_id: None,
-                availability_reason: None,
-                handback_session: None,
-                resume_command: Some("claude --resume abc123".into()),
-            }
-            .validate()
-            .is_err()
-        );
-
-        // The grammar is a pasteable argv line, not a shell line.
-        for hostile in [
-            "claude --resume abc; rm -rf /",
-            "claude --resume $(whoami)",
-            "claude --resume abc\nrm -rf /",
-            "claude --resume ../../etc/passwd",
-            "claude --resume 'abc'",
-            " claude --resume abc",
-            "claude --resume abc ",
-            "",
-        ] {
-            assert!(
-                valid_resume_command(hostile).is_err(),
-                "accepted a command it must refuse: {hostile:?}"
-            );
-        }
-        assert!(valid_resume_command(&format!("claude --resume {}", "a".repeat(200))).is_err());
-        assert!(
-            valid_resume_command("claude --resume 0d3eea32-fc11-4935-8053-332c43e23ca3").is_ok()
-        );
     }
 
     #[test]
@@ -4274,25 +3966,6 @@ mod tests {
         ));
     }
 
-    fn managed_fixture() -> Value {
-        load_fixture("phase5/agent-managed-v1.json")
-    }
-
-    fn managed_hostile_fixture() -> Value {
-        load_fixture("phase5/managed-hostile-v1.json")
-    }
-
-    fn managed_bounds_fixture() -> Value {
-        load_fixture("phase5/managed-bounds-v1.json")
-    }
-
-    /// The catalogue rides inside a snapshot, and a snapshot rides inside one 64 KB frame — so
-    /// the bounds on the catalogue are only meaningful if the worst list they permit still
-    /// leaves a snapshot room for its timeline.
-    ///
-    /// Measured against the real serializer rather than argued: the numbers here are what a
-    /// hostile-but-legal catalogue actually costs, so tightening a bound without re-measuring
-    /// trips this rather than being discovered on a phone.
     #[test]
     fn the_largest_legal_catalogue_still_leaves_a_snapshot_most_of_its_frame() {
         let worst = AgentModelOption {
@@ -4317,14 +3990,10 @@ mod tests {
         state.validate().unwrap();
         let full = serde_json::to_vec(&state).unwrap().len();
 
-        // The whole snapshot, worst catalogue and all, must still fit one frame with room to
-        // spare for the timeline window a real session carries.
         assert!(
             full < MAX_AGENT_FRAME_BYTES,
             "{full} bytes must fit one frame"
         );
-        // And the catalogue itself must stay a minority of the budget: a quarter is the line,
-        // because the timeline previews alone are bounded at 16 KB and 32 KB.
         let catalogue_cost = full - bare;
         assert!(
             catalogue_cost < MAX_AGENT_FRAME_BYTES / 4,
@@ -4332,289 +4001,184 @@ mod tests {
         );
     }
 
-    /// The shared fixture carries the model surfaces so both languages decode the same bytes.
-    /// A managed snapshot starts knowing no model at all — the SDK names one only once a turn
-    /// produces it — and the catalogue, model, and effort all arrive as reported state.
     #[test]
-    fn the_shared_managed_fixture_reports_a_catalogue_and_the_model_answering() {
-        let mut state = managed_snapshot();
-        assert!(
-            state.model.is_none(),
-            "a managed session starts knowing no model"
-        );
-        assert!(state.models.is_none());
-
-        let deltas: Vec<AgentSessionDelta> =
-            serde_json::from_value(managed_fixture()["deltas"].clone()).unwrap();
-        let reported = deltas.last().expect("the fixture carries a model delta");
-        reported.validate().unwrap();
-        state.revision = reported.base_revision;
-        assert_eq!(
-            apply_delta(&mut state, reported).unwrap(),
-            ReduceOutcome::Applied
-        );
-        state.validate().unwrap();
-
-        assert_eq!(state.model.as_deref(), Some("claude-opus-5[1m]"));
-        assert_eq!(state.effort.as_deref(), Some("xhigh"));
-        let models = state.models.expect("the catalogue applies whole");
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].value, "claude-opus-5[1m]");
-        assert_eq!(models[0].supported_effort_levels.len(), 5);
-        // Absent `supports_effort` reads as no effort choice rather than failing the row.
-        assert!(!models[1].supports_effort);
-        assert!(models[1].supported_effort_levels.is_empty());
-    }
-
-    fn managed_snapshot() -> AgentSessionSnapshot {
-        serde_json::from_value(managed_fixture()["snapshot"].clone()).unwrap()
-    }
-
-    fn managed_descriptors() -> Vec<AgentSessionDescriptor> {
-        serde_json::from_value(managed_fixture()["list"]["sessions"].clone()).unwrap()
-    }
-
-    #[test]
-    fn managed_canonical_fixture_validates_without_adapter_types() {
-        let value = managed_fixture();
-        let list: AgentSessionList = serde_json::from_value(value["list"].clone()).unwrap();
-        list.validate().unwrap();
-        let snapshot = managed_snapshot();
-        snapshot.validate().unwrap();
-        assert_eq!(
-            snapshot.timeline_window.history_boundary.as_deref(),
-            Some("resume")
-        );
-        let workspaces: AgentWorkspaceList =
-            serde_json::from_value(value["workspaces"].clone()).unwrap();
-        workspaces.validate().unwrap();
-        for open in value["lifecycle_opens"].as_array().unwrap() {
-            let open: AgentStreamOpen = serde_json::from_value(open.clone()).unwrap();
-            open.validate().unwrap();
-        }
-        for outcome in value["lifecycle_outcomes"].as_array().unwrap() {
-            let outcome: LifecycleOutcome = serde_json::from_value(outcome.clone()).unwrap();
-            outcome.validate().unwrap();
-        }
-        for command in value["interaction_response_commands"].as_array().unwrap() {
-            let command: AgentCommand = serde_json::from_value(command.clone()).unwrap();
-            command.validate().unwrap();
-        }
-        for interaction in value["permission_cases"].as_array().unwrap() {
-            let interaction: PendingInteraction =
-                serde_json::from_value(interaction.clone()).unwrap();
-            interaction.validate().unwrap();
-        }
-        // The question shape carries two fields nothing else needs: the chip that names what a
-        // question is about, and the consequence of choosing an option. Both are what make the
-        // card renderable, so both are pinned here where either language would notice losing one.
-        let question: PendingInteraction =
-            serde_json::from_value(value["permission_cases"][1].clone()).unwrap();
-        assert_eq!(question.kind, "question");
-        let ResponseSchema::Questions { questions } = &question.response_schema else {
-            panic!("expected a questions schema");
+    fn peer_workspace_labels_and_lists_enforce_the_wire_bounds() {
+        assert_eq!(MAX_WORKSPACE_LABEL_BYTES, 128);
+        assert_eq!(MAX_WORKSPACE_LIST_ENTRIES, 64);
+        assert_eq!(MAX_WORKSPACE_LIST_BYTES, 65536);
+        let mut row = WorkspaceDescriptor {
+            workspace_id: "workspace-a".into(),
+            display_label: "x".repeat(MAX_WORKSPACE_LABEL_BYTES),
         };
-        assert_eq!(questions[0].header.as_deref(), Some("Transport"));
-        assert_eq!(questions[0].response_kind, "single_choice");
-        assert_eq!(questions[1].response_kind, "multi_choice");
-        assert_eq!(
-            questions[0].options[0].description.as_deref(),
-            Some("Direct QUIC where possible.")
-        );
-        for receipt in value["receipt_cases"].as_array().unwrap() {
-            let receipt: CommandReceipt = serde_json::from_value(receipt.clone()).unwrap();
-            receipt.validate().unwrap();
-        }
-        // Every categorical stored reason validates on a stored descriptor, and an
-        // unknown future token stays decode-tolerant (rendering is Swift's job).
-        let stored = managed_descriptors().into_iter().nth(1).unwrap();
-        assert_eq!(stored.presence, "stored");
-        for reason in value["stored_reason_cases"].as_array().unwrap() {
-            let mut descriptor = stored.clone();
-            descriptor.stored_reason = Some(reason.as_str().unwrap().to_owned());
-            descriptor.validate().unwrap();
-        }
-        let mut future = stored.clone();
-        future.stored_reason = Some("future_reason".into());
-        future.validate().unwrap();
-        let released = managed_descriptors().into_iter().nth(2).unwrap();
-        assert_eq!(released.stored_reason.as_deref(), Some("released"));
-        assert_eq!(
-            released.terminal_fallback.handback_session.as_deref(),
-            Some("ciao-fixture-a1b2c3d4")
-        );
-        assert_eq!(
-            released.capabilities.terminal_continuity,
-            "resumable_session"
-        );
-        // Attached descriptors serialize without any managed-only key, keeping old
-        // peers byte-compatible.
-        let attached: AgentSessionDescriptor =
-            serde_json::from_value(fixture()["list"]["sessions"][0].clone()).unwrap();
-        let encoded = serde_json::to_string(&attached).unwrap();
-        assert!(!encoded.contains("stored_reason"));
-        assert!(!encoded.contains("history_boundary"));
-    }
+        row.validate().unwrap();
+        row.display_label.push('x');
+        assert!(row.validate().is_err());
 
-    #[test]
-    fn managed_reducer_properties_hold_across_orderings() {
-        let value = managed_fixture();
-        let deltas: Vec<AgentSessionDelta> =
-            serde_json::from_value(value["deltas"].clone()).unwrap();
-        let permutations = [
-            vec![0, 1, 2],
-            vec![0, 0, 1, 2],
-            vec![1, 0, 2],
-            vec![2, 0],
-            vec![0, 2, 1],
-        ];
-        for order in permutations {
-            let mut state = managed_snapshot();
-            for index in order {
-                let _ = apply_delta(&mut state, &deltas[index]);
-                // A managed session never grows a terminal route, whatever the order.
-                assert_eq!(state.terminal_fallback.continuity, "unavailable");
-                assert_eq!(state.capabilities.terminal_continuity, "unavailable");
-                if state
-                    .pending_interactions
-                    .iter()
-                    .any(PendingInteraction::is_unresolved_blocking)
-                {
-                    assert!(matches!(state.turn, TurnState::AwaitingInteraction { .. }));
-                }
-            }
-        }
-        // The full ordered run resolves the permission and upgrades the prompt
-        // receipt only with replay evidence attached.
-        let mut state = managed_snapshot();
-        for delta in &deltas {
-            assert_eq!(
-                apply_delta(&mut state, delta).unwrap(),
-                ReduceOutcome::Applied
-            );
-        }
-        assert!(state.pending_interactions.is_empty());
-        let receipt = &state.latest_command_receipts[0];
-        assert_eq!(receipt.state, "applied");
-        assert_eq!(
-            receipt.application_evidence.as_deref(),
-            Some("replay_correlated")
-        );
-    }
-
-    #[test]
-    fn managed_hostile_cases_fail_or_render_unsupported_as_declared() {
-        let hostile = managed_hostile_fixture();
-        let cases = hostile["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 12);
-        let live = managed_descriptors().into_iter().next().unwrap();
-        let stored = managed_descriptors().into_iter().nth(1).unwrap();
-
-        // Unknown topology/presence tokens decode tolerantly; Swift renders them
-        // as unsupported rather than crashing or gaining authority.
-        let mut unknown_topology = live.clone();
-        unknown_topology.topology = cases[0]["topology"].as_str().unwrap().to_owned();
-        unknown_topology.validate().unwrap();
-        let mut unknown_presence = live.clone();
-        unknown_presence.presence = cases[1]["presence"].as_str().unwrap().to_owned();
-        unknown_presence.validate().unwrap();
-
-        let mut reason_on_live = live.clone();
-        reason_on_live.stored_reason = Some(cases[2]["stored_reason"].as_str().unwrap().to_owned());
-        assert!(reason_on_live.validate().is_err());
-
-        let mut stored_running = stored.clone();
-        stored_running.turn = TurnState::Running {
-            run_id: "run-x".into(),
-            activity: "responding".into(),
-        };
-        stored_running.observation.coverage = "authoritative".into();
-        assert!(stored_running.validate().is_err());
-
-        let mut stored_commands = stored.clone();
-        stored_commands.capabilities.commands.prompt = true;
-        assert!(stored_commands.validate().is_err());
-
-        // A takeover verb on anything but an attached row is a fabricated offer.
-        let mut stored_takeover = stored.clone();
-        stored_takeover.takeover = Some("promote".into());
-        assert!(stored_takeover.validate().is_err());
-
-        let mut stored_attached = stored.clone();
-        stored_attached.topology = "attached".into();
-        assert!(stored_attached.validate().is_err());
-
-        let mut managed_exact = live.clone();
-        managed_exact.capabilities.terminal_continuity = "exact_live".into();
-        managed_exact.terminal_fallback = TerminalFallback {
-            continuity: "exact_live".into(),
-            route_id: Some("route-fabricated".into()),
-            availability_reason: None,
-            handback_session: None,
-            resume_command: None,
-        };
-        assert!(managed_exact.validate().is_err());
-
-        let released = managed_descriptors().into_iter().nth(2).unwrap();
-        let mut invalid_handback = released.clone();
-        invalid_handback.terminal_fallback.handback_session = Some("../../bad".into());
-        assert!(invalid_handback.validate().is_err());
-        let mut ambiguous_handback = released;
-        ambiguous_handback.terminal_fallback.route_id = Some("route-too".into());
-        assert!(ambiguous_handback.validate().is_err());
-
-        let mut state = managed_snapshot();
-        let fabrication: AgentSessionDelta =
-            serde_json::from_value(managed_fixture()["hostile_route_delta"].clone()).unwrap();
-        assert!(apply_delta(&mut state, &fabrication).is_err());
-
-        let oversized_label = WorkspaceDescriptor {
-            workspace_id: "workspace-x".into(),
-            display_label: "x".repeat(cases[8]["declared_label_bytes"].as_u64().unwrap() as usize),
-        };
-        assert!(oversized_label.validate().is_err());
-        let oversized_list = AgentWorkspaceList {
+        let mut list = AgentWorkspaceList {
             v: 1,
             message_type: "agent_workspace_list".into(),
-            workspaces: (0..cases[9]["declared_count"].as_u64().unwrap())
-                .map(|index| WorkspaceDescriptor {
-                    workspace_id: format!("workspace-{index}"),
+            workspaces: (0..MAX_WORKSPACE_LIST_ENTRIES)
+                .map(|i| WorkspaceDescriptor {
+                    workspace_id: format!("workspace-{i}"),
                     display_label: "Fixture".into(),
                 })
                 .collect(),
-            omitted_workspaces: 0,
             scan_incomplete: false,
+            omitted_workspaces: 0,
         };
-        assert!(oversized_list.validate().is_err());
+        list.validate().unwrap();
+        list.workspaces.push(WorkspaceDescriptor {
+            workspace_id: "overflow".into(),
+            display_label: "Fixture".into(),
+        });
+        assert!(list.validate().is_err());
+    }
 
-        let opens: Vec<AgentStreamOpen> =
-            serde_json::from_value(managed_fixture()["lifecycle_opens"].clone()).unwrap();
-        let mut missing_capability = opens[1].clone();
-        missing_capability.capabilities = vec![CAPABILITY_AGENT_SESSION_V1.into()];
-        assert!(matches!(
-            missing_capability.validate(),
-            Err(AgentProtocolError::InvalidValue)
-        ));
-        let mut unknown_operation = opens[1].clone();
-        unknown_operation.operation = cases[11]["operation"].as_str().unwrap().to_owned();
-        assert!(matches!(
-            unknown_operation.validate(),
-            Err(AgentProtocolError::UnexpectedMessage)
-        ));
+    #[test]
+    fn attached_interaction_deltas_fence_replays_and_apply_receipt_evidence() {
+        let original = snapshot();
+        let fixture = fixture();
+        let mut question = fixture["interaction_cases"][1].clone();
+        question["response_schema"]["questions"][0]["header"] = "Transport".into();
+        question["response_schema"]["questions"][0]["options"][0]["description"] =
+            "Direct connection".into();
+        let interaction: PendingInteraction = serde_json::from_value(question).unwrap();
+        interaction.validate().unwrap();
+        let ResponseSchema::Questions { questions } = &interaction.response_schema else {
+            panic!("expected a question")
+        };
+        assert_eq!(questions[0].header.as_deref(), Some("Transport"));
+        assert_eq!(
+            questions[0].options[0].description.as_deref(),
+            Some("Direct connection")
+        );
+
+        let mut applied = original.latest_command_receipts[0].clone();
+        applied.state = "applied".into();
+        applied.updated_at += 1;
+        assert!(applied.validate().is_err());
+        applied.application_evidence = Some("replay_correlated".into());
+        let delta = |base_revision, changes| AgentSessionDelta {
+            v: 1,
+            session_id: original.session_id.clone(),
+            process_generation: original.process_generation,
+            snapshot_epoch: original.snapshot_epoch,
+            base_revision,
+            revision: base_revision + 1,
+            changes,
+        };
+        let raised = delta(
+            original.revision,
+            vec![AgentDeltaChange::UpsertInteraction {
+                interaction: interaction.clone(),
+            }],
+        );
+        let resolved = delta(
+            raised.revision,
+            vec![
+                AgentDeltaChange::RemoveInteraction {
+                    interaction_id: interaction.interaction_id,
+                    resolution: "answered".into(),
+                },
+                AgentDeltaChange::CommandReceipt {
+                    receipt: applied.clone(),
+                },
+            ],
+        );
+        let mut state = original.clone();
+        assert_eq!(
+            apply_delta(&mut state, &resolved).unwrap(),
+            ReduceOutcome::ResyncRequired("revision_gap")
+        );
+        assert_eq!(
+            apply_delta(&mut state, &raised).unwrap(),
+            ReduceOutcome::Applied
+        );
+        assert!(matches!(state.turn, TurnState::AwaitingInteraction { .. }));
+        assert_eq!(
+            apply_delta(&mut state, &raised).unwrap(),
+            ReduceOutcome::Duplicate
+        );
+        assert_eq!(state.pending_interactions.len(), 1);
+        assert_eq!(
+            apply_delta(&mut state, &resolved).unwrap(),
+            ReduceOutcome::Applied
+        );
+        assert!(state.pending_interactions.is_empty());
+        assert_eq!(state.latest_command_receipts, vec![applied]);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn retired_managed_and_adopted_stream_operations_fail_validation() {
+        for op in [
+            "agent.workspaces.list",
+            "agent.managed.start",
+            "agent.managed.stop",
+            "agent.managed.resume",
+            "agent.managed.promote",
+            "agent.managed.release",
+            "agent.managed.forget",
+            "agent.adopted.pickup",
+        ] {
+            let open = AgentStreamOpen {
+                v: AGENT_PROTOCOL_VERSION,
+                message_type: "agent_stream_open".into(),
+                client_instance_id: "client-fixture-1".into(),
+                operation: op.into(),
+                capabilities: vec![CAPABILITY_AGENT_SESSION_V1.into()],
+                session_id: None,
+                before_sequence: None,
+                page_limit: None,
+                entry_id: None,
+            };
+            assert!(
+                matches!(
+                    open.validate(),
+                    Err(AgentProtocolError::UnsupportedOperation)
+                ),
+                "expected UnsupportedOperation for {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn interaction_response_gating_follows_interaction_capabilities() {
+        let mut state = snapshot();
+        state.capabilities.interactions.permission.enabled = true;
+        let command = AgentCommand {
+            v: AGENT_PROTOCOL_VERSION,
+            command_id: "cmd-interaction-1".into(),
+            session_id: state.session_id.clone(),
+            snapshot_epoch: state.snapshot_epoch,
+            expected_generation: state.process_generation,
+            expected_revision: None,
+            kind: AgentCommandKind::InteractionResponse {
+                interaction_id: "interaction-1".into(),
+                interaction_revision: 1,
+                answer: InteractionAnswer::Choices {
+                    choice_ids: vec!["allow".into()],
+                },
+            },
+        };
+        command.validate().unwrap();
+        assert!(!state.capabilities.commands.permits(&command.kind));
+        assert!(state.capabilities.permits(&command.kind));
+        let mut none = state.capabilities.clone();
+        none.interactions = InteractionCapabilities::none();
+        assert!(!none.permits(&command.kind));
     }
 
     fn adopted_fixture() -> Value {
         load_fixture("phase6/agent-adopted-v1.json")
     }
 
-    fn adopted_hostile_fixture() -> Value {
-        load_fixture("phase6/adopted-hostile-v1.json")
-    }
-
     fn adopted_descriptor() -> AgentSessionDescriptor {
         serde_json::from_value(adopted_fixture()["list"]["sessions"][0].clone()).unwrap()
     }
 
+    /// Peer-created Codex threads (Spec 026) still register as `adopted`, so phones still
+    /// receive this shape after Spec 033 retired pickup and handback.
     #[test]
     fn adopted_canonical_fixture_validates_without_adapter_types() {
         let value = adopted_fixture();
@@ -4623,8 +4187,6 @@ mod tests {
         let snapshot: AgentSessionSnapshot =
             serde_json::from_value(value["snapshot"].clone()).unwrap();
         snapshot.validate().unwrap();
-        // The write surface is the point of the topology: steer and interrupt advertised,
-        // permission answerable, and the way out is resuming the conversation, not a pane.
         assert!(snapshot.capabilities.commands.prompt);
         assert!(snapshot.capabilities.commands.steer);
         assert!(snapshot.capabilities.commands.interrupt);
@@ -4638,10 +4200,8 @@ mod tests {
 
     #[test]
     fn adopted_hostile_cases_fail_as_declared() {
-        // Spec 013 §9: adopted is live-only and its continuity is resumable_session — an
-        // adopted session exists only while Ciao holds the thread, and the way back to a
-        // terminal is `codex resume`, never a claimed pane.
-        let hostile = adopted_hostile_fixture();
+        // Spec 013 §9: adopted is live-only and its continuity is resumable_session.
+        let hostile = load_fixture("phase6/adopted-hostile-v1.json");
         assert_eq!(hostile["cases"].as_array().unwrap().len(), 5);
         let base = adopted_descriptor();
 
@@ -4655,8 +4215,6 @@ mod tests {
             continuity: "unavailable".into(),
             route_id: None,
             availability_reason: None,
-            handback_session: None,
-            resume_command: None,
         };
         assert!(unavailable.validate().is_err());
 
@@ -4666,175 +4224,7 @@ mod tests {
             continuity: "exact_live".into(),
             route_id: Some("route-fabricated".into()),
             availability_reason: None,
-            handback_session: None,
-            resume_command: None,
         };
         assert!(exact.validate().is_err());
-    }
-
-    #[test]
-    fn adopted_pickup_takes_promotes_shape_behind_its_own_capability() {
-        let open = |capabilities: Vec<String>, session: Option<&str>, command: Option<&str>| {
-            AgentStreamOpen {
-                v: AGENT_PROTOCOL_VERSION,
-                message_type: "agent_stream_open".into(),
-                client_instance_id: "client-fixture-1".into(),
-                operation: "agent.adopted.pickup".into(),
-                capabilities,
-                session_id: session.map(str::to_owned),
-                before_sequence: None,
-                page_limit: None,
-                workspace_id: None,
-                lifecycle_command_id: command.map(str::to_owned),
-                expected_generation: None,
-                entry_id: None,
-            }
-        };
-        let both = vec![
-            CAPABILITY_AGENT_SESSION_V1.to_owned(),
-            CAPABILITY_AGENT_SESSION_ADOPTED_V1.to_owned(),
-        ];
-        open(both.clone(), Some("codex-adopted-abc"), Some("command-1"))
-            .validate()
-            .unwrap();
-        // Which conversation and which command are both required; anything extra is refused.
-        assert!(
-            open(both.clone(), None, Some("command-1"))
-                .validate()
-                .is_err()
-        );
-        assert!(
-            open(both.clone(), Some("codex-adopted-abc"), None)
-                .validate()
-                .is_err()
-        );
-        // The verb is gated on its own capability, so an app that never learned it cannot
-        // send it half-formed.
-        assert!(
-            open(
-                vec![CAPABILITY_AGENT_SESSION_V1.to_owned()],
-                Some("codex-adopted-abc"),
-                Some("command-1"),
-            )
-            .validate()
-            .is_err()
-        );
-    }
-
-    /// The flag has to be invisible when false. An app built before it validates the exact key
-    /// set of every frame it decodes and refuses one carrying a key it does not know, and hosts
-    /// update on their own while phones wait on TestFlight — so a host that always sent this
-    /// would break the New agent sheet on every phone that had not caught up yet.
-    #[test]
-    fn the_incomplete_scan_flag_stays_off_the_wire_until_it_is_true() {
-        let frame = |scan_incomplete| AgentServerFrame::WorkspaceList {
-            v: AGENT_PROTOCOL_VERSION,
-            workspaces: vec![WorkspaceDescriptor {
-                workspace_id: "workspace-a".into(),
-                display_label: "ciao".into(),
-            }],
-            omitted_workspaces: 0,
-            scan_incomplete,
-        };
-        // Past the four-byte length prefix: this is about the JSON body's keys.
-        let encoded = |scan_incomplete| -> Value {
-            let framed = encode_agent_frame(&frame(scan_incomplete)).unwrap();
-            serde_json::from_slice(&framed[4..]).unwrap()
-        };
-
-        let complete = encoded(false);
-        assert!(
-            complete.get("scan_incomplete").is_none(),
-            "a complete scan must send the frame an older app already reads: {complete}"
-        );
-        assert_eq!(encoded(true)["scan_incomplete"], Value::Bool(true));
-        // And the same tolerance in reverse, for a frame from a host that predates the field.
-        assert_eq!(
-            serde_json::from_value::<AgentServerFrame>(complete).unwrap(),
-            frame(false)
-        );
-    }
-
-    #[test]
-    fn managed_bounds_are_exact_and_lifecycle_param_shapes_are_strict() {
-        let bounds = managed_bounds_fixture();
-        for (name, actual) in [
-            ("workspace_list_count", MAX_WORKSPACE_LIST_ENTRIES),
-            ("workspace_list_bytes", MAX_WORKSPACE_LIST_BYTES),
-            ("workspace_display_label_bytes", MAX_WORKSPACE_LABEL_BYTES),
-            ("lifecycle_receipts", MAX_LIFECYCLE_RECEIPTS),
-        ] {
-            assert_eq!(bounds[name].as_u64().unwrap(), actual as u64, "{name}");
-        }
-        let opens: Vec<AgentStreamOpen> =
-            serde_json::from_value(managed_fixture()["lifecycle_opens"].clone()).unwrap();
-        // Each lifecycle operation rejects a missing required parameter and any
-        // parameter borrowed from another operation.
-        let mut start_missing_workspace = opens[1].clone();
-        start_missing_workspace.workspace_id = None;
-        assert!(start_missing_workspace.validate().is_err());
-        let mut start_with_session = opens[1].clone();
-        start_with_session.session_id = Some("managed-live".into());
-        assert!(start_with_session.validate().is_err());
-        let mut stop_missing_generation = opens[2].clone();
-        stop_missing_generation.expected_generation = None;
-        assert!(stop_missing_generation.validate().is_err());
-        let mut stop_zero_generation = opens[2].clone();
-        stop_zero_generation.expected_generation = Some(0);
-        assert!(stop_zero_generation.validate().is_err());
-        let mut resume_with_generation = opens[3].clone();
-        resume_with_generation.expected_generation = Some(2);
-        assert!(resume_with_generation.validate().is_err());
-        let mut list_with_workspace = opens[0].clone();
-        list_with_workspace.workspace_id = Some("workspace-a".into());
-        assert!(list_with_workspace.validate().is_err());
-        // Promote takes resume's parameters. Without an arm of its own it fell through to
-        // the unknown-operation reject, so every takeover from a phone was refused as a
-        // malformed handshake while the CLI's IPC route, which skips this, worked.
-        let mut promote = opens[3].clone();
-        promote.operation = "agent.managed.promote".into();
-        assert!(promote.validate().is_ok(), "a takeover must reach the host");
-        let mut promote_with_generation = promote.clone();
-        promote_with_generation.expected_generation = Some(2);
-        assert!(promote_with_generation.validate().is_err());
-        // Release is the other half of the round trip and reaches the host the same way. A
-        // lifecycle verb missing from this table is refused before dispatch, which is
-        // indistinguishable from the host never being asked.
-        let mut release = opens[3].clone();
-        release.operation = "agent.managed.release".into();
-        assert!(
-            release.validate().is_ok(),
-            "a handback must reach the host from a client, not only over IPC"
-        );
-        let mut release_with_workspace = release.clone();
-        release_with_workspace.workspace_id = Some("workspace-a".into());
-        assert!(release_with_workspace.validate().is_err());
-    }
-
-    #[test]
-    fn interaction_response_gating_follows_interaction_capabilities() {
-        let snapshot = managed_snapshot();
-        let command: AgentCommand =
-            serde_json::from_value(managed_fixture()["interaction_response_commands"][0].clone())
-                .unwrap();
-        // Command capabilities alone never permit a response; the interaction
-        // capability does, and a stored session permits nothing.
-        assert!(!snapshot.capabilities.commands.permits(&command.kind));
-        assert!(snapshot.capabilities.permits(&command.kind));
-        assert!(
-            snapshot
-                .capabilities
-                .permits(&AgentCommandKind::Prompt { text: "hi".into() })
-        );
-        let stored = managed_descriptors().into_iter().nth(1).unwrap();
-        assert!(!stored.capabilities.permits(&command.kind));
-        assert!(
-            !stored
-                .capabilities
-                .permits(&AgentCommandKind::Prompt { text: "hi".into() })
-        );
-        let mut none = snapshot.capabilities.clone();
-        none.interactions = InteractionCapabilities::none();
-        assert!(!none.permits(&command.kind));
     }
 }

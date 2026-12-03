@@ -17,9 +17,9 @@ use serde_json::Value;
 
 use crate::{
     agent_adapter::{
-        AdapterConnectionKind, AttachedAgentAdapter, ConfigurationSource, HarnessFuture,
-        NormalizedAdapterEvent, RestartRecovery, WhereaboutsDelivery, WireTimelineEntry,
-        decode_entry_frame, decode_unit_frame, frame_type, validate_frame_header,
+        AdapterConnectionKind, AttachedAgentAdapter, HarnessFuture, NormalizedAdapterEvent,
+        RestartRecovery, WhereaboutsDelivery, WireTimelineEntry, decode_entry_frame,
+        decode_unit_frame, frame_type, validate_frame_header,
     },
     agent_protocol::{
         AgentCapabilities, AgentCommand, AgentProtocolError, CommandCapabilities,
@@ -445,8 +445,9 @@ pub(crate) enum OpencodeBridgeOutbound {
 }
 
 impl AttachedAgentAdapter for OpencodeAttachedAdapter {
-    fn configuration_source(&self) -> ConfigurationSource {
-        ConfigurationSource::ExistingProcess
+    #[cfg(test)]
+    fn configuration_source(&self) -> crate::agent_adapter::ConfigurationSource {
+        crate::agent_adapter::ConfigurationSource::ExistingProcess
     }
 
     fn id(&self) -> &'static str {

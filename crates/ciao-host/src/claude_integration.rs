@@ -487,7 +487,7 @@ pub(crate) fn claude_version_supported(version: &str) -> bool {
     claude_version_state(version).admitted()
 }
 
-fn require_pinned_claude_version(paths: &CiaoPaths) -> Result<()> {
+pub(crate) fn require_pinned_claude_version(paths: &CiaoPaths) -> Result<()> {
     match installed_claude_version(paths)? {
         Some(version) if claude_version_supported(&version) => Ok(()),
         Some(version) => bail!(

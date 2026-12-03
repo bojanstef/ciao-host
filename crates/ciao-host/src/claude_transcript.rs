@@ -12,7 +12,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     env, fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -115,134 +115,6 @@ fn recent_prompt_in(projects: &Path, vendor_session_id: &str, limit: usize) -> O
         RECENT_PROMPT_CACHE.lock().insert(key, prompt.clone());
     }
     prompt
-}
-
-/// Reads both `permissionMode` and `message.model` from one bounded tail scan so resume/takeover
-/// never reads and parses 1 MiB of JSONL twice.
-pub(crate) fn recent_permission_mode_and_model(
-    vendor_session_id: &str,
-) -> (Option<String>, Option<String>) {
-    let Some(projects) = claude_projects_dir() else {
-        return (None, None);
-    };
-    recent_permission_mode_and_model_in(&projects, vendor_session_id)
-}
-
-fn recent_permission_mode_and_model_in(
-    projects: &Path,
-    vendor_session_id: &str,
-) -> (Option<String>, Option<String>) {
-    let Some(path) = transcript_path(projects, vendor_session_id) else {
-        return (None, None);
-    };
-    let Some(text) = read_tail(&path) else {
-        return (None, None);
-    };
-    let mut mode = None;
-    let mut model = None;
-    for line in text.lines().rev() {
-        if mode.is_some() && model.is_some() {
-            break;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if mode.is_none()
-            && let Some(candidate) = entry.get("permissionMode").and_then(Value::as_str)
-        {
-            if crate::agent_protocol::valid_permission_mode(candidate) {
-                mode = Some(candidate.to_owned());
-            } else {
-                crate::drift::note("claude", "transcript", "unknown_enum", candidate, None);
-            }
-        }
-        if model.is_none()
-            && let Some(candidate) = entry
-                .get("message")
-                .and_then(|msg| msg.get("model"))
-                .and_then(Value::as_str)
-        {
-            if crate::agent_protocol::valid_model_id(candidate).is_ok() {
-                model = Some(candidate.to_owned());
-            } else {
-                crate::drift::note("claude", "transcript", "invalid", "model_id", None);
-            }
-        }
-    }
-    (mode, model)
-}
-
-/// The permission mode `vendor_session_id`'s conversation was last running under.
-#[cfg(test)]
-fn recent_permission_mode_in(projects: &Path, vendor_session_id: &str) -> Option<String> {
-    recent_permission_mode_and_model_in(projects, vendor_session_id).0
-}
-
-/// The newest Code Mode marker governs a resume. Markers can be separated by megabytes of
-/// tool output, so scan the whole transcript while holding only marker-sized lines.
-pub(crate) fn code_mode(vendor_session_id: &str) -> bool {
-    claude_projects_dir().is_some_and(|projects| code_mode_in(&projects, vendor_session_id))
-}
-
-/// The marker record is under a hundred bytes; anything longer is consumed without being held.
-const MAX_MARKER_LINE_BYTES: u64 = 4096;
-
-fn code_mode_in(projects: &Path, vendor_session_id: &str) -> bool {
-    let Some(path) = transcript_path(projects, vendor_session_id) else {
-        return false;
-    };
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut code_mode = false;
-    loop {
-        line.clear();
-        match (&mut reader)
-            .take(MAX_MARKER_LINE_BYTES)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.last() != Some(&b'\n') && line.len() as u64 == MAX_MARKER_LINE_BYTES {
-            if reader.skip_until(b'\n').is_err() {
-                break;
-            }
-            continue;
-        }
-        if let Some(on) = repl_mode_record(&line) {
-            code_mode = on;
-        }
-    }
-    code_mode
-}
-
-/// The value of a `repl-mode` line, or `None` for any other line.
-fn repl_mode_record(line: &[u8]) -> Option<bool> {
-    if !line
-        .windows(b"repl-mode".len())
-        .any(|window| window == b"repl-mode")
-    {
-        return None;
-    }
-    repl_mode_value(&serde_json::from_slice(line).ok()?)
-}
-
-/// The value a `repl-mode` record states, or `None` for any other record. The one reading of
-/// the marker: the whole-file check above and the history reader both use it.
-pub(crate) fn repl_mode_value(record: &Value) -> Option<bool> {
-    if record.get("type").and_then(Value::as_str) != Some("repl-mode") {
-        return None;
-    }
-    let value = record.get("replMode").and_then(Value::as_bool);
-    if value.is_none() {
-        // Spec 017: the marker's shape changed under us. Read as "not recorded", which keeps
-        // today's behaviour, and tally it so the change is visible.
-        crate::drift::note("claude", "transcript", "invalid", "replMode", None);
-    }
-    value
 }
 
 /// Where `vendor_session_id`'s transcript lives, when Claude has one on disk.
@@ -443,52 +315,6 @@ mod tests {
         projects.to_path_buf()
     }
 
-    /// The marker as Claude Code 2.1.332 writes it into a terminal conversation: a bare
-    /// `repl-mode` record near the start, repeated through the file, and newest wins.
-    #[test]
-    fn a_conversation_in_code_mode_is_known_from_its_newest_repl_mode_record() {
-        let root = tempfile::tempdir().unwrap();
-        let record = |on: bool| format!(r#"{{"type":"repl-mode","replMode":{on}}}"#);
-        let projects = write_transcript(
-            root.path(),
-            "code-mode",
-            &[
-                r#"{"type":"permission-mode","permissionMode":"bypassPermissions"}"#.to_owned(),
-                record(true),
-                // Far more than the tail other readers scan, so a marker only at the start of a
-                // long conversation is still found.
-                format!(
-                    r#"{{"type":"user","message":{{"role":"user","content":"{}"}}}}"#,
-                    "x".repeat(2 * MAX_TRANSCRIPT_TAIL_BYTES as usize)
-                ),
-            ]
-            .join("\n"),
-        );
-        assert!(code_mode_in(&projects, "code-mode"));
-
-        let root = tempfile::tempdir().unwrap();
-        let projects = write_transcript(
-            root.path(),
-            "left-code-mode",
-            &[record(true), record(false)].join("\n"),
-        );
-        assert!(!code_mode_in(&projects, "left-code-mode"), "newest wins");
-
-        // A conversation without a marker resumes with ordinary SDK settings.
-        let root = tempfile::tempdir().unwrap();
-        let projects = write_transcript(root.path(), "plain", &transcript());
-        assert!(!code_mode_in(&projects, "plain"));
-        assert!(!code_mode_in(&projects, "missing"));
-        // The record's own value is read, never a mention of it inside someone's message.
-        let root = tempfile::tempdir().unwrap();
-        let projects = write_transcript(
-            root.path(),
-            "quoted",
-            r#"{"type":"user","message":{"role":"user","content":"{\"type\":\"repl-mode\",\"replMode\":true}"}}"#,
-        );
-        assert!(!code_mode_in(&projects, "quoted"));
-    }
-
     #[test]
     fn names_a_session_from_the_newest_human_prompt() {
         let root = tempfile::tempdir().unwrap();
@@ -498,44 +324,6 @@ mod tests {
             recent_prompt_in(&projects, "session-one", 200).as_deref(),
             Some("asked in blocks")
         );
-    }
-
-    /// Both shapes Claude writes the mode in, plus a change part-way through and a value from
-    /// no vocabulary Ciao knows.
-    #[test]
-    fn reads_the_mode_the_conversation_was_last_running_under() {
-        let root = tempfile::tempdir().unwrap();
-        let body = [
-            r#"{"type":"permission-mode","permissionMode":"default","sessionId":"s"}"#,
-            r#"{"type":"user","permissionMode":"default","message":{"role":"user","content":"hi"}}"#,
-            r#"{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"s"}"#,
-            r#"{"type":"assistant","message":{"role":"assistant","content":"ok"}}"#,
-        ]
-        .join("\n");
-        let projects = write_transcript(root.path(), "session-mode", &body);
-        assert_eq!(
-            recent_permission_mode_in(&projects, "session-mode").as_deref(),
-            Some("bypassPermissions"),
-            "newest wins, and a dedicated record counts as much as an inline one"
-        );
-
-        // A mode outside the pinned SDK's union is unreadable rather than forwarded: a promoted
-        // worker must never be handed a permission it was not deliberately taught.
-        let invented = format!(
-            "{body}\n{}",
-            r#"{"type":"permission-mode","permissionMode":"yolo","sessionId":"s"}"#
-        );
-        let projects = write_transcript(root.path(), "session-invented", &invented);
-        assert_eq!(
-            recent_permission_mode_in(&projects, "session-invented").as_deref(),
-            Some("bypassPermissions"),
-            "an unknown mode is skipped, not passed through and not fatal"
-        );
-
-        // A conversation that never recorded one is absent, not defaulted here: the caller
-        // decides what an unknown mode means.
-        let projects = write_transcript(root.path(), "session-silent", &transcript());
-        assert_eq!(recent_permission_mode_in(&projects, "session-silent"), None);
     }
 
     #[test]

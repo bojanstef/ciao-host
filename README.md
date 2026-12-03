@@ -29,10 +29,10 @@ This downloads and runs an installer; read [the script](scripts/install.sh) firs
 - No official Intel Mac, Linux ARM, musl or native Windows artifact. WSL is not separately runtime-qualified by this export.
 - Terminals support a login shell, tmux, the Herdr TUI and Herdr Core (used by the desktop app). A plain shell is not resumable after actual stream loss; use a multiplexer for durable work. Hosts must remain awake and reachable. iOS does not promise a live connection while suspended.
 - Herdr Core requires **0.1.19 or newer, API generation 1**, and a Ciao app that requests `workspace.snapshot.v2`. Ciao discovers existing terminals in the user's standard Core socket locations and reconnects to the selected terminal. It does not start Core or create terminals. Custom socket/state/runtime-directory overrides are outside automatic discovery; the legacy Herdr provider remains separate.
-- Attached **Claude Code and Codex are read-only** in the native conversation view; use the terminal to interact. Managed Claude sessions and adopted Codex threads provide separate write paths with ownership and capability checks. Linked hosts can start a fresh native Codex thread or managed Claude session with the peer CLI. See [Linked computers](PEERS.md).
+- Attached **Claude Code and Codex are observed read-only**; the app opens every agent session in its terminal, which is where you interact. Linked hosts can start a fresh native Codex thread with the peer CLI. See [Linked computers](PEERS.md).
 - Attached **Pi** supports bounded commands only when the host proves the live route. Other extensions' custom UI can be only partially observed. Ciao adds no Pi permission gate or model switch.
-- Integration support is version-gated; unsupported input does not authorize new controls. `ciao agent status` and `ciao drift` explain the local verdict. Do not widen pins to bypass a refusal. Full attached/managed/adopted physical acceptance matrices remain incomplete.
-- Agent CLIs and their accounts are your own. Claude integration setup requires Node/npm and fetches the pinned proprietary Agent SDK on your machine; it is not redistributed here. Agent-provider traffic remains subject to each provider's own terms and privacy policy.
+- Integration support is version-gated; unsupported input does not authorize new controls. `ciao agent status` and `ciao drift` explain the local verdict. Do not widen pins to bypass a refusal. Full attached and peer-created physical acceptance matrices remain incomplete.
+- Agent CLIs and their accounts are your own. Agent-provider traffic remains subject to each provider's own terms and privacy policy.
 
 The host is free software, **MIT OR Apache-2.0**. In the app, pairing, watching, notifications and interrupting are free. Native message sends and interaction answers get 20 free actions, then require Pro; model/effort/permission-mode changes are not metered. Subscription introductory offers depend on Apple eligibility. See the app for current local pricing; host licensing is separate from app purchases.
 
@@ -67,7 +67,7 @@ Local credentials, pairings and notification keys are sensitive. Never attach th
 
 ## Build and test from source
 
-Use the pinned **Rust 1.98.1** toolchain (rustfmt and Clippy), a native C compiler/linker, Python 3, **Bun 1.2.23**, and ShellCheck. Tests use Unix sockets and PTYs; macOS tests also need tmux. Node 24.13.0 is the locally checked managed-worker runtime; the offline worker tests use Bun with a fake SDK, not an Anthropic account. No `bun install` or vendor CLI login is needed for the checks below.
+Use the pinned **Rust 1.98.1** toolchain (rustfmt and Clippy), a native C compiler/linker, Python 3, **Bun 1.2.23**, and ShellCheck. Tests use Unix sockets and PTYs; macOS tests also need tmux. No `bun install` or vendor CLI login is needed for the checks below.
 
 From this tree, with no private environment files:
 
@@ -87,11 +87,10 @@ bun test \
   integrations/claude/attached-hook-conformance.test.ts \
   integrations/codex/attached-hook-conformance.test.ts \
   integrations/codex/write-conformance.test.ts \
-  integrations/codex/generate-conformance.test.ts \
-  integrations/claude/managed-worker/worker.test.ts
+  integrations/codex/generate-conformance.test.ts
 ```
 
-Cargo downloads locked registry dependencies. Local tests use disposable files, loopback listeners, PTYs and synthetic agents; do not enable live-test environment gates or `--ignored` as part of routine checks. Some environment-gated Rust cases return early and still count as passed: a green summary is not live-vendor evidence. Manual managed-Claude conformance probes are deliberately not exported or automated; they can consume model turns and throttle an account.
+Cargo downloads locked registry dependencies. Local tests use disposable files, loopback listeners, PTYs and synthetic agents; do not enable live-test environment gates or `--ignored` as part of routine checks. Some environment-gated Rust cases return early and still count as passed: a green summary is not live-vendor evidence. Manual live conformance probes are deliberately not exported or automated; they can consume model turns and throttle an account.
 
 For an explicit native Core check, set `CIAO_TEST_HERDR_CORE_BIN` to an absolute path to a verified Core executable and run `cargo test --locked -p ciao-host grounded_core_roundtrip_reconnect_and_route_when_explicitly_enabled -- --nocapture`. This test owns a disposable Core server and two synthetic shells; it checks input/output, resize, selected-terminal routing, detach survival, reconnect and cleanup without using existing Core sessions or model turns.
 

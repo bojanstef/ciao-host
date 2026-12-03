@@ -23,7 +23,6 @@
     "adapter_version": "1.0.0",
     "topology": "attached",
     "presence": "live",
-    "takeover": "promote",
     "process_generation": 7,
     "observation": {
      "coverage": "partial",

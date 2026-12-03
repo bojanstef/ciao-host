@@ -415,7 +415,6 @@ impl StartRecord {
                 session_id: None,
                 process_generation: None,
                 deduplicated: None,
-                resume_command: None,
             }),
             ..self.clone()
         }

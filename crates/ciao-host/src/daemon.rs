@@ -6,7 +6,7 @@ use std::{
     ffi::OsStr,
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -36,11 +36,9 @@ use crate::{
     agent_harness::refresh_installed_harnesses,
     agent_protocol::{
         AGENT_PROTOCOL_VERSION, AgentClientFrame, AgentLimits, AgentServerFrame, AgentStreamOpen,
-        CAPABILITY_AGENT_SESSION_MANAGED_V1, bounded_session_list, decode_agent_body,
-        read_agent_frame, write_agent_frame,
+        decode_agent_body, read_agent_frame, write_agent_frame,
     },
     agent_session::AgentSessionSupervisor,
-    claude_managed_integration::refresh_installed_managed_worker,
     host_info,
     host_protocol::{
         CLIENT_CLOSE_TIMEOUT, CONNECTION_AUTHORIZATION_DENIED, CONNECTION_BUSY,
@@ -64,8 +62,6 @@ use crate::{
         read_bounded_line, success_response, write_response,
     },
     live_activity::LiveActivityOverview,
-    managed_session::{ManagedLauncher, ManagedSessionDirectory, WorkerLauncher},
-    managed_worker::{SharedWorkerTable, WorkerTable},
     notify::Notifier,
     pairing::{
         PairingClaim, PairingManager, PairingRateLimiter, PairingRejection, encoded_pairing_id,
@@ -280,16 +276,10 @@ struct RuntimeState {
     shutdown: watch::Sender<bool>,
     active: Mutex<ActiveConnections>,
     workspace: WorkspaceConfig,
-    /// The pinned managed pair's location. Held here rather than reached through
-    /// `managed_sessions` because the slash-command probe needs the same verified runtime
-    /// without going anywhere near a session: it reads a command list for a terminal the user
-    /// runs, and starts nothing.
-    managed_sdk_prefix: PathBuf,
-    managed_worker_entrypoint: PathBuf,
     agent_sessions: AgentSessionSupervisor,
-    managed_sessions: ManagedSessionDirectory,
+    /// Spec 026 peer grants name checkouts by this keyed ID (Spec 033 §2.1).
+    workspaces: crate::workspace_scan::WorkspaceDirectory,
     codex_adoptions: Arc<crate::codex_adopted::AdoptionRegistry>,
-    managed_workers: SharedWorkerTable,
     host_info: HostInfoResult,
     /// Spec 007 upload storage under `state_dir/uploads/`; the daemon owns its TTL/quota
     /// sweeping, never the phone.
@@ -355,13 +345,10 @@ impl RuntimeState {
             platform: Some(crate::host_info::platform_token().to_string()),
             active_terminals: Some(active_terminals),
             // Everything Ciao is observing or running, which is what the status line reports.
-            active_agent_sessions: Some(
-                self.agent_sessions.active_count() + self.managed_sessions.live_count(),
-            ),
-            // Spec 006 §14: a live managed worker is active work the installer must refuse on.
-            // Reported separately from the sum above because an attached session is not — see
-            // the amended Spec 005 §8.3.
-            active_managed_workers: Some(self.managed_sessions.live_count()),
+            active_agent_sessions: Some(self.agent_sessions.active_count()),
+            // Spec 033 retired managed workers. Still reported, as zero, because an older CLI's
+            // installer refuses to replace a daemon whose status leaves this field out.
+            active_managed_workers: Some(0),
             // Spec 003: a multiplexer session outlives the client Ciao attaches to it, so these
             // terminals are the ones an update may take down and put back.
             resumable_terminals: Some(self.resumable_ptys.load(Ordering::Relaxed)),
@@ -797,9 +784,6 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     crate::service::retire_legacy_on_start(&paths)?;
     let listener = bind_local_socket(&paths.socket_file).await?;
     let agent_listener = bind_local_socket(&paths.agent_socket_file).await?;
-    if refresh_installed_managed_worker(&paths)? {
-        tracing::info!("installed managed worker refreshed to this Ciao version");
-    }
     refresh_installed_harnesses(&paths);
     let identity = load_identity(&paths)?.ok_or_else(|| {
         anyhow!("Ciao is not configured. Run `ciao setup --yes` before `ciao daemon`.")
@@ -832,32 +816,18 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
 
     let host_info = host_info::collect(identity.endpoint_id)?;
     let workspace = WorkspaceConfig::for_home(&paths.home);
-    let sdk_prefix_for_code_mode = paths.managed_sdk_prefix.clone();
     let agent_sessions =
         AgentSessionSupervisor::load(&paths.agent_metadata_file, workspace.clone())?
             .with_terminal_binding_probe(Arc::new(
                 crate::codex_terminal_status::CodexTerminalBindingProbe,
-            ))
-            .with_code_mode_terminal_only(Arc::new(move || {
-                crate::claude_code_mode::terminal_only(&sdk_prefix_for_code_mode)
-            }));
-    // The managed launcher is available only when the Ciao-owned SDK prefix and
-    // worker entrypoint are installed; otherwise start/resume refuse
-    // categorically while stored sessions stay listed.
-    let managed_workers: SharedWorkerTable = Arc::new(WorkerTable::default());
+            ));
     let codex_adoptions = Arc::new(crate::codex_adopted::AdoptionRegistry::load(
         crate::codex_adopted::runtime_file(&paths),
     ));
-    let managed_sessions = ManagedSessionDirectory::load(
-        &paths.agent_managed_file,
-        &paths.home,
-        ManagedLauncher::Worker(Box::new(WorkerLauncher::new(
-            paths.managed_sdk_prefix.clone(),
-            paths.managed_worker_entrypoint.clone(),
-            paths.agent_socket_file.clone(),
-            managed_workers.clone(),
-        ))),
-    )?;
+    // Spec 033 §2.1: peer delegation resolves granted checkouts by scanning, under the same
+    // workspace key the retired managed directory used, so existing grants keep their IDs.
+    let workspaces =
+        crate::workspace_scan::WorkspaceDirectory::load(&paths.state_dir, paths.home.clone())?;
     let paired_devices = Arc::new(Mutex::new(paired_devices));
     let state = Arc::new(RuntimeState {
         paths: paths.clone(),
@@ -881,11 +851,8 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
         active: Mutex::new(ActiveConnections::default()),
         workspace,
         agent_sessions,
-        managed_sdk_prefix: paths.managed_sdk_prefix.clone(),
-        managed_worker_entrypoint: paths.managed_worker_entrypoint.clone(),
-        managed_sessions,
+        workspaces,
         codex_adoptions,
-        managed_workers,
         host_info,
         uploads: crate::uploads::UploadStore::new(paths.state_dir.join("uploads")),
         integrations: crate::integration_status::IntegrationStatusCache::for_host(paths.clone()),
@@ -907,7 +874,6 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     let route_monitor = tokio::spawn(monitor_agent_routes(state.clone()));
     let upload_sweeper = tokio::spawn(sweep_uploads(state.clone()));
     let log_rotator = tokio::spawn(rotate_daemon_logs(state.clone()));
-    let runtime_warmer = tokio::spawn(warm_managed_runtime(paths.clone()));
     // Spec 017 §4.4: while some vendor runs past this build's grounding, ask (at most daily)
     // whether a shipped release already grounds it. No drift, no fetch.
     let release_meta_poller = tokio::spawn(crate::release_meta::poll_loop(
@@ -987,8 +953,6 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     let _ = upload_sweeper.await;
     log_rotator.abort();
     let _ = log_rotator.await;
-    runtime_warmer.abort();
-    let _ = runtime_warmer.await;
     release_meta_poller.abort();
     let _ = release_meta_poller.await;
     // Closing the listeners releases the sockets. Leave the directory entries for
@@ -1048,26 +1012,11 @@ async fn bind_local_socket(path: &Path) -> Result<UnixListener> {
 
 /// The product rule for a restart: every session that was live comes back by itself, without
 /// having to speak (ARCHITECTURE §11.5). Attached agents are re-adopted from their vendors' own
-/// records (`agent_bridge::readopt_attached`); the managed chats this start stored are resumed;
-/// Pi's bridge reconnects on its own. Each adapter declares which of these it relies on, and the
-/// parity ledger holds it there. Runs once the agent socket is listening, because a resumed
-/// worker registers back through it, and off the startup path, because both halves wait on
-/// other processes.
+/// records (`agent_bridge::readopt_attached`); Pi's bridge reconnects on its own. Each adapter
+/// declares which of these it relies on, and the parity ledger holds it there. Runs once the
+/// agent socket is listening, and off the startup path, because it waits on other processes.
 async fn recover_sessions_after_restart(state: Arc<RuntimeState>) {
     crate::agent_bridge::readopt_attached(&state.agent_sessions, &state.codex_adoptions).await;
-    for session_id in state.managed_sessions.take_restart_resumable() {
-        let command_id = format!("{:032x}", rand::random::<u128>());
-        let outcome = state
-            .managed_sessions
-            .managed_resume(&session_id, &command_id)
-            .await;
-        tracing::info!(
-            session = %session_id,
-            state = %outcome.state,
-            reason = ?outcome.reason_code,
-            "resumed a managed chat the restart stored"
-        );
-    }
 }
 
 async fn monitor_home_relay(endpoint: Endpoint, state: Arc<RuntimeState>) {
@@ -1127,36 +1076,6 @@ async fn monitor_agent_routes(state: Arc<RuntimeState>) {
                             sessions.recover_missing_routes()).await;
                     });
                 }
-                // A worker that exited on its own becomes a truthful stored
-                // session; a nonzero exit is reported as a crash. The code is logged because it
-                // is the only account of why that reaches this log: a takeover whose vendor
-                // refused to resume used to leave nothing here at all.
-                for (session_id, exit) in state.managed_workers.reap() {
-                    if exit.crashed() {
-                        tracing::warn!(
-                            session = %session_id,
-                            code = ?exit.code,
-                            cause = exit.cause(),
-                            "managed worker exited unexpectedly"
-                        );
-                    } else {
-                        tracing::info!(session = %session_id, "managed worker exited");
-                    }
-                    state.managed_sessions.record_worker_exit(&session_id, exit);
-                }
-                // ADR 004 §5: exactly one owner per conversation. A terminal that resumed a
-                // conversation Ciao is running is the second one, and the person is sitting at
-                // it — so Ciao is the side that yields. Withdrawing here rather than at the
-                // next command is the point: both processes append to one transcript, so every
-                // turn taken while forked is damage already done.
-                for session_id in state.managed_sessions.foreign_owned_live_sessions().await {
-                    state.managed_workers.stop(&session_id).await;
-                    // Recorded here rather than left to the next reap: the record has to
-                    // reach `stored` before it can be marked, and a reap arriving first
-                    // would settle it as an ordinary stop and lose the reason.
-                    state.managed_sessions.record_worker_exit(&session_id, crate::managed_worker::WorkerExit::CLEAN);
-                    state.managed_sessions.mark_externally_owned(&session_id);
-                }
                 refresh_live_activities(&state);
             }
             changed = shutdown.changed() => {
@@ -1172,7 +1091,7 @@ async fn monitor_agent_routes(state: Arc<RuntimeState>) {
     while provider_recovery.join_next().await.is_some() {}
 }
 
-/// Snapshots both session owners and projects Spec 018's bounded facts, so notification delivery
+/// Snapshots the session list and projects Spec 018's bounded facts, so notification delivery
 /// receives one owned value rather than the owners themselves.
 ///
 /// Composition belongs here because this is the layer that already holds both. `list()` and
@@ -1188,7 +1107,6 @@ fn refresh_live_activities(state: &RuntimeState) {
     }
     let overview = LiveActivityOverview::project(
         state.agent_sessions.list().sessions,
-        state.managed_sessions.summaries(),
         &state.agent_sessions.ended_session_ids(),
     );
     state.notifier.refresh_live_activities(
@@ -1241,12 +1159,8 @@ async fn terminal_slash_commands(
         );
         return Vec::new();
     };
-    let commands = crate::slash_commands::commands_for(
-        &state.managed_sdk_prefix,
-        &state.managed_worker_entrypoint,
-        std::path::Path::new(&cwd),
-    )
-    .await;
+    let commands =
+        crate::slash_commands::commands_for(&state.paths, std::path::Path::new(&cwd)).await;
     tracing::info!(
         provider = provider.wire(),
         count = commands.len(),
@@ -1254,44 +1168,6 @@ async fn terminal_slash_commands(
         "slash commands: answered"
     );
     commands
-}
-
-/// Verifies the pinned managed pair once, off the path of anything a user is waiting on.
-///
-/// `ManagedRuntime::resolve` hashes a ~257 MB binary and memoizes the verdict against the
-/// file's identity for the life of the process. Whoever asks first pays it, and until now that
-/// was always someone waiting: the first managed session start of a daemon's life, or
-/// `ciao status`. Doing it here means the verdict is already cached before a phone can ask for
-/// a slash-command list or a managed session, and a replaced binary still re-verifies because
-/// the memo is keyed on its identity.
-///
-/// Budget for far worse than the idle number. Measured 14.1 s on an unloaded Mac and **150 s**
-/// on the same Mac while a `cargo build --release` and an `xcodebuild` were running
-/// (2026-08-20) — this is disk-bound and loses badly to whatever else is compiling. Callers
-/// must treat a first answer as possibly minutes away rather than seconds; the phone's
-/// slash-command fetch does, and retries instead of caching the timeout.
-///
-/// Silent by design. A machine without the runtime installed has nothing to warm, and this must
-/// never be the thing that reports that.
-async fn warm_managed_runtime(paths: CiaoPaths) {
-    if !paths.managed_worker_entrypoint.is_file() {
-        return;
-    }
-    // Blocking and long: hashing on a worker thread keeps it off the runtime's async threads,
-    // where 14 s of CPU would stall the connections being accepted alongside it.
-    let _ = tokio::task::spawn_blocking(move || {
-        let began = std::time::Instant::now();
-        let outcome = crate::managed_worker::ManagedRuntime::resolve(
-            &paths.managed_sdk_prefix,
-            &paths.managed_worker_entrypoint,
-        );
-        tracing::debug!(
-            ms = began.elapsed().as_millis() as u64,
-            verified = outcome.is_ok(),
-            "managed runtime digest warmed"
-        );
-    })
-    .await;
 }
 
 /// Periodic Spec 007 §3.6 upload cleanup, shaped like `monitor_agent_routes`: TTL for
@@ -1418,24 +1294,11 @@ async fn handle_agent_bridge(stream: UnixStream, state: Arc<RuntimeState>) -> Re
     crate::agent_bridge::handle_agent_bridge(
         stream,
         state.agent_sessions.clone(),
-        state.managed_workers.clone(),
-        state.managed_sessions.clone(),
         state.codex_adoptions.clone(),
         state.notifier.clone(),
         state.shutdown.subscribe(),
     )
     .await
-}
-
-fn lifecycle_result(
-    outcome: crate::agent_protocol::LifecycleOutcome,
-) -> Result<Value, (&'static str, String)> {
-    Ok(serde_json::json!({
-        "state": outcome.state,
-        "session_id": outcome.session_id,
-        "process_generation": outcome.process_generation,
-        "reason_code": outcome.reason_code,
-    }))
 }
 
 async fn read_ipc_request_line(
@@ -1506,177 +1369,6 @@ async fn process_ipc_operation(
                 "Peer operation refused; inspect the safe category and local grants.".into(),
             )
         }),
-        IpcOperation::AgentSessions => {
-            let rows: Vec<_> = state
-                .managed_sessions
-                .summaries()
-                .into_iter()
-                .map(|summary| {
-                    serde_json::json!({
-                        "session_id": summary.session_id,
-                        "presence": summary.presence,
-                        "stored_reason": summary.stored_reason,
-                        "workspace_label": summary.workspace_label,
-                        "process_generation": summary.process_generation,
-                        "updated_at": summary.updated_at,
-                        "topology": "managed",
-                    })
-                })
-                .collect();
-            // Attached sessions are listed alongside so `ciao agent promote` has something
-            // to name. They are the operator's own terminals, not Ciao-owned workers, so
-            // they carry no generation of ours and no stored reason.
-            let mut rows = rows;
-            rows.extend(state.agent_sessions.list().sessions.into_iter().filter_map(
-                |descriptor| {
-                    (descriptor.topology == "attached").then(|| {
-                        serde_json::json!({
-                            "session_id": descriptor.session_id,
-                            "presence": descriptor.presence,
-                            "stored_reason": Option::<String>::None,
-                            "workspace_label": descriptor.workspace_display,
-                            "process_generation": descriptor.process_generation,
-                            "updated_at": descriptor.updated_at,
-                            "topology": "attached",
-                        })
-                    })
-                },
-            ));
-            Ok(Value::Array(rows))
-        }
-        IpcOperation::AgentStart { path } => {
-            let command_id = format!("{:032x}", rand::random::<u128>());
-            let outcome = state
-                .managed_sessions
-                .managed_start_at_path(std::path::Path::new(&path), &command_id)
-                .await;
-            lifecycle_result(outcome)
-        }
-        IpcOperation::AgentStop {
-            session_id,
-            expected_generation,
-        } => {
-            let command_id = format!("{:032x}", rand::random::<u128>());
-            let outcome = state
-                .managed_sessions
-                .managed_stop(&session_id, expected_generation, &command_id)
-                .await;
-            lifecycle_result(outcome)
-        }
-        IpcOperation::AgentResume { session_id } => {
-            let command_id = format!("{:032x}", rand::random::<u128>());
-            let outcome = state
-                .managed_sessions
-                .managed_resume(&session_id, &command_id)
-                .await;
-            lifecycle_result(outcome)
-        }
-        IpcOperation::AgentPromote { session_id } => {
-            // The attached supervisor owns the refusals that depend on the terminal:
-            // whether the session exists, is Claude, ever prompted, and above all whether
-            // its TUI is still running. Only then is a worker considered.
-            let target = match state.agent_sessions.promotion_target(&session_id) {
-                Ok(target) => target,
-                Err(reason) => {
-                    return lifecycle_result(crate::agent_protocol::LifecycleOutcome {
-                        resume_command: None,
-                        v: crate::agent_protocol::AGENT_PROTOCOL_VERSION,
-                        command_id: format!("{:032x}", rand::random::<u128>()),
-                        state: "refused".into(),
-                        session_id: None,
-                        process_generation: None,
-                        reason_code: Some(reason.to_owned()),
-                        deduplicated: None,
-                    });
-                }
-            };
-            let command_id = format!("{:032x}", rand::random::<u128>());
-            // Taking over means the terminal lets go, and that is not reversible -- so every
-            // refusal that can be decided without destroying anything is decided here, before
-            // the exit request rather than inside `managed_promote` after it. Reaching a
-            // `record_limit` or `already_live` from in there used to cost the owner a live
-            // conversation for a promotion that never happened.
-            if let Some(reason) = state.managed_sessions.promotion_preflight(&target).await {
-                return lifecycle_result(crate::agent_protocol::LifecycleOutcome {
-                    resume_command: None,
-                    v: crate::agent_protocol::AGENT_PROTOCOL_VERSION,
-                    command_id,
-                    state: "refused".into(),
-                    session_id: None,
-                    process_generation: None,
-                    reason_code: Some(reason.to_owned()),
-                    deduplicated: None,
-                });
-            }
-            // Read the transcript while the session it belongs to still exists. Closing the
-            // terminal ends the observation, and the promoted session is a different session ID
-            // with an empty timeline -- so without this the owner adopts a conversation and
-            // watches its history vanish at the same moment.
-            let inherited = state.agent_sessions.timeline_for_handover(&session_id);
-            // What remains after the preflight is the launch, which can only be attempted once
-            // there is somewhere to launch into.
-            if !crate::process::request_exit(target.process_id).await {
-                return lifecycle_result(crate::agent_protocol::LifecycleOutcome {
-                    resume_command: None,
-                    v: crate::agent_protocol::AGENT_PROTOCOL_VERSION,
-                    command_id,
-                    state: "refused".into(),
-                    session_id: None,
-                    process_generation: None,
-                    reason_code: Some("terminal_owner_live".into()),
-                    deduplicated: None,
-                });
-            }
-            let sessions = state.agent_sessions.clone();
-            let inherited = std::sync::Mutex::new(Some(inherited));
-            let carried_for = std::sync::Mutex::new(None::<String>);
-            let outcome = state
-                .managed_sessions
-                .managed_promote(&target, &command_id, &|promoted: &str| {
-                    if let Some(history) = inherited.lock().ok().and_then(|mut h| h.take()) {
-                        sessions.carry_history_into(promoted, history);
-                        if let Ok(mut slot) = carried_for.lock() {
-                            *slot = Some(promoted.to_owned());
-                        }
-                    }
-                })
-                .await;
-            if outcome.state != "accepted"
-                && let Some(promoted) = carried_for.lock().ok().and_then(|mut slot| slot.take())
-            {
-                state.agent_sessions.discard_carried_history(&promoted);
-            }
-            lifecycle_result(outcome)
-        }
-        IpcOperation::AgentRelease { session_id } => {
-            let command_id = format!("{:032x}", rand::random::<u128>());
-            let (outcome, handback) = state
-                .managed_sessions
-                .managed_release(&session_id, &command_id)
-                .await;
-            // Same-user local socket only: the vendor session ID goes to the
-            // host CLI so it can print the resume command, never to a device.
-            let mut result = lifecycle_result(outcome)?;
-            if let Some(object) = result.as_object_mut() {
-                object.insert(
-                    "vendor_session_id".into(),
-                    serde_json::json!(handback.as_ref().map(|h| h.vendor_session_id.clone())),
-                );
-                object.insert(
-                    "handback_session".into(),
-                    serde_json::json!(handback.and_then(|h| h.route_session)),
-                );
-            }
-            Ok(result)
-        }
-        IpcOperation::AgentForget { session_id } => {
-            let command_id = format!("{:032x}", rand::random::<u128>());
-            lifecycle_result(
-                state
-                    .managed_sessions
-                    .managed_forget(&session_id, &command_id),
-            )
-        }
         IpcOperation::Unpair { endpoint_id } => {
             let _effects = state.peers.effects.lock().await;
             peer::revoke_issuer(state, &endpoint_id)
@@ -3181,14 +2873,8 @@ async fn handle_download_stream(
         None => None,
     };
     // Spec 008: a diff opened from the Agents tab names its session instead of relying on a
-    // terminal lease. Attached rows carry the path through registration; managed rows
-    // deliberately do not, so the managed record is the second half of the same question.
-    let agent_workspace = |session_id: &str| {
-        state
-            .agent_sessions
-            .workspace_path(session_id)
-            .or_else(|| state.managed_sessions.workspace_path(session_id))
-    };
+    // terminal lease. Attached rows carry the path through registration.
+    let agent_workspace = |session_id: &str| state.agent_sessions.workspace_path(session_id);
     match crate::downloads::run_download_stream(
         recv,
         send,
@@ -3247,22 +2933,22 @@ async fn handle_agent_stream(
     };
     if let Err(error) = open.validate() {
         // Name the operation: a handshake is rejected for the shape its operation declares,
-        // so the operation is the whole answer. An op the table has no row for is refused
-        // here as malformed, which is indistinguishable from a genuinely malformed frame
-        // unless it says which one it was.
+        // so the operation is the whole answer. An op the table has no row for (an older
+        // app asking for one Spec 033 retired) is answered `unsupported_operation`.
         tracing::warn!(
             operation = %open.operation,
             "agent stream handshake rejected before dispatch"
         );
         send_agent_error(
             send,
-            if matches!(
-                error,
-                crate::agent_protocol::AgentProtocolError::UnsupportedVersion
-            ) {
-                "unsupported_version"
-            } else {
-                "malformed_handshake"
+            match error {
+                crate::agent_protocol::AgentProtocolError::UnsupportedVersion => {
+                    "unsupported_version"
+                }
+                crate::agent_protocol::AgentProtocolError::UnsupportedOperation => {
+                    "unsupported_operation"
+                }
+                _ => "malformed_handshake",
             },
         )
         .await;
@@ -3437,55 +3123,7 @@ async fn serve_agent_operation(
         "agent.sessions.list" => {
             require_finished_agent_request(recv).await?;
             let list_began = Instant::now();
-            // Managed sessions are withheld from peers that did not advertise the
-            // managed capability; old apps never decode a managed descriptor.
-            let list = if open
-                .capabilities
-                .iter()
-                .any(|capability| capability == CAPABILITY_AGENT_SESSION_MANAGED_V1)
-            {
-                // An attached row whose conversation Ciao is already running must stop
-                // offering a takeover: the host refuses it `already_live`, and the row the
-                // user actually wants is the managed one sitting beside it.
-                let list = state
-                    .agent_sessions
-                    .list_with_managed_owners(&state.managed_sessions.live_vendor_owners());
-                let mut descriptors = list.sessions;
-                // Released terminals belong to the user once handed back, so which of them
-                // still exist is only knowable at list time, never from the record.
-                let live_terminals = crate::workspace::existing_tmux_sessions(
-                    &state.workspace,
-                    &state.managed_sessions.handback_session_names(),
-                )
-                .await;
-                descriptors.extend(state.managed_sessions.stored_descriptors(&live_terminals));
-                bounded_session_list(descriptors, list.omitted_sessions)
-            } else {
-                state.agent_sessions.list()
-            };
-            // Unheld Codex conversations join as ordinary attached rows (Spec 013 §8): every
-            // peer may render them; only the pick-up verb is capability-gated. A conversation
-            // already spoken for — by a live attached session or a current adoption — is
-            // withheld, because its live row is the one the person wants.
-            let list = {
-                let mut descriptors = list.sessions;
-                let known: std::collections::HashSet<String> = descriptors
-                    .iter()
-                    .map(|descriptor| descriptor.session_id.clone())
-                    .collect();
-                for row in state.codex_adoptions.unheld_threads().await {
-                    // One conversation, one row: any session speaking for this thread — a
-                    // live tail or an ended record — is the row that carries the pick-up
-                    // verb, so a twin unheld row never appears beside it.
-                    if known.contains(&row.session_id)
-                        || state.agent_sessions.has_upstream(&row.thread_id)
-                    {
-                        continue;
-                    }
-                    descriptors.push(crate::codex_adopted::unheld_descriptor(&row));
-                }
-                bounded_session_list(descriptors, list.omitted_sessions)
-            };
+            let list = state.agent_sessions.list();
             tracing::debug!(
                 remote = %short_endpoint_id(remote_id),
                 ms = list_began.elapsed().as_millis() as u64,
@@ -3502,282 +3140,15 @@ async fn serve_agent_operation(
             .await?;
             finish_agent_send(send).await;
         }
-        "agent.workspaces.list" => {
-            require_finished_agent_request(recv).await?;
-            let workspaces = state.managed_sessions.workspaces().await;
-            write_agent_frame(
-                send,
-                &AgentServerFrame::WorkspaceList {
-                    v: AGENT_PROTOCOL_VERSION,
-                    workspaces: workspaces.workspaces,
-                    omitted_workspaces: workspaces.omitted_workspaces,
-                    scan_incomplete: workspaces.scan_incomplete,
-                },
-            )
-            .await?;
-            finish_agent_send(send).await;
-        }
-        "agent.managed.start"
-        | "agent.managed.stop"
-        | "agent.managed.resume"
-        | "agent.managed.promote"
-        | "agent.managed.release"
-        | "agent.managed.forget"
-        | "agent.adopted.pickup" => {
-            require_finished_agent_request(recv).await?;
-            // Lifecycle mutations recheck authorization immediately before acting.
-            if !state.paired_devices.lock().contains(remote_id) {
-                send_agent_error(send, "authorization_denied").await;
-                return Ok(());
-            }
-            let (Some(command_id),) = (open.lifecycle_command_id.as_deref(),) else {
-                send_agent_error(send, "malformed_handshake").await;
-                return Ok(());
-            };
-            let outcome = match open.operation.as_str() {
-                "agent.adopted.pickup" => {
-                    let Some(session_id) = open.session_id.as_deref() else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    adopted_pickup(&state, session_id, command_id).await
-                }
-                "agent.managed.start" => {
-                    let Some(workspace_id) = open.workspace_id.as_deref() else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    state
-                        .managed_sessions
-                        .managed_start(workspace_id, command_id)
-                        .await
-                }
-                "agent.managed.promote" => {
-                    let Some(session_id) = open.session_id.as_deref() else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    // Read the transcript before anything can end the session it belongs to.
-                    // The promoted session is a new ID with an empty timeline, so this is the
-                    // only moment the history Ciao already holds can be carried across.
-                    let inherited = state.agent_sessions.timeline_for_handover(session_id);
-                    let sessions = state.agent_sessions.clone();
-                    let inherited = std::sync::Mutex::new(Some(inherited));
-                    // Every refusal that depends on the terminal is resolved here, before a
-                    // worker is considered, and is reported as an outcome rather than a
-                    // stream error so the phone can explain it.
-                    let refused = |reason: &str| crate::agent_protocol::LifecycleOutcome {
-                        resume_command: None,
-                        v: AGENT_PROTOCOL_VERSION,
-                        command_id: command_id.to_owned(),
-                        state: "refused".into(),
-                        session_id: None,
-                        process_generation: None,
-                        reason_code: Some(reason.to_owned()),
-                        deduplicated: None,
-                    };
-                    match state.agent_sessions.promotion_target(session_id) {
-                        Ok(target) => {
-                            // Decided before the terminal is asked to exit, not inside
-                            // `managed_promote` after it: ending the terminal is not reversible,
-                            // so a refusal that was knowable all along must not cost the owner a
-                            // live conversation on its way to being reported.
-                            if let Some(reason) =
-                                state.managed_sessions.promotion_preflight(&target).await
-                            {
-                                refused(reason)
-                            // Taking over means the terminal lets go. A terminal that will not
-                            // exit refuses the takeover rather than becoming a second writer.
-                            } else if !crate::process::request_exit(target.process_id).await {
-                                refused("terminal_owner_live")
-                            } else {
-                                let carried_for = std::sync::Mutex::new(None::<String>);
-                                let outcome = state
-                                    .managed_sessions
-                                    .managed_promote(&target, command_id, &|promoted: &str| {
-                                        if let Some(history) =
-                                            inherited.lock().ok().and_then(|mut h| h.take())
-                                        {
-                                            sessions.carry_history_into(promoted, history);
-                                            if let Ok(mut slot) = carried_for.lock() {
-                                                *slot = Some(promoted.to_owned());
-                                            }
-                                        }
-                                    })
-                                    .await;
-                                if outcome.state != "accepted"
-                                    && let Some(promoted) =
-                                        carried_for.lock().ok().and_then(|mut slot| slot.take())
-                                {
-                                    state.agent_sessions.discard_carried_history(&promoted);
-                                }
-                                outcome
-                            }
-                        }
-                        Err(reason) => refused(reason),
-                    }
-                }
-                "agent.managed.release" => {
-                    let Some(session_id) = open.session_id.as_deref() else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    // One verb, both topologies. A managed Claude and an adopted Codex differ in
-                    // what Ciao has to let go of — a worker process versus a held rollout — but
-                    // not in what the person is asking for, which is to continue the
-                    // conversation somewhere Ciao does not run it. Routing Codex through its own
-                    // command would have been a second name for one intention.
-                    if let Some(thread_id) =
-                        state.codex_adoptions.held_thread_for_session(session_id)
-                    {
-                        // Dropping the hold is what makes `codex resume` safe: Codex refuses
-                        // nothing on contention (Spec 013 §5), so a command handed over while
-                        // Ciao still held the thread would invite a second writer rather than
-                        // a handover. Release first, then the command.
-                        state.codex_adoptions.request_release(
-                            &thread_id,
-                            crate::codex_adopted::ReleaseReason::ResumeInTerminal,
-                        );
-                        crate::agent_protocol::LifecycleOutcome {
-                            v: AGENT_PROTOCOL_VERSION,
-                            command_id: command_id.to_owned(),
-                            state: "accepted".into(),
-                            session_id: Some(session_id.to_owned()),
-                            process_generation: None,
-                            reason_code: None,
-                            deduplicated: None,
-                            resume_command: crate::codex_adopted::codex_resume_command(&thread_id),
-                        }
-                    } else {
-                        // The command travels with the outcome. Reading it off the refreshed
-                        // descriptor instead meant the phone had to survive one more round trip
-                        // through a connection the release had just disturbed — and it did not,
-                        // so the one action whose point is handing over the command handed over
-                        // an error. The descriptor still carries it too, for every later look.
-                        let (mut outcome, handback) = state
-                            .managed_sessions
-                            .managed_release(session_id, command_id)
-                            .await;
-                        if outcome.state == "accepted" {
-                            outcome.resume_command = handback.and_then(|handback| {
-                                crate::managed_session::claude_resume_command(
-                                    &handback.vendor_session_id,
-                                )
-                            });
-                        }
-                        outcome
-                    }
-                }
-                "agent.managed.forget" => {
-                    let Some(session_id) = open.session_id.as_deref() else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    // Drops Ciao's record only. The conversation stays in Claude's own store,
-                    // which is why this is offered for a stopped session and refused for a live
-                    // one: forgetting a running worker would strand the process, not the record.
-                    state
-                        .managed_sessions
-                        .managed_forget(session_id, command_id)
-                }
-                "agent.managed.stop" => {
-                    let (Some(session_id), Some(generation)) =
-                        (open.session_id.as_deref(), open.expected_generation)
-                    else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    state
-                        .managed_sessions
-                        .managed_stop(session_id, generation, command_id)
-                        .await
-                }
-                _ => {
-                    let Some(session_id) = open.session_id.as_deref() else {
-                        send_agent_error(send, "malformed_handshake").await;
-                        return Ok(());
-                    };
-                    state
-                        .managed_sessions
-                        .managed_resume(session_id, command_id)
-                        .await
-                }
-            };
-            // Categorical only — operation, verdict, reason. A lifecycle mutation that a
-            // phone asked for used to leave no host-side trace at all, so a refusal and a
-            // request that never arrived were indistinguishable from the Mac.
-            tracing::info!(
-                operation = %open.operation,
-                state = %outcome.state,
-                reason = outcome.reason_code.as_deref().unwrap_or("-"),
-                "agent lifecycle request answered"
-            );
-            // The outcome is validated before it travels: the app validates on arrival, so a
-            // non-compliant frame does not degrade gracefully there — it reads as the host
-            // never answering. Better a generic, *valid* refusal and a loud log here.
-            let outcome = if outcome.validate().is_ok() {
-                outcome
-            } else {
-                tracing::error!(
-                    operation = %open.operation,
-                    "lifecycle outcome failed canonical validation; sending a generic refusal"
-                );
-                crate::agent_protocol::LifecycleOutcome {
-                    resume_command: None,
-                    v: AGENT_PROTOCOL_VERSION,
-                    command_id: outcome.command_id.clone(),
-                    state: "refused".into(),
-                    session_id: None,
-                    process_generation: None,
-                    reason_code: Some("host_error".into()),
-                    deduplicated: None,
-                }
-            };
-            write_agent_frame(
-                send,
-                &AgentServerFrame::LifecycleOutcome {
-                    v: AGENT_PROTOCOL_VERSION,
-                    outcome,
-                },
-            )
-            .await?;
-            finish_agent_send(send).await;
-        }
         "agent.session.snapshot" => {
             require_finished_agent_request(recv).await?;
             let Some(session_id) = open.session_id else {
                 send_agent_error(send, "malformed_handshake").await;
                 return Ok(());
             };
-            // A stopped worker leaves no entry in the live supervisor, but its record is still
-            // the one the list is built from -- so refusing here left the phone on a Retry that
-            // could only fail again, with no way to reach the Resume the snapshot unlocks.
-            let snapshot = match state.agent_sessions.snapshot(&session_id) {
-                Some(snapshot) => snapshot,
-                None => {
-                    let live_terminals = crate::workspace::existing_tmux_sessions(
-                        &state.workspace,
-                        &state.managed_sessions.handback_session_names(),
-                    )
-                    .await;
-                    match state
-                        .managed_sessions
-                        .stored_snapshot(&session_id, &live_terminals)
-                    {
-                        Some(snapshot) => snapshot,
-                        // The third identity a session ID can have: an unheld Codex
-                        // conversation from discovery, opened read-only through one
-                        // thread/read (Spec 013 §7). No adoption implied; the pick-up slot
-                        // is the way in.
-                        None => match codex_unheld_snapshot(&state, &session_id).await {
-                            Some(snapshot) => snapshot,
-                            None => {
-                                send_agent_error(send, "session_unavailable").await;
-                                return Ok(());
-                            }
-                        },
-                    }
-                }
+            let Some(snapshot) = state.agent_sessions.snapshot(&session_id) else {
+                send_agent_error(send, "session_unavailable").await;
+                return Ok(());
             };
             write_agent_frame(
                 send,
@@ -3842,24 +3213,18 @@ async fn serve_agent_operation(
             .await?;
             finish_agent_send(send).await;
         }
-        // The whole body behind a `body_available` head. A session that is not live may still be
-        // an unheld Codex conversation, whose body is read again from the vendor rather than
-        // held; anything else, or an entry this host no longer has, is refused categorically and
-        // the phone keeps the head it already shows.
+        // The whole body behind a `body_available` head. An entry this host no longer has is
+        // refused categorically and the phone keeps the head it already shows.
         "agent.timeline.entry" => {
             require_finished_agent_request(recv).await?;
             let (Some(session_id), Some(entry_id)) = (open.session_id, open.entry_id) else {
                 send_agent_error(send, "malformed_handshake").await;
                 return Ok(());
             };
-            let frames = match state
+            let Some(frames) = state
                 .agent_sessions
                 .entry_body_frames(&session_id, &entry_id)
-            {
-                Some(frames) => Some(frames),
-                None => codex_unheld_entry_body(&state, &session_id, &entry_id).await,
-            };
-            let Some(frames) = frames else {
+            else {
                 send_agent_error(send, "entry_unavailable").await;
                 return Ok(());
             };
@@ -3907,56 +3272,13 @@ async fn serve_agent_operation(
                 send_agent_error(send, "malformed_handshake").await;
                 return Ok(());
             };
-            // A stopped worker leaves no entry in the live supervisor, but its record is still
-            // the one the list is built from -- so refusing here left the phone on a Retry that
-            // could only fail again, with no way to reach the Resume the snapshot unlocks.
-            //
             // A live session's snapshot and receiver are taken together: apart, a delta landing
             // between them reached neither and the phone sat a revision behind.
-            let _phone_hold = state.codex_adoptions.phone_conversation_hold(&session_id);
-            let (live_snapshot, live_updates) = state
-                .agent_sessions
-                .subscribe_from_snapshot(&session_id)
-                .unzip();
-            let snapshot = match live_snapshot {
-                Some(snapshot) => snapshot,
-                None => {
-                    let live_terminals = crate::workspace::existing_tmux_sessions(
-                        &state.workspace,
-                        &state.managed_sessions.handback_session_names(),
-                    )
-                    .await;
-                    match state
-                        .managed_sessions
-                        .stored_snapshot(&session_id, &live_terminals)
-                    {
-                        Some(snapshot) => snapshot,
-                        // The third identity a session ID can have: an unheld Codex
-                        // conversation from discovery, opened read-only through one
-                        // thread/read (Spec 013 §7). No adoption implied; the pick-up slot
-                        // is the way in.
-                        None => match codex_unheld_snapshot(&state, &session_id).await {
-                            Some(snapshot) => snapshot,
-                            None => {
-                                send_agent_error(send, "session_unavailable").await;
-                                return Ok(());
-                            }
-                        },
-                    }
-                }
-            };
-            // Held for the life of the subscription so the receiver below never reports
-            // `Closed`. A stored session has nothing to stream, and the stream staying open is
-            // what lets the phone rest on the snapshot and offer Resume instead of falling
-            // through to a stale state.
-            let _idle_updates;
-            let mut updates = match live_updates {
-                Some(updates) => updates,
-                None => {
-                    let (sender, receiver) = tokio::sync::broadcast::channel(1);
-                    _idle_updates = sender;
-                    receiver
-                }
+            let Some((snapshot, mut updates)) =
+                state.agent_sessions.subscribe_from_snapshot(&session_id)
+            else {
+                send_agent_error(send, "session_unavailable").await;
+                return Ok(());
             };
             write_agent_frame(
                 send,
@@ -4040,183 +3362,6 @@ async fn serve_agent_operation(
         _ => send_agent_error(send, "unsupported_operation").await,
     }
     Ok(())
-}
-
-/// The read-only open of an unheld Codex conversation: descriptor facts plus one bounded
-/// `thread/read`. A machine without binary evidence still opens — empty timeline, pick-up
-/// slot intact — because the slot, not the history, is what the screen exists for.
-async fn codex_unheld_snapshot(
-    state: &Arc<RuntimeState>,
-    session_id: &str,
-) -> Option<crate::agent_protocol::AgentSessionSnapshot> {
-    let row = state
-        .codex_adoptions
-        .unheld_thread_for_session(session_id)
-        .await?;
-    let entries = match state.codex_adoptions.recorded_binary() {
-        Some(binary) => crate::codex_history::read_thread_once(&binary, &row.thread_id).await,
-        None => Vec::new(),
-    };
-    // Built outside the supervisor, so it is sized here: heads for long messages (their bodies
-    // are read again on request, below) and the oldest entries dropped until the frame fits.
-    Some(crate::codex_adopted::unheld_snapshot_for_wire(
-        &row, entries,
-    ))
-}
-
-/// The body behind a head in an unheld Codex conversation. Nobody holds the thread, so there is
-/// nothing retained to serve; it is read once more through the vendor, as the open itself was,
-/// and the entry is found by the identity the open gave it.
-async fn codex_unheld_entry_body(
-    state: &Arc<RuntimeState>,
-    session_id: &str,
-    entry_id: &str,
-) -> Option<Vec<AgentServerFrame>> {
-    let row = state
-        .codex_adoptions
-        .unheld_thread_for_session(session_id)
-        .await?;
-    let binary = state.codex_adoptions.recorded_binary()?;
-    let snapshot = crate::codex_adopted::unheld_snapshot(
-        &row,
-        crate::codex_history::read_thread_once(&binary, &row.thread_id).await,
-    );
-    let entry = snapshot
-        .timeline_window
-        .entries
-        .into_iter()
-        .find(|entry| entry.entry_id == entry_id)?;
-    let crate::agent_protocol::TimelineBody::Text { text } = entry.body else {
-        return None;
-    };
-    Some(crate::agent_protocol::entry_body_frames(
-        session_id,
-        snapshot.snapshot_epoch,
-        snapshot.process_generation,
-        entry_id,
-        entry.entry_revision,
-        entry.truncation,
-        &text,
-    ))
-}
-
-/// Picks up an unheld Codex conversation (Spec 013 §7): the tapped row resolves back to its
-/// thread, the binary comes from persisted registration evidence, and every refusal is a
-/// categorical token the phone can render.
-async fn adopted_pickup(
-    state: &Arc<RuntimeState>,
-    session_id: &str,
-    command_id: &str,
-) -> crate::agent_protocol::LifecycleOutcome {
-    // Refusals carry the reason and nothing else: the canonical rule — pinned by both
-    // validators — is that a refused outcome names no session, and the phone already knows
-    // what it tapped. The first phone run shipped a session_id here and every truthful
-    // refusal rendered as a timeout, because the app's validator rightly threw it away.
-    let refused = |reason: &str| crate::agent_protocol::LifecycleOutcome {
-        resume_command: None,
-        v: AGENT_PROTOCOL_VERSION,
-        command_id: command_id.to_owned(),
-        state: "refused".into(),
-        session_id: None,
-        process_generation: None,
-        reason_code: Some(reason.into()),
-        deduplicated: None,
-    };
-    if let Some(reason) = state.agent_sessions.adoption_refusal(session_id) {
-        return refused(reason);
-    }
-    // An adoption already holding this conversation answers accepted rather than refusing:
-    // the row and the session share one identity, so the phone simply opens it.
-    if state
-        .codex_adoptions
-        .thread_for_session(session_id)
-        .is_some()
-    {
-        return crate::agent_protocol::LifecycleOutcome {
-            resume_command: None,
-            v: AGENT_PROTOCOL_VERSION,
-            command_id: command_id.to_owned(),
-            state: "accepted".into(),
-            session_id: Some(session_id.to_owned()),
-            process_generation: None,
-            reason_code: None,
-            deduplicated: Some(true),
-        };
-    }
-    // The tapped row is either a discovery row (its ID is the conversation's stable identity)
-    // or an attached session row — live tail or ended record — that resolves to its thread.
-    // Resolve aliases before checking thread ownership. A cached discovery row has a
-    // different Ciao identity from an attached row for the same vendor conversation.
-    let row = match state
-        .codex_adoptions
-        .unheld_thread_for_session(session_id)
-        .await
-    {
-        Some(row) => row,
-        None => {
-            let Some(thread) = state.agent_sessions.codex_thread_for_session(session_id) else {
-                return refused("unknown_session");
-            };
-            if let Some(adopted) = state.codex_adoptions.session_for(&thread) {
-                // Already picked up under its stable identity; the phone opens that session.
-                return crate::agent_protocol::LifecycleOutcome {
-                    resume_command: None,
-                    v: AGENT_PROTOCOL_VERSION,
-                    command_id: command_id.to_owned(),
-                    state: "accepted".into(),
-                    session_id: Some(adopted),
-                    process_generation: None,
-                    reason_code: None,
-                    deduplicated: Some(true),
-                };
-            }
-            let Some(row) = state.codex_adoptions.unheld_row_by_thread(&thread).await else {
-                return refused("unknown_session");
-            };
-            row
-        }
-    };
-    if let Some(reason) = state.agent_sessions.thread_adoption_refusal(&row.thread_id) {
-        return refused(reason);
-    }
-    let Some(binary) = state.codex_adoptions.recorded_binary() else {
-        return refused("codex_unavailable");
-    };
-    let params = crate::codex_adopted::AdoptParams {
-        binary,
-        thread_id: row.thread_id.clone(),
-        rollout: row.rollout.clone(),
-        workspace_display: crate::codex_adopted::unheld_descriptor(&row).workspace_display,
-        workspace_path: row.cwd.clone(),
-        adapter_version: row.cli_version.clone(),
-    };
-    match crate::codex_adopted::adopt(
-        state.agent_sessions.clone(),
-        state.codex_adoptions.clone(),
-        state.notifier.clone(),
-        params,
-    )
-    .await
-    {
-        Ok(adopted_session) => crate::agent_protocol::LifecycleOutcome {
-            resume_command: None,
-            v: AGENT_PROTOCOL_VERSION,
-            command_id: command_id.to_owned(),
-            state: "accepted".into(),
-            session_id: Some(adopted_session),
-            process_generation: None,
-            reason_code: None,
-            deduplicated: None,
-        },
-        Err(refusal) => {
-            tracing::info!(
-                target: "codex_adopted",
-                reason = refusal.reason_code(),
-                "pick-up refused"
-            );
-            refused(refusal.reason_code())
-        }
-    }
 }
 
 async fn require_finished_agent_request(recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
@@ -5532,34 +4677,6 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    /// Ending the owner's terminal is not reversible, so every takeover path — the phone's
-    /// `agent.managed.promote` and the CLI's `ciao agent promote` — asks the preflight between
-    /// finding the target and asking the terminal to exit. That is where a Code Mode
-    /// conversation, which Claude will not resume outside its terminal, is refused. A source
-    /// count rather than a behaviour test: a new path that skipped the preflight would pass any
-    /// behaviour test written for the old ones. The needles are split so this test is not one.
-    #[test]
-    fn every_takeover_asks_the_preflight_before_ending_the_terminal() {
-        let source = include_str!("daemon.rs");
-        let exit = concat!("request_exit(", "target.process_id)");
-        let preflight = concat!("promotion_preflight(", "&target)");
-        let target = concat!("promotion_target(", "");
-        let exits: Vec<usize> = source.match_indices(exit).map(|(at, _)| at).collect();
-        assert_eq!(exits.len(), 2, "one exit per takeover path: phone and CLI");
-        for at in exits {
-            let before = &source[..at];
-            let asked = before
-                .rfind(preflight)
-                .expect("a preflight before every exit");
-            let found = before.rfind(target).expect("a target before every exit");
-            assert!(found < asked, "the preflight follows the target it checks");
-            assert!(
-                !source[asked..at].contains(target),
-                "no other takeover path sits between this preflight and the exit"
-            );
-        }
-    }
-
     /// `bridge_terminal` over a real local connection, with a scripted Orca runtime behind the
     /// real viewer. Assertions are on what the phone reads from the terminal stream.
     mod bridge {
@@ -5948,94 +5065,6 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn shared_terminal_refuses_pickup_before_any_discovery_or_vendor_spawn() {
-        use crate::agent_adapter::AttachedAgentAdapter;
-        let root = tempfile::tempdir().unwrap();
-        let state = test_state(
-            iroh::SecretKey::generate().public(),
-            &root.path().join("paired.json"),
-        );
-        assert!(state.codex_adoptions.recorded_binary().is_none());
-        let thread = "11111111-1111-4111-8111-111111111111";
-        let frame = serde_json::to_vec(&serde_json::json!({
-            "v":1,"type":"register","adapter":"codex",
-            "adapter_version":crate::codex_adapter::PINNED_CODEX_VERSION,
-            "mode":"tui_hook","session_id":thread,"process_nonce":"shared-owner",
-            "process_id":std::process::id(),"workspace_display":"fixture","workspace_path":"/synthetic"
-        })).unwrap();
-        let mut registration = crate::codex_adapter::CodexAttachedAdapter
-            .decode_registration(&frame, Some(std::process::id()))
-            .unwrap();
-        registration.terminal_binding = Some(crate::codex_terminal_status::TerminalBinding {
-            tui_pid: std::process::id(),
-            tui_identity: "fixture-tui".into(),
-            server_pid: std::process::id().saturating_add(1),
-            server_identity: "fixture-backend".into(),
-            generation: 1,
-            thread_id: thread.into(),
-            status_directory: "/synthetic/tui-status".into(),
-        });
-        let registered = state
-            .agent_sessions
-            .register_observer(registration)
-            .await
-            .unwrap();
-        assert_eq!(
-            state
-                .agent_sessions
-                .adoption_refusal(&registered.session_id),
-            Some("terminal_holds_conversation")
-        );
-        let outcome = adopted_pickup(&state, &registered.session_id, "fixture-pickup").await;
-        assert_eq!(outcome.state, "refused");
-        assert_eq!(
-            outcome.reason_code.as_deref(),
-            Some("terminal_holds_conversation")
-        );
-        assert!(outcome.session_id.is_none());
-        assert!(state.codex_adoptions.recorded_binary().is_none());
-        assert!(crate::process::exists(std::process::id()));
-
-        // A previously discovered directory row uses another Ciao ID. The thread guard
-        // must refuse before the binary or rollout-FD preconditions can be consulted.
-        let alias = crate::codex_adopted::codex_conversation_session_id(thread);
-        assert_ne!(alias, registered.session_id);
-        let never_spawn = root.path().join("never-spawn");
-        std::fs::write(&never_spawn, b"not an executable").unwrap();
-        state.codex_adoptions.record_binary_evidence(never_spawn);
-        state
-            .codex_adoptions
-            .cache_unheld_thread_for_test(crate::codex_adopted::UnheldThread {
-                session_id: alias.clone(),
-                thread_id: thread.into(),
-                rollout: None,
-                cwd: None,
-                preview: None,
-                updated_at: 1,
-                cli_version: crate::codex_adapter::PINNED_CODEX_VERSION.into(),
-            })
-            .await;
-        assert!(state.agent_sessions.adoption_refusal(&alias).is_none());
-        assert_eq!(
-            state
-                .codex_adoptions
-                .unheld_thread_for_session(&alias)
-                .await
-                .unwrap()
-                .thread_id,
-            thread
-        );
-        let aliased = adopted_pickup(&state, &alias, "fixture-aliased-pickup").await;
-        assert_eq!(aliased.state, "refused");
-        assert_eq!(
-            aliased.reason_code.as_deref(),
-            Some("terminal_holds_conversation")
-        );
-        assert!(aliased.session_id.is_none());
-        assert!(crate::process::exists(std::process::id()));
-    }
-
     fn test_state_with_workspace(
         host_endpoint_id: EndpointId,
         paired_path: &std::path::Path,
@@ -6050,18 +5079,9 @@ mod tests {
             .with_terminal_binding_probe(Arc::new(
                 crate::codex_terminal_status::CodexTerminalBindingProbe,
             ));
-        let agent_managed = paired_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("agent-managed.json");
-        let managed_sessions = ManagedSessionDirectory::load(
-            &agent_managed,
-            agent_managed
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-            ManagedLauncher::Fake(Box::default()),
-        )
-        .unwrap();
+        let home = paired_path.parent().unwrap();
+        let workspaces =
+            crate::workspace_scan::WorkspaceDirectory::load(home, home.to_owned()).unwrap();
         let paired_devices = Arc::new(Mutex::new(PairedDeviceStore::load(paired_path).unwrap()));
         Arc::new(RuntimeState {
             paths: CiaoPaths::for_home(paired_path.parent().unwrap()),
@@ -6085,13 +5105,8 @@ mod tests {
             shutdown: watch::channel(false).0,
             active: Mutex::new(ActiveConnections::default()),
             workspace,
-            // No pinned pair in a fixture, which is exactly the shape a machine that never ran
-            // `ciao agent install claude` has: the probe resolves nothing and answers empty.
-            managed_sdk_prefix: PathBuf::from("/nonexistent/ciao-fixture-sdk"),
-            managed_worker_entrypoint: PathBuf::from("/nonexistent/ciao-fixture-worker.mjs"),
             agent_sessions,
-            managed_sessions,
-            managed_workers: Arc::new(WorkerTable::default()),
+            workspaces,
             host_info: HostInfoResult {
                 v: HOST_PROTOCOL_VERSION,
                 display_name: "fixture-host".into(),
@@ -7630,9 +6645,6 @@ mod tests {
             session_id: session,
             before_sequence: None,
             page_limit: None,
-            workspace_id: None,
-            lifecycle_command_id: None,
-            expected_generation: None,
             entry_id: None,
         };
 
@@ -7966,141 +6978,6 @@ mod tests {
             panic!("expected live canonical delta");
         };
         assert_eq!(delta.session_id, session_id);
-
-        // Managed lifecycle operations ride the same authorized agent stream; the
-        // fake launcher stands in for the step-6 worker.
-        let workspace_dir = temp.path().join("managed-workspace");
-        std::fs::create_dir_all(&workspace_dir).unwrap();
-        let started = state
-            .managed_sessions
-            .managed_start_at_path(&workspace_dir, "33333333333333333333333333333333")
-            .await;
-        assert_eq!(started.state, "accepted");
-        let managed_id = started.session_id.clone().unwrap();
-        let managed_open = |operation: &str| AgentStreamOpen {
-            capabilities: vec![
-                CAPABILITY_AGENT_SESSION_V1.into(),
-                crate::agent_protocol::CAPABILITY_AGENT_SESSION_MANAGED_V1.into(),
-            ],
-            ..open(operation, None)
-        };
-
-        let (mut workspace_send, mut workspace_recv) = connection.open_bi().await.unwrap();
-        write_stream_preface(&mut workspace_send, StreamKind::Agent)
-            .await
-            .unwrap();
-        write_agent_frame(&mut workspace_send, &managed_open("agent.workspaces.list"))
-            .await
-            .unwrap();
-        workspace_send.finish().unwrap();
-        assert!(matches!(
-            read_agent_server(&mut workspace_recv).await,
-            AgentServerFrame::StreamAccepted { .. }
-        ));
-        let AgentServerFrame::WorkspaceList { workspaces, .. } =
-            read_agent_server(&mut workspace_recv).await
-        else {
-            panic!("expected workspace list");
-        };
-        assert_eq!(workspaces.len(), 1);
-        // The opaque workspace ID and bounded label carry no raw path. A label may now carry one
-        // parent directory to tell two same-named projects apart, so the rule is no longer "no
-        // separator" — it is that nothing absolute and nothing naming the account ever ships.
-        assert!(!workspaces[0].workspace_id.contains("workspace"));
-        assert!(!workspaces[0].display_label.starts_with('/'));
-        assert!(workspaces[0].display_label.matches('/').count() <= 1);
-
-        let (mut stop_send, mut stop_recv) = connection.open_bi().await.unwrap();
-        write_stream_preface(&mut stop_send, StreamKind::Agent)
-            .await
-            .unwrap();
-        let mut stop_open = managed_open("agent.managed.stop");
-        stop_open.session_id = Some(managed_id.clone());
-        stop_open.lifecycle_command_id = Some("44444444444444444444444444444444".into());
-        stop_open.expected_generation = Some(1);
-        write_agent_frame(&mut stop_send, &stop_open).await.unwrap();
-        stop_send.finish().unwrap();
-        assert!(matches!(
-            read_agent_server(&mut stop_recv).await,
-            AgentServerFrame::StreamAccepted { .. }
-        ));
-        let AgentServerFrame::LifecycleOutcome { outcome, .. } =
-            read_agent_server(&mut stop_recv).await
-        else {
-            panic!("expected a lifecycle outcome");
-        };
-        assert_eq!(outcome.state, "accepted");
-
-        // A managed-capability list shows the stored session; a legacy peer never
-        // receives a managed descriptor.
-        let (mut managed_list_send, mut managed_list_recv) = connection.open_bi().await.unwrap();
-        write_stream_preface(&mut managed_list_send, StreamKind::Agent)
-            .await
-            .unwrap();
-        write_agent_frame(&mut managed_list_send, &managed_open("agent.sessions.list"))
-            .await
-            .unwrap();
-        managed_list_send.finish().unwrap();
-        assert!(matches!(
-            read_agent_server(&mut managed_list_recv).await,
-            AgentServerFrame::StreamAccepted { .. }
-        ));
-        let AgentServerFrame::SessionList { sessions, .. } =
-            read_agent_server(&mut managed_list_recv).await
-        else {
-            panic!("expected a managed-capability list");
-        };
-        assert!(sessions.iter().any(|descriptor| {
-            descriptor.session_id == managed_id
-                && descriptor.presence == "stored"
-                && descriptor.stored_reason.as_deref() == Some("stopped")
-        }));
-
-        let (mut legacy_send, mut legacy_recv) = connection.open_bi().await.unwrap();
-        write_stream_preface(&mut legacy_send, StreamKind::Agent)
-            .await
-            .unwrap();
-        write_agent_frame(&mut legacy_send, &open("agent.sessions.list", None))
-            .await
-            .unwrap();
-        legacy_send.finish().unwrap();
-        assert!(matches!(
-            read_agent_server(&mut legacy_recv).await,
-            AgentServerFrame::StreamAccepted { .. }
-        ));
-        let AgentServerFrame::SessionList { sessions, .. } =
-            read_agent_server(&mut legacy_recv).await
-        else {
-            panic!("expected a legacy list");
-        };
-        assert!(
-            sessions
-                .iter()
-                .all(|descriptor| descriptor.session_id != managed_id)
-        );
-
-        // A refusal is receipted with its categorical reason, never silent.
-        let (mut refuse_send, mut refuse_recv) = connection.open_bi().await.unwrap();
-        write_stream_preface(&mut refuse_send, StreamKind::Agent)
-            .await
-            .unwrap();
-        let mut refuse_open = managed_open("agent.managed.start");
-        refuse_open.workspace_id = Some("0000000000000000".into());
-        refuse_open.lifecycle_command_id = Some("55555555555555555555555555555555".into());
-        write_agent_frame(&mut refuse_send, &refuse_open)
-            .await
-            .unwrap();
-        refuse_send.finish().unwrap();
-        assert!(matches!(
-            read_agent_server(&mut refuse_recv).await,
-            AgentServerFrame::StreamAccepted { .. }
-        ));
-        let AgentServerFrame::LifecycleOutcome { outcome, .. } =
-            read_agent_server(&mut refuse_recv).await
-        else {
-            panic!("expected a refusal outcome");
-        };
-        assert_eq!(outcome.reason_code.as_deref(), Some("unknown_workspace"));
 
         // Revocation is authoritative at mutation time, before route or adapter forwarding.
         *state.paired_devices.lock() =
@@ -8642,6 +7519,79 @@ mod tests {
         }
     }
 
+    fn legacy_agent_open(operation: &str) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1, "type": "agent_stream_open", "client_instance_id": "legacy-client",
+            "operation": operation, "capabilities": ["agent.session.v1", "agent.session.managed.v1"]
+        })
+    }
+
+    async fn send_legacy_agent_open(
+        connection: &Connection,
+        open: serde_json::Value,
+    ) -> iroh::endpoint::RecvStream {
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        write_stream_preface(&mut send, StreamKind::Agent)
+            .await
+            .unwrap();
+        write_agent_frame(&mut send, &open).await.unwrap();
+        send.finish().unwrap();
+        recv
+    }
+
+    /// An older app can name a retired operation using the current open-frame shape.
+    #[tokio::test]
+    async fn retired_agent_operations_receive_unsupported_operation() {
+        let paired = PairedHost::start(WorkspaceConfig::with_binary_dirs(Vec::new())).await;
+        let operations = [
+            "agent.workspaces.list",
+            "agent.managed.stop",
+            "agent.adopted.pickup",
+        ];
+        let mut codes = Vec::new();
+        for operation in operations {
+            let mut recv =
+                send_legacy_agent_open(&paired.connection, legacy_agent_open(operation)).await;
+            let mut frame = read_agent_server(&mut recv).await;
+            if matches!(frame, AgentServerFrame::StreamAccepted { .. }) {
+                frame = read_agent_server(&mut recv).await;
+            }
+            let AgentServerFrame::Error { code, .. } = frame else {
+                panic!("{operation}: {frame:?}")
+            };
+            codes.push(code);
+        }
+        paired.hang_up().await;
+        assert_eq!(
+            codes, ["unsupported_operation"; 3],
+            "operations: {operations:?}"
+        );
+    }
+
+    /// Each removed field fails strict JSON decoding and resets its stream with STREAM_MALFORMED.
+    #[tokio::test]
+    async fn removed_agent_open_fields_reset_only_the_malformed_stream() {
+        let paired = PairedHost::start(WorkspaceConfig::with_binary_dirs(Vec::new())).await;
+        for (field, value) in [
+            ("lifecycle_command_id", serde_json::json!("legacy-command")),
+            ("workspace_id", serde_json::json!("legacy-workspace")),
+            ("expected_generation", serde_json::json!(1)),
+        ] {
+            let mut open = legacy_agent_open("agent.sessions.list");
+            open[field] = value;
+            let mut recv = send_legacy_agent_open(&paired.connection, open).await;
+            let read = timeout(Duration::from_secs(5), recv.read(&mut [0; 1]))
+                .await
+                .unwrap();
+            assert!(
+                matches!(read, Err(iroh::endpoint::ReadError::Reset(code)) if code == VarInt::from_u32(STREAM_MALFORMED)),
+                "{field}: {read:?}"
+            );
+        }
+        assert_host_info_answers(&paired.connection).await;
+        paired.hang_up().await;
+    }
+
     async fn open_terminal(
         connection: &Connection,
         target: &str,
@@ -8968,9 +7918,6 @@ mod tests {
                     session_id: Some(session_id.clone()),
                     before_sequence: None,
                     page_limit: None,
-                    workspace_id: None,
-                    lifecycle_command_id: None,
-                    expected_generation: None,
                     entry_id: None,
                 },
             )

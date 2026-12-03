@@ -117,8 +117,6 @@ pub const CAPABILITY_WORKSPACE_SNAPSHOT: &str = "workspace.snapshot";
 pub const CAPABILITY_TERMINAL_TMUX: &str = "terminal.tmux";
 pub const CAPABILITY_TERMINAL_HERDR: &str = "terminal.herdr";
 pub const CAPABILITY_AGENT_SESSION: &str = "agent.session.v1";
-pub const CAPABILITY_AGENT_SESSION_MANAGED: &str = "agent.session.managed.v1";
-pub const CAPABILITY_AGENT_SESSION_ADOPTED: &str = "agent.session.adopted.v1";
 pub const CAPABILITY_TERMINAL_AGENT_ROUTE: &str = "terminal.agent_route.v1";
 pub const CAPABILITY_NOTIFICATIONS_REGISTER: &str = "notifications.register";
 /// Spec 018: an app-created, per-host ActivityKit instance whose opaque update token and
@@ -597,8 +595,6 @@ impl HostHelloResponse {
                     CAPABILITY_TERMINAL_TMUX.into(),
                     CAPABILITY_TERMINAL_HERDR.into(),
                     CAPABILITY_AGENT_SESSION.into(),
-                    CAPABILITY_AGENT_SESSION_MANAGED.into(),
-                    CAPABILITY_AGENT_SESSION_ADOPTED.into(),
                     CAPABILITY_TERMINAL_AGENT_ROUTE.into(),
                     CAPABILITY_NOTIFICATIONS_REGISTER.into(),
                     CAPABILITY_LIVE_ACTIVITY_REGISTER.into(),
@@ -4455,10 +4451,11 @@ mod tests {
                 .contains(&CAPABILITY_TERMINAL_AGENT_ROUTE.into())
         );
         assert!(
-            hello
+            !hello
                 .result
                 .capabilities
-                .contains(&CAPABILITY_AGENT_SESSION_MANAGED.into())
+                .iter()
+                .any(|c| c == "agent.session.managed.v1" || c == "agent.session.adopted.v1")
         );
         hello.validate().unwrap();
         validate_capabilities(&capabilities).unwrap();
@@ -5436,7 +5433,16 @@ mod tests {
         let hello =
             HostHelloResponse::new(REQUEST_ID.into(), HOST_ID.into(), INSTALLATION_ID.into());
         hello.validate().unwrap();
-        assert_eq!(hello.result.capabilities.len(), 16);
+        assert_eq!(hello.result.capabilities.len(), 14);
+        for retired in ["agent.session.managed.v1", "agent.session.adopted.v1"] {
+            assert!(
+                !hello
+                    .result
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == retired)
+            );
+        }
     }
 
     #[test]

@@ -1475,7 +1475,7 @@ mod tests {
             }],
         };
         let overview = |descriptor: &AgentSessionDescriptor| {
-            LiveActivityOverview::project(vec![descriptor.clone()], Vec::new(), &HashSet::new())
+            LiveActivityOverview::project(vec![descriptor.clone()], &HashSet::new())
         };
         let mut descriptor = fixture_descriptor();
         descriptor.session_id = "session-1".into();
@@ -1627,14 +1627,10 @@ mod tests {
         assert!(notifier.inner.live_activities.lock().is_empty());
     }
 
-    /// The seam AQW-06 introduced, end to end: delivery is handed a projection rather than the
-    /// two mutable owners, and the rows it builds are the ones those owners' facts describe —
-    /// same labels, same states, same priority order, same opt-in fallback.
-    ///
-    /// A live descriptor names its own row; a persisted managed record contributes only a state
-    /// and keeps the labels captured at opt-in; a session neither owner knows about is `unknown`.
+    /// Active rows use the attached descriptor. Ended and missing sessions use the
+    /// labels saved at opt-in, with distinct stopped and unknown states.
     #[test]
-    fn a_projection_builds_the_same_rows_the_two_owners_described() {
+    fn activity_rows_use_live_labels_and_saved_labels_after_a_session_ends() {
         let selection = |session_id: &str| crate::storage::LiveActivitySelection {
             session_id: session_id.into(),
             adapter: "Saved".into(),
@@ -1647,7 +1643,8 @@ mod tests {
             selections: vec![
                 selection("session-idle"),
                 selection("session-gone"),
-                selection("session-crashed"),
+                selection("session-failed"),
+                selection("session-ended"),
                 selection("session-needs-input"),
             ],
         };
@@ -1661,26 +1658,22 @@ mod tests {
             descriptor.turn = turn;
             descriptor
         };
-        let summary = |session_id: &str, reason: Option<&str>| {
-            crate::managed_session::ManagedSessionSummary {
-                session_id: session_id.into(),
-                presence: "stored".into(),
-                stored_reason: reason.map(str::to_owned),
-                workspace_label: "ciao".into(),
-                process_generation: 1,
-                updated_at: 100,
-            }
-        };
         let overview = LiveActivityOverview::project(
             vec![
                 descriptor("session-idle", TurnState::Idle),
+                descriptor(
+                    "session-failed",
+                    TurnState::Failed {
+                        run_id: None,
+                        category: "adapter".into(),
+                    },
+                ),
                 descriptor(
                     "session-needs-input",
                     TurnState::AwaitingInteraction { run_id: None },
                 ),
             ],
-            vec![summary("session-crashed", Some("worker_crash"))],
-            &HashSet::new(),
+            &HashSet::from(["session-ended".to_owned()]),
         );
 
         let rows = live_activity_delivery("Studio Mac", target, &overview, None, 100)
@@ -1711,10 +1704,10 @@ mod tests {
                     "needs_input",
                 ),
                 (
-                    "session-crashed",
-                    "Saved",
-                    "saved-workspace",
-                    None,
+                    "session-failed",
+                    "claude",
+                    "ciao",
+                    Some("Fix the reconnect wedge"),
                     "failed"
                 ),
                 (
@@ -1724,6 +1717,7 @@ mod tests {
                     Some("Fix the reconnect wedge"),
                     "idle",
                 ),
+                ("session-ended", "Saved", "saved-workspace", None, "stopped"),
                 ("session-gone", "Saved", "saved-workspace", None, "unknown"),
             ]
         );

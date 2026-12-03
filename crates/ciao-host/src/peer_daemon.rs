@@ -99,7 +99,7 @@ async fn admin(
         action,
         Admin::Describe {} | Admin::Grant { .. } | Admin::Update { .. }
     ) {
-        Some(state.managed_sessions.workspaces().await)
+        Some(state.workspaces.workspaces().await)
     } else {
         None
     };
@@ -456,7 +456,6 @@ impl Drop for InFlightStartGuard {
             process_generation: None,
             reason_code: Some("start_interrupted".into()),
             deduplicated: None,
-            resume_command: None,
         };
         let _ = self.state.peers.change(|store| {
             if let Some(record) = store
@@ -472,12 +471,7 @@ impl Drop for InFlightStartGuard {
     }
 }
 
-async fn stop_revoked_spawn(
-    state: &RuntimeState,
-    agent: PeerAgent,
-    command_id: &str,
-    outcome: &LifecycleOutcome,
-) {
+async fn stop_revoked_spawn(state: &RuntimeState, agent: PeerAgent, outcome: &LifecycleOutcome) {
     if outcome.state != "accepted" {
         return;
     }
@@ -485,17 +479,7 @@ async fn stop_revoked_spawn(
         return;
     };
     match agent {
-        PeerAgent::Claude => {
-            let stop_id = format!("{command_id}.revoked");
-            let _ = state
-                .managed_sessions
-                .managed_stop(
-                    session_id,
-                    outcome.process_generation.unwrap_or(1),
-                    &stop_id,
-                )
-                .await;
-        }
+        PeerAgent::Claude => {}
         PeerAgent::Codex => {
             if let Some(worker) = state.codex_adoptions.peer_worker(session_id) {
                 let _ = worker
@@ -517,7 +501,7 @@ async fn execute(
         if state.peers.incoming(id, Some(&request.grant_id)).is_none() {
             return Err("authorization_denied");
         }
-        Some(state.managed_sessions.workspaces().await)
+        Some(state.workspaces.workspaces().await)
     } else {
         None
     };
@@ -535,7 +519,7 @@ async fn execute(
                 .filter(|w| grant.scope.covers(&w.workspace_id))
                 .collect();
             Ok(
-                json!({"workspaces":selected, "scan_incomplete":projects.scan_incomplete, "agent":PeerAgent::Claude, "agents":[PeerAgent::Claude, PeerAgent::Codex]}),
+                json!({"workspaces":selected, "scan_incomplete":projects.scan_incomplete, "agent":PeerAgent::Codex, "agents":[PeerAgent::Codex]}),
             )
         }
         Action::Start {
@@ -565,17 +549,11 @@ async fn execute(
             // `outcome: None` records from a crashed earlier boot still fence replay above
             // without permanently wedging `worker_limit`.
             let live = state
-                .managed_sessions
-                .summaries()
-                .into_iter()
-                .filter(|s| s.presence == "live" && state.peers.launched(&grant, &s.session_id))
+                .codex_adoptions
+                .peer_sessions()
+                .iter()
+                .filter(|id| state.peers.launched(&grant, id))
                 .count()
-                + state
-                    .codex_adoptions
-                    .peer_sessions()
-                    .iter()
-                    .filter(|id| state.peers.launched(&grant, id))
-                    .count()
                 + state.peers.in_flight_start_count(&grant.grant_id);
             if live >= peers::MAX_LIVE {
                 return Err("worker_limit");
@@ -606,18 +584,9 @@ async fn execute(
             drop(effects);
 
             let outcome = match agent {
-                PeerAgent::Claude => {
-                    state
-                        .managed_sessions
-                        .managed_start(&workspace_id, &command_id)
-                        .await
-                }
+                PeerAgent::Claude => codex_outcome(&command_id, Err("managed_runtime_unavailable")),
                 PeerAgent::Codex => {
-                    let session = match state
-                        .managed_sessions
-                        .resolve_workspace(&workspace_id)
-                        .await
-                    {
+                    let session = match state.workspaces.resolve_workspace(&workspace_id).await {
                         Some((workspace, label)) if workspace.is_dir() => {
                             // Keep vendor initialization off the stack of every peer RPC.
                             Box::pin(crate::codex_adopted::start_peer(
@@ -664,7 +633,7 @@ async fn execute(
             drop(in_flight);
             if let Err(err) = commit_result {
                 if err == "authorization_denied" {
-                    stop_revoked_spawn(state, agent, &command_id, &outcome).await;
+                    stop_revoked_spawn(state, agent, &outcome).await;
                 }
                 return Err(err);
             }
@@ -740,10 +709,7 @@ async fn execute(
             let outcome = match start.agent {
                 PeerAgent::Claude => {
                     drop(effects);
-                    state
-                        .managed_sessions
-                        .managed_stop(&session_id, expected_generation, &command_id)
-                        .await
+                    codex_outcome(&command_id, Err("managed_runtime_unavailable"))
                 }
                 PeerAgent::Codex => {
                     let plan = begin_stop_native_codex(
@@ -795,11 +761,6 @@ fn snapshot_for(
     let snapshot = state
         .agent_sessions
         .snapshot(session_id)
-        .or_else(|| {
-            state
-                .managed_sessions
-                .stored_snapshot(session_id, &HashSet::new())
-        })
         .filter(|snapshot| start.includes_generation(snapshot.process_generation))
         .ok_or("session_unavailable")?;
     Ok(agent_protocol::fit_snapshot_with_envelope(snapshot, |s| {
@@ -930,7 +891,6 @@ fn codex_outcome(
         process_generation: None,
         reason_code: None,
         deduplicated: None,
-        resume_command: None,
     };
     match result {
         Ok((session, generation)) => {
@@ -1367,6 +1327,7 @@ mod tests {
         AgentCapabilities, CommandCapabilities, InteractionCapabilities, Observation, TurnState,
     };
     use crate::agent_session::NormalizedRegistration;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -1399,12 +1360,9 @@ mod tests {
             let mut state =
                 super::super::tests::test_state(identity.endpoint_id, &paths.paired_devices_file);
             Arc::get_mut(&mut state).unwrap().host_info.display_name = name.into();
-            Arc::get_mut(&mut state).unwrap().managed_sessions = ManagedSessionDirectory::load(
-                &paths.agent_managed_file,
-                &home,
-                ManagedLauncher::Fake(Box::default()),
-            )
-            .unwrap();
+            Arc::get_mut(&mut state).unwrap().workspaces =
+                crate::workspace_scan::WorkspaceDirectory::load(&paths.state_dir, home.clone())
+                    .unwrap();
             let mut builder = Endpoint::builder(presets::N0)
                 .secret_key(identity.secret_key)
                 .alpns(super::super::endpoint_alpns())
@@ -1582,14 +1540,14 @@ mod tests {
                 let mut i = 0_u64;
                 loop {
                     tokio::time::sleep(Duration::from_millis(700 + (i * 389) % 1100)).await;
-                    let mode = if i.is_multiple_of(2) {
-                        "plan"
+                    let model = if i.is_multiple_of(2) {
+                        "fixture-model-a"
                     } else {
-                        "default"
+                        "fixture-model-b"
                     };
                     destination
                         .agent_sessions
-                        .update_bridge_permission_mode(&session, mode.into());
+                        .update_bridge_model(&session, model.into());
                     let revision = destination
                         .agent_sessions
                         .snapshot(&session)
@@ -1682,7 +1640,7 @@ mod tests {
     #[tokio::test]
     async fn peer_follow_waits_for_a_change_and_replies_within_its_wait() {
         let pair = pair(accepted_alpns()).await;
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let first = pair.local(follow_body(&session, None, 1000)).await.unwrap();
         assert_eq!(first["mode"], "pushed");
         let held = SnapshotVersion::of_value(&first["snapshot"]).unwrap();
@@ -1701,7 +1659,7 @@ mod tests {
         let changed = std::time::Instant::now();
         pair.destination
             .agent_sessions
-            .update_bridge_permission_mode(&session, "plan".into());
+            .update_bridge_model(&session, "fixture-model-a".into());
         let reply = waiting.await.unwrap().unwrap();
         assert!(changed.elapsed() < Duration::from_secs(5));
         let seen = SnapshotVersion::of_value(&reply["snapshot"]).unwrap();
@@ -1715,14 +1673,13 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(5));
         assert_eq!(SnapshotVersion::of_value(&stale["snapshot"]), Some(seen));
         assert_eq!(pair.accepted(), 1);
-        drain.abort();
         pair.close().await;
     }
 
     #[tokio::test]
     async fn peer_follow_rechecks_the_grant_for_every_reply() {
         let pair = pair(accepted_alpns()).await;
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let first = pair.local(follow_body(&session, None, 1000)).await.unwrap();
         let held = SnapshotVersion::of_value(&first["snapshot"]).unwrap();
         let waiting = pair.spawn_local(follow_body(&session, Some(held), 10_000));
@@ -1741,7 +1698,7 @@ mod tests {
         .unwrap();
         pair.destination
             .agent_sessions
-            .update_bridge_permission_mode(&session, "plan".into());
+            .update_bridge_model(&session, "fixture-model-a".into());
         assert_eq!(waiting.await.unwrap().unwrap_err(), "authorization_denied");
         assert_eq!(
             pair.local(follow_body(&session, Some(held), 1000))
@@ -1749,14 +1706,12 @@ mod tests {
                 .unwrap_err(),
             "authorization_denied"
         );
-        drain.abort();
         pair.close().await;
     }
 
     #[tokio::test]
-    async fn peer_follow_ends_when_a_codex_session_is_handed_back() {
+    async fn peer_follow_ends_when_a_codex_session_yields_to_terminal() {
         let pair = pair(accepted_alpns()).await;
-        install_codex_fixture(&pair.destination.paths);
         let started = pair
             .call(json!({"op":"start","agent":"codex","request_id":"codex","workspace_id":pair.ids[0]}))
             .await
@@ -1774,7 +1729,7 @@ mod tests {
             .peer_worker(&session)
             .unwrap();
         worker
-            .send(crate::codex_adopted::ReleaseReason::ResumeInTerminal)
+            .send(crate::codex_adopted::ReleaseReason::ForeignTerminal)
             .await
             .unwrap();
         worker.closed().await;
@@ -1782,7 +1737,7 @@ mod tests {
         assert_eq!(waiting.await.unwrap().unwrap_err(), "session_unavailable");
         assert!(
             began.elapsed() < Duration::from_secs(5),
-            "the handback woke the wait"
+            "the terminal yield woke the wait"
         );
         pair.close().await;
     }
@@ -1790,7 +1745,7 @@ mod tests {
     #[tokio::test]
     async fn peer_follow_polls_when_watches_are_busy_or_the_destination_is_single_request() {
         let pair = pair(accepted_alpns()).await;
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let first = pair.local(follow_body(&session, None, 1000)).await.unwrap();
         let held = SnapshotVersion::of_value(&first["snapshot"]).unwrap();
         let waiting: Vec<_> = (0..peers::MAX_SOURCE_WATCHES)
@@ -1807,15 +1762,14 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(5));
         pair.destination
             .agent_sessions
-            .update_bridge_permission_mode(&session, "plan".into());
+            .update_bridge_model(&session, "fixture-model-a".into());
         for waiting in waiting {
             assert_eq!(waiting.await.unwrap().unwrap()["mode"], "pushed");
         }
-        drain.abort();
         pair.close().await;
 
         let pair = self::pair(vec![peers::ALPN.to_vec()]).await;
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let first = pair.local(follow_body(&session, None, 1000)).await.unwrap();
         assert_eq!(first["mode"], "polled");
         let held = SnapshotVersion::of_value(&first["snapshot"]).unwrap();
@@ -1826,14 +1780,13 @@ mod tests {
             .unwrap();
         assert_eq!(polled["mode"], "polled");
         assert!(began.elapsed() < Duration::from_secs(5));
-        drain.abort();
         pair.close().await;
     }
 
     #[tokio::test]
     async fn peer_cli_follow_reads_changes_through_the_local_daemon_socket() {
         let pair = pair(accepted_alpns()).await;
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let run_dir = tempfile::tempdir().unwrap();
         let socket = run_dir.path().join("ciao.sock");
         let listener = super::super::bind_local_socket(&socket).await.unwrap();
@@ -1849,7 +1802,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1100)).await;
                 destination
                     .agent_sessions
-                    .update_bridge_permission_mode(&session, "plan".into());
+                    .update_bridge_model(&session, "fixture-model-a".into());
             }
         });
         let source = crate::peer_cli::DaemonFollow::new(&socket, "Build".into(), session.clone());
@@ -1897,7 +1850,6 @@ mod tests {
         // Polling once a second would see the 1.1 s change at about 2 s.
         assert!(snapshots[1].0 < Duration::from_millis(1800), "{lines:?}");
         server.abort();
-        drain.abort();
         pair.close().await;
     }
 
@@ -2068,15 +2020,12 @@ mod tests {
             self.accepted.load(Ordering::SeqCst)
         }
 
-        async fn start_live(&self, request_id: &str) -> (String, tokio::task::JoinHandle<()>) {
+        async fn start_live(&self, request_id: &str) -> String {
             let started = self
-                .call(json!({"op":"start","request_id":request_id,"workspace_id":self.ids[0]}))
+                .call(json!({"op":"start","agent":"codex","request_id":request_id,"workspace_id":self.ids[0]}))
                 .await
                 .unwrap();
-            let session = started["session_id"].as_str().unwrap().to_owned();
-            let mut bridge = register(&self.destination, &session).await;
-            let drain = tokio::spawn(async move { while bridge.recv().await.is_some() {} });
-            (session, drain)
+            started["session_id"].as_str().unwrap().to_owned()
         }
 
         async fn close(self) {
@@ -2102,7 +2051,7 @@ mod tests {
         assert_eq!(listed["workspaces"].as_array().unwrap().len(), 2);
         let kept = pair.source.peers.outbound.kept(pair.host.id()).unwrap();
         assert_eq!(kept.alpn(), peers::ALPN_STREAMS);
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let snapshot = json!({"op":"snapshot","session_id":session});
         assert_eq!(
             pair.call(snapshot.clone()).await.unwrap()["presence"],
@@ -2135,7 +2084,6 @@ mod tests {
         assert_eq!(pair.accepted(), 1, "one connection carried every request");
         let still = pair.source.peers.outbound.kept(pair.host.id()).unwrap();
         assert_eq!(still.stable_id(), kept.stable_id());
-        drain.abort();
         pair.close().await;
     }
 
@@ -2145,7 +2093,7 @@ mod tests {
         let pair = pair(vec![peers::ALPN.to_vec()]).await;
         pair.call(json!({"op":"workspaces"})).await.unwrap();
         assert!(pair.source.peers.outbound.kept(pair.host.id()).is_none());
-        let (session, drain) = pair.start_live("one").await;
+        let session = pair.start_live("one").await;
         let snapshot = json!({"op":"snapshot","session_id":session});
         pair.call(snapshot.clone()).await.unwrap();
         let receipt = pair
@@ -2176,7 +2124,6 @@ mod tests {
         }
         assert_eq!(pair.accepted(), 8);
         assert!(pair.source.peers.outbound.kept(pair.host.id()).is_none());
-        drain.abort();
         pair.close().await;
     }
 
@@ -2218,7 +2165,7 @@ mod tests {
             .await
             .unwrap();
         let started = pair
-            .call(json!({"op":"start","request_id":"after","workspace_id":pair.ids[0]}))
+            .call(json!({"op":"start","agent":"codex","request_id":"after","workspace_id":pair.ids[0]}))
             .await
             .unwrap();
         assert_eq!(started["state"], "accepted", "{started}");
@@ -2510,7 +2457,9 @@ mod tests {
             iroh::SecretKey::generate().public(),
             &temp.path().join("paired.json"),
         );
-        let projects = state.managed_sessions.workspaces().await;
+        let binary = install_codex_fixture(&state.paths);
+        state.codex_adoptions.record_binary_evidence(binary);
+        let projects = state.workspaces.workspaces().await;
         assert_eq!(
             projects.workspaces.len(),
             2,
@@ -2559,7 +2508,7 @@ mod tests {
             req(
                 grant,
                 Action::Start {
-                    agent: PeerAgent::Claude,
+                    agent: PeerAgent::Codex,
                     request_id: id.into(),
                     workspace_id: workspace.into(),
                 },
@@ -2579,19 +2528,19 @@ mod tests {
             terminal_binding: None,
             history_boundary: None,
             upstream_identity: session.into(),
-            process_nonce: "fixture-worker".into(),
+            process_nonce: "fixture-human-writer".into(),
             process_id: std::process::id(),
-            adapter_family: "Fixture".into(),
-            adapter_version: "1.0.0".into(),
-            topology: "managed".into(),
+            adapter_family: "Codex".into(),
+            adapter_version: crate::codex_adapter::PINNED_CODEX_VERSION.into(),
+            topology: "adopted".into(),
             compatible: true,
             version_state: "grounded".into(),
-            tested_version: "1.0.0".into(),
+            tested_version: crate::codex_adapter::PINNED_CODEX_VERSION.into(),
             workspace_display: "Alpha".into(),
             workspace_path: None,
             observation: Observation {
                 coverage: "authoritative".into(),
-                reason_code: "worker_stream".into(),
+                reason_code: "adopted_stream".into(),
                 last_authoritative_at: None,
             },
             turn: TurnState::Idle,
@@ -2623,7 +2572,7 @@ mod tests {
 
     /// A deterministic vendor subprocess. It asserts the actual launch cwd and writes
     /// commands to the test workspace so this covers the app-server transport as well.
-    fn install_codex_fixture(paths: &CiaoPaths) {
+    fn install_codex_fixture(paths: &CiaoPaths) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let binary = paths.home.join(".local/bin/codex-fixture");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
@@ -2665,12 +2614,12 @@ for line in sys.stdin:
             json!({"binary": binary}).to_string().as_bytes(),
         )
         .unwrap();
+        binary
     }
 
     #[tokio::test]
     async fn peer_native_codex_launch_command_stop_and_ownership() {
         let (_temp, state, source, ids, grant) = fixture().await;
-        install_codex_fixture(&state.paths);
         let call = |action| execute(source, req(&grant, action), &state);
         let launch = Action::Start {
             agent: PeerAgent::Codex,
@@ -2697,11 +2646,6 @@ for line in sys.stdin:
         };
         let snapshot = call(get.clone()).await.unwrap();
         assert_eq!(snapshot["adapter"]["family"], "Codex");
-        let thread = state.codex_adoptions.thread_for_session(&session).unwrap();
-        state.codex_adoptions.request_release(
-            &thread,
-            crate::codex_adopted::ReleaseReason::ConversationClosed,
-        );
         let send = Action::Command {
             command: AgentCommand {
                 v: 1,
@@ -2721,7 +2665,7 @@ for line in sys.stdin:
             .unwrap();
         call(send.clone()).await.unwrap();
         let path = state
-            .managed_sessions
+            .workspaces
             .resolve_workspace(&ids[0])
             .await
             .unwrap()
@@ -2745,7 +2689,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         call(send.clone()).await.unwrap();
-        start(&state, source, &grant, "claude", &ids[1]).await;
+        start(&state, source, &grant, "second-codex", &ids[1]).await;
         assert_eq!(
             call(Action::Start {
                 agent: PeerAgent::Codex,
@@ -2785,7 +2729,7 @@ for line in sys.stdin:
         let stopped = call(stop.clone()).await.unwrap();
         assert_eq!(stopped["state"], "accepted");
         assert_eq!(call(stop).await.unwrap(), stopped);
-        assert!(state.codex_adoptions.peer_sessions().is_empty());
+        assert_eq!(state.codex_adoptions.peer_sessions().len(), 1);
         assert_eq!(fs::read_to_string(path).unwrap(), "fixture task\n");
         let receipt = Action::StopReceipt {
             session_id: session.clone(),
@@ -2840,9 +2784,67 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn peer_claude_start_and_stop_refuse_cleanly_as_managed_runtime_unavailable() {
+        let (_temp, state, source, ids, grant) = fixture().await;
+        let call = |action| execute(source, req(&grant, action), &state);
+        let started = call(Action::Start {
+            agent: PeerAgent::Claude,
+            request_id: "claude-attempt".into(),
+            workspace_id: ids[0].clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(started["state"], "refused");
+        assert_eq!(started["reason_code"], "managed_runtime_unavailable");
+        assert!(started.get("session_id").is_none() || started["session_id"].is_null());
+        // Replay returns the recorded refusal without consuming worker_limit.
+        assert_eq!(
+            call(Action::Start {
+                agent: PeerAgent::Claude,
+                request_id: "claude-attempt".into(),
+                workspace_id: ids[0].clone(),
+            })
+            .await
+            .unwrap(),
+            started
+        );
+        // A persisted legacy Claude StartRecord also refuses Stop cleanly.
+        state
+            .peers
+            .change(|store| {
+                store.starts.push(StartRecord {
+                    agent: PeerAgent::Claude,
+                    stop_request: None,
+                    grant_id: grant.clone(),
+                    request_id: "legacy-claude".into(),
+                    workspace_id: ids[0].clone(),
+                    outcome: Some(LifecycleOutcome {
+                        v: agent_protocol::AGENT_PROTOCOL_VERSION,
+                        command_id: "legacy-cmd".into(),
+                        state: "accepted".into(),
+                        session_id: Some("legacy-claude-session".into()),
+                        process_generation: Some(1),
+                        reason_code: None,
+                        deduplicated: None,
+                    }),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let stopped = call(Action::Stop {
+            session_id: "legacy-claude-session".into(),
+            request_id: "stop-legacy".into(),
+            expected_generation: 1,
+        })
+        .await
+        .unwrap();
+        assert_eq!(stopped["state"], "refused");
+        assert_eq!(stopped["reason_code"], "managed_runtime_unavailable");
+    }
+
+    #[tokio::test]
     async fn peer_codex_handback_fences_the_later_human_writer() {
         let (_temp, state, source, ids, grant) = fixture().await;
-        install_codex_fixture(&state.paths);
         let call = |action| execute(source, req(&grant, action), &state);
         let first = call(Action::Start {
             agent: PeerAgent::Codex,
@@ -2854,7 +2856,7 @@ for line in sys.stdin:
         let session = first["session_id"].as_str().unwrap();
         let worker = state.codex_adoptions.peer_worker(session).unwrap();
         worker
-            .send(crate::codex_adopted::ReleaseReason::ResumeInTerminal)
+            .send(crate::codex_adopted::ReleaseReason::ForeignTerminal)
             .await
             .unwrap();
         worker.closed().await;
@@ -2911,7 +2913,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "bad-workspace".into(),
                         workspace_id: "ungranted".into()
                     }
@@ -2927,7 +2929,7 @@ for line in sys.stdin:
         let sid = first["session_id"].as_str().unwrap().to_owned();
         assert_eq!(start(&state, source, &grant, "first", &ids[0]).await, first);
         assert_eq!(
-            state.managed_sessions.live_count(),
+            state.codex_adoptions.peer_sessions().len(),
             1,
             "retry must not spawn another worker"
         );
@@ -2937,7 +2939,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "first".into(),
                         workspace_id: ids[1].clone()
                     }
@@ -2963,7 +2965,6 @@ for line in sys.stdin:
             .unwrap_err(),
             "authorization_denied"
         );
-        let mut receiver = register(&state, &sid).await;
         let snapshot = execute(
             source,
             req(
@@ -2976,10 +2977,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
+        let (_, mut updates) = state.agent_sessions.subscribe_from_snapshot(&sid).unwrap();
         let command = AgentCommand {
             v: 1,
             command_id: "turn-one".into(),
-            session_id: sid,
+            session_id: sid.clone(),
             snapshot_epoch: snapshot["snapshot_epoch"].as_u64().unwrap(),
             expected_generation: snapshot["process_generation"].as_u64().unwrap(),
             expected_revision: None,
@@ -3000,17 +3002,40 @@ for line in sys.stdin:
         .await
         .unwrap();
         assert_eq!(receipt["state"], "sending");
-        let delivered = receiver.try_recv().unwrap();
-        assert_eq!(delivered.command.kind, command.kind);
         assert_ne!(
-            delivered.command.command_id, "turn-one",
+            receipt["command_id"], "turn-one",
             "wire IDs must not collide with phone receipts"
         );
+        let received = state
+            .workspaces
+            .resolve_workspace(&ids[0])
+            .await
+            .unwrap()
+            .0
+            .join("received");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state
+                    .agent_sessions
+                    .snapshot(&sid)
+                    .unwrap()
+                    .latest_command_receipts
+                    .iter()
+                    .any(|r| r.state == "applied")
+                {
+                    break;
+                }
+                updates.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
         execute(source, req(&grant, Action::Command { command }), &state)
             .await
             .unwrap();
-        assert!(
-            receiver.try_recv().is_err(),
+        assert_eq!(
+            fs::read_to_string(received).unwrap(),
+            "Synthetic task\n",
             "command replay must not reach the worker twice"
         );
         start(&state, source, &grant, "second", &ids[1]).await;
@@ -3020,7 +3045,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "third".into(),
                         workspace_id: ids[0].clone()
                     }
@@ -3046,7 +3071,6 @@ for line in sys.stdin:
         let first = start(&state, source, &grant, "in-alpha", &ids[0]).await;
         assert_eq!(first["state"], "accepted");
         let sid = first["session_id"].as_str().unwrap().to_owned();
-        let _receiver = register(&state, &sid).await;
         let snapshot = |sid: String| {
             let state = state.clone();
             let request = req(&grant, Action::Snapshot { session_id: sid });
@@ -3075,7 +3099,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "alpha-again".into(),
                         workspace_id: ids[0].clone()
                     }
@@ -3091,7 +3115,7 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
         assert_eq!(
-            state.managed_sessions.live_count(),
+            state.codex_adoptions.peer_sessions().len(),
             1,
             "narrowing never stops a running worker"
         );
@@ -3323,7 +3347,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         assert_eq!(
-            state.managed_sessions.live_count(),
+            state.codex_adoptions.peer_sessions().len(),
             1,
             "revocation does not silently stop work"
         );
@@ -3367,7 +3391,7 @@ for line in sys.stdin:
             .peers
             .change(|s| {
                 s.starts.push(StartRecord {
-                    agent: PeerAgent::Claude,
+                    agent: PeerAgent::Codex,
                     stop_request: None,
                     grant_id: grant.clone(),
                     request_id: "interrupted".into(),
@@ -3387,7 +3411,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "interrupted".into(),
                         workspace_id: ids[0].clone()
                     }
@@ -3398,7 +3422,7 @@ for line in sys.stdin:
             .unwrap_err(),
             "outcome_unknown"
         );
-        assert_eq!(restarted.managed_sessions.live_count(), 0);
+        assert!(restarted.codex_adoptions.peer_sessions().is_empty());
     }
 
     #[tokio::test]
@@ -3556,7 +3580,7 @@ for line in sys.stdin:
             req(
                 &grant,
                 Action::Start {
-                    agent: PeerAgent::Claude,
+                    agent: PeerAgent::Codex,
                     request_id: "network-start".into(),
                     workspace_id: ids[0].clone(),
                 },
@@ -3568,7 +3592,6 @@ for line in sys.stdin:
             .as_str()
             .unwrap()
             .to_owned();
-        let _receiver = register(&state, &sid).await;
         let response = exchange(
             &host,
             &client,
@@ -3805,7 +3828,7 @@ for line in sys.stdin:
             .change(|s| {
                 for index in 0..peers::MAX_LIVE {
                     s.starts.push(StartRecord {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         stop_request: None,
                         grant_id: grant.clone(),
                         request_id: format!("crashed-{index}"),
@@ -3827,7 +3850,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "crashed-0".into(),
                         workspace_id: ids[0].clone(),
                     },
@@ -3845,7 +3868,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: format!("fresh-{index}"),
                         workspace_id: ids[0].clone(),
                     },
@@ -3863,7 +3886,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: "over-limit".into(),
                         workspace_id: ids[0].clone(),
                     },
@@ -3885,7 +3908,7 @@ for line in sys.stdin:
             .peers
             .change(|s| {
                 s.starts.push(StartRecord {
-                    agent: PeerAgent::Claude,
+                    agent: PeerAgent::Codex,
                     stop_request: None,
                     grant_id: grant.clone(),
                     request_id: request_id.clone(),
@@ -3921,7 +3944,7 @@ for line in sys.stdin:
             req(
                 &grant,
                 Action::Start {
-                    agent: PeerAgent::Claude,
+                    agent: PeerAgent::Codex,
                     request_id,
                     workspace_id: ids[0].clone(),
                 },
@@ -3931,7 +3954,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         assert_eq!(replay["state"], "refused");
-        assert_eq!(state.managed_sessions.live_count(), 0);
+        assert!(state.codex_adoptions.peer_sessions().is_empty());
         // Full MAX_LIVE budget remains available.
         for index in 0..peers::MAX_LIVE {
             let reply = execute(
@@ -3939,7 +3962,7 @@ for line in sys.stdin:
                 req(
                     &grant,
                     Action::Start {
-                        agent: PeerAgent::Claude,
+                        agent: PeerAgent::Codex,
                         request_id: format!("after-cancel-{index}"),
                         workspace_id: ids[0].clone(),
                     },

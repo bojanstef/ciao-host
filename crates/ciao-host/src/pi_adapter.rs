@@ -502,6 +502,7 @@ impl PiBridgeOutbound {
 }
 
 impl AttachedAgentAdapter for PiAttachedAdapter {
+    #[cfg(test)]
     fn configuration_source(&self) -> crate::agent_adapter::ConfigurationSource {
         crate::agent_adapter::ConfigurationSource::ExistingProcess
     }

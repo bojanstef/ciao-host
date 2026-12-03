@@ -14,9 +14,6 @@ use crate::protocol::PROTOCOL_VERSION;
 pub const MAX_IPC_LINE: usize = 64 * 1024;
 pub const MAX_IPC_REQUEST_ID_BYTES: usize = 128;
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
-/// Lifecycle verbs spawn a worker and digest-verify a large binary, so they get
-/// a longer ceiling than the conversational status/pairing calls.
-const IPC_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpcRequest {
@@ -27,37 +24,11 @@ pub struct IpcRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcOperation {
-    Peers {
-        body: Value,
-    },
+    Peers { body: Value },
     Status,
     CreatePairing,
-    PairingStatus {
-        pairing_id: String,
-    },
-    AgentSessions,
-    AgentStart {
-        path: String,
-    },
-    AgentStop {
-        session_id: String,
-        expected_generation: u64,
-    },
-    AgentResume {
-        session_id: String,
-    },
-    AgentRelease {
-        session_id: String,
-    },
-    AgentPromote {
-        session_id: String,
-    },
-    AgentForget {
-        session_id: String,
-    },
-    Unpair {
-        endpoint_id: String,
-    },
+    PairingStatus { pairing_id: String },
+    Unpair { endpoint_id: String },
 }
 
 /// Responses the CLI decodes from its own daemon are deliberately NOT `deny_unknown_fields`.
@@ -190,21 +161,10 @@ pub fn parse_request(line: &[u8]) -> Result<IpcRequest, IpcError> {
 
     let required: BTreeSet<&str> = match operation {
         "peers" => ["v", "request_id", "op", "body"].into_iter().collect(),
-        "status" | "create_pairing" | "agent_sessions" => {
-            ["v", "request_id", "op"].into_iter().collect()
-        }
+        "status" | "create_pairing" => ["v", "request_id", "op"].into_iter().collect(),
         "pairing_status" => ["v", "request_id", "op", "pairing_id"]
             .into_iter()
             .collect(),
-        "agent_start" => ["v", "request_id", "op", "path"].into_iter().collect(),
-        "agent_stop" => ["v", "request_id", "op", "session_id", "expected_generation"]
-            .into_iter()
-            .collect(),
-        "agent_resume" | "agent_release" | "agent_promote" | "agent_forget" => {
-            { ["v", "request_id", "op", "session_id"] }
-                .into_iter()
-                .collect()
-        }
         "unpair" => ["v", "request_id", "op", "endpoint_id"]
             .into_iter()
             .collect(),
@@ -217,20 +177,6 @@ pub fn parse_request(line: &[u8]) -> Result<IpcRequest, IpcError> {
         ));
     }
 
-    let session_id_field = |object: &serde_json::Map<String, Value>| {
-        object
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|value| {
-                !value.is_empty()
-                    && value.len() <= 64
-                    && value.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                    })
-            })
-            .map(str::to_owned)
-            .ok_or_else(|| IpcError::Malformed("invalid session_id".into()))
-    };
     let operation = match operation {
         "peers" => IpcOperation::Peers {
             body: object
@@ -250,40 +196,6 @@ pub fn parse_request(line: &[u8]) -> Result<IpcRequest, IpcError> {
                 pairing_id: pairing_id.to_owned(),
             }
         }
-        "agent_sessions" => IpcOperation::AgentSessions,
-        "agent_start" => {
-            let path = object
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty() && value.len() <= 4096)
-                .ok_or_else(|| IpcError::Malformed("invalid path".into()))?;
-            IpcOperation::AgentStart {
-                path: path.to_owned(),
-            }
-        }
-        "agent_stop" => {
-            let expected_generation = object
-                .get("expected_generation")
-                .and_then(Value::as_u64)
-                .filter(|value| *value > 0)
-                .ok_or_else(|| IpcError::Malformed("invalid expected_generation".into()))?;
-            IpcOperation::AgentStop {
-                session_id: session_id_field(object)?,
-                expected_generation,
-            }
-        }
-        "agent_resume" => IpcOperation::AgentResume {
-            session_id: session_id_field(object)?,
-        },
-        "agent_promote" => IpcOperation::AgentPromote {
-            session_id: session_id_field(object)?,
-        },
-        "agent_release" => IpcOperation::AgentRelease {
-            session_id: session_id_field(object)?,
-        },
-        "agent_forget" => IpcOperation::AgentForget {
-            session_id: session_id_field(object)?,
-        },
         "unpair" => {
             let endpoint_id = object
                 .get("endpoint_id")
@@ -397,10 +309,6 @@ async fn send_request_within(
         .map_err(|_| IpcError::Timeout)?
 }
 
-async fn send_lifecycle_request(path: &Path, operation: Value) -> Result<Value, IpcError> {
-    send_request_within(path, operation, IPC_LIFECYCLE_TIMEOUT).await
-}
-
 async fn send_request_inner(
     path: &Path,
     mut operation: Value,
@@ -504,131 +412,6 @@ pub async fn request_pairing_status(path: &Path, pairing_id: &str) -> Result<Val
     .await
 }
 
-/// One bounded, privacy-safe row per managed session. Labels are the same
-/// display class the paired phone already sees; no raw workspace path or
-/// vendor session ID ever appears here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedSessionRow {
-    pub session_id: String,
-    pub presence: String,
-    #[serde(default)]
-    pub stored_reason: Option<String>,
-    pub workspace_label: String,
-    pub process_generation: u64,
-    pub updated_at: u64,
-    /// `managed` for a Ciao-owned worker, `attached` for a session running in the operator's
-    /// own terminal. Attached rows exist so promotion has something to name.
-    #[serde(default = "default_topology")]
-    pub topology: String,
-}
-
-fn default_topology() -> String {
-    "managed".into()
-}
-
-/// Categorical outcome of a managed lifecycle verb as the CLI displays it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LifecycleResult {
-    pub state: String,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub process_generation: Option<u64>,
-    #[serde(default)]
-    pub reason_code: Option<String>,
-    /// Release only: the vendor session ID to hand back. Local CLI use only —
-    /// this is never sent to a paired device.
-    #[serde(default)]
-    pub vendor_session_id: Option<String>,
-    /// Release only: the terminal session the conversation was handed back to.
-    /// `None` when none could be created, which leaves the resume command as the
-    /// only way back.
-    #[serde(default)]
-    pub handback_session: Option<String>,
-}
-
-pub async fn request_agent_sessions(path: &Path) -> Result<Vec<ManagedSessionRow>, IpcError> {
-    let result = send_request(path, json!({ "op": "agent_sessions" })).await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
-pub async fn request_agent_start(
-    path: &Path,
-    workspace_path: &str,
-) -> Result<LifecycleResult, IpcError> {
-    let result =
-        send_lifecycle_request(path, json!({ "op": "agent_start", "path": workspace_path }))
-            .await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
-pub async fn request_agent_stop(
-    path: &Path,
-    session_id: &str,
-    expected_generation: u64,
-) -> Result<LifecycleResult, IpcError> {
-    let result = send_lifecycle_request(
-        path,
-        json!({
-            "op": "agent_stop",
-            "session_id": session_id,
-            "expected_generation": expected_generation,
-        }),
-    )
-    .await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
-pub async fn request_agent_resume(
-    path: &Path,
-    session_id: &str,
-) -> Result<LifecycleResult, IpcError> {
-    let result = send_lifecycle_request(
-        path,
-        json!({ "op": "agent_resume", "session_id": session_id }),
-    )
-    .await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
-/// Drops a stored managed record. The conversation is untouched — the managed store is
-/// metadata only, and Claude's own session store remains the transcript of record.
-pub async fn request_agent_forget(
-    path: &Path,
-    session_id: &str,
-) -> Result<LifecycleResult, IpcError> {
-    let result = send_lifecycle_request(
-        path,
-        json!({ "op": "agent_forget", "session_id": session_id }),
-    )
-    .await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
-pub async fn request_agent_promote(
-    path: &Path,
-    session_id: &str,
-) -> Result<LifecycleResult, IpcError> {
-    let result = send_lifecycle_request(
-        path,
-        json!({ "op": "agent_promote", "session_id": session_id }),
-    )
-    .await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
-pub async fn request_agent_release(
-    path: &Path,
-    session_id: &str,
-) -> Result<LifecycleResult, IpcError> {
-    let result = send_lifecycle_request(
-        path,
-        json!({ "op": "agent_release", "session_id": session_id }),
-    )
-    .await?;
-    serde_json::from_value(result).map_err(|error| IpcError::Malformed(error.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,66 +440,28 @@ mod tests {
         );
     }
 
+    /// Spec 033 §2.1: the managed lifecycle verbs are gone, and a CLI that still sends one is
+    /// told the operation is unknown rather than having it half-parsed.
     #[test]
-    fn managed_lifecycle_operations_parse_strictly() {
-        assert_eq!(
-            parse_request(br#"{"v":1,"request_id":"x","op":"agent_sessions"}"#)
-                .unwrap()
-                .operation,
-            IpcOperation::AgentSessions
-        );
-        assert_eq!(
-            parse_request(br#"{"v":1,"request_id":"x","op":"agent_start","path":"/tmp/w"}"#)
-                .unwrap()
-                .operation,
-            IpcOperation::AgentStart {
-                path: "/tmp/w".into()
-            }
-        );
-        assert_eq!(
-            parse_request(
-                br#"{"v":1,"request_id":"x","op":"agent_stop","session_id":"abc-1","expected_generation":2}"#
-            )
-            .unwrap()
-            .operation,
-            IpcOperation::AgentStop {
-                session_id: "abc-1".into(),
-                expected_generation: 2,
-            }
-        );
-        assert_eq!(
-            parse_request(br#"{"v":1,"request_id":"x","op":"agent_resume","session_id":"abc-1"}"#)
-                .unwrap()
-                .operation,
-            IpcOperation::AgentResume {
-                session_id: "abc-1".into(),
-            }
-        );
-        // Missing/zero fencing, hostile IDs, and unknown fields fail closed.
-        assert!(matches!(
-            parse_request(br#"{"v":1,"request_id":"x","op":"agent_stop","session_id":"abc-1"}"#),
-            Err(IpcError::Malformed(_))
-        ));
-        assert!(matches!(
-            parse_request(
-                br#"{"v":1,"request_id":"x","op":"agent_stop","session_id":"abc-1","expected_generation":0}"#
-            ),
-            Err(IpcError::Malformed(_))
-        ));
-        assert!(matches!(
-            parse_request(br#"{"v":1,"request_id":"x","op":"agent_resume","session_id":"../etc"}"#),
-            Err(IpcError::Malformed(_))
-        ));
-        assert!(matches!(
-            parse_request(br#"{"v":1,"request_id":"x","op":"agent_start","path":""}"#),
-            Err(IpcError::Malformed(_))
-        ));
-        assert!(matches!(
-            parse_request(
-                br#"{"v":1,"request_id":"x","op":"agent_start","path":"/tmp/w","extra":1}"#
-            ),
-            Err(IpcError::Malformed(_))
-        ));
+    fn retired_managed_operations_are_unknown() {
+        for op in [
+            "agent_sessions",
+            "agent_start",
+            "agent_stop",
+            "agent_resume",
+            "agent_promote",
+            "agent_release",
+            "agent_forget",
+        ] {
+            let line = format!(r#"{{"v":1,"request_id":"x","op":"{op}"}}"#);
+            assert!(
+                matches!(
+                    parse_request(line.as_bytes()),
+                    Err(IpcError::UnknownOperation)
+                ),
+                "{op}"
+            );
+        }
     }
 
     #[tokio::test]

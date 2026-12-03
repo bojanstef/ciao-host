@@ -1,9 +1,9 @@
 //! Spec 018 §3-§4: the one mapping from canonical session facts to Live Activity rows.
 //!
-//! Delivery used to reach into the Agent supervisor and the managed directory itself, which put
-//! `notify.rs` above session state rather than beside it. This module is the seam that removed
-//! that: the sweep snapshots both owners, projects them once into an immutable value, and hands
-//! delivery something it can only read.
+//! Delivery used to reach into the Agent supervisor itself, which put `notify.rs` above session
+//! state rather than beside it. This module is the seam that removed that: the sweep snapshots
+//! the session list, projects it once into an immutable value, and hands delivery something it
+//! can only read.
 //!
 //! Only Spec 018 §4's approved facts cross — an opaque session ID, the adapter family, the
 //! workspace label, the turn-opening prompt, and a categorical state — each already cut to its
@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::agent_protocol::{AgentSessionDescriptor, ManagedSessionSummary, TurnState};
+use crate::agent_protocol::{AgentSessionDescriptor, TurnState};
 
 pub(crate) const MAX_LIVE_ACTIVITY_ADAPTER_CHARACTERS: usize = 32;
 pub(crate) const MAX_LIVE_ACTIVITY_DISPLAY_BYTES: usize = 64;
@@ -48,7 +48,6 @@ pub(crate) struct LiveActivityOverview {
 impl LiveActivityOverview {
     pub(crate) fn project(
         descriptors: Vec<AgentSessionDescriptor>,
-        stored: Vec<ManagedSessionSummary>,
         ended: &HashSet<String>,
     ) -> Self {
         let mut facts = HashMap::new();
@@ -64,29 +63,11 @@ impl LiveActivityOverview {
                 },
             );
         }
-        // A persisted record carries the more specific word — `failed` names a crash — so it
-        // overrides a bare end verdict, and the descriptors come last and win.
-        for summary in stored {
-            if summary.presence != "stored" {
-                continue;
-            }
-            facts.insert(
-                summary.session_id,
-                LiveActivitySessionFact {
-                    state: if summary.stored_reason.as_deref() == Some("worker_crash") {
-                        "failed"
-                    } else {
-                        "stopped"
-                    },
-                    labels: None,
-                },
-            );
-        }
+        // The descriptors come last and win.
         for descriptor in descriptors {
-            // A descriptor that only says `unknown` may not mask a concrete verdict another
-            // owner holds: a downgraded row sat on top of the directory's `stopped`/`failed`
-            // and turned every ended managed session into a permanent "Watching". The verdict
-            // keeps the state; the descriptor still contributes the freshest labels.
+            // A descriptor that only says `unknown` may not mask a concrete end verdict: a
+            // downgraded row on top of `stopped` would read as a permanent "Watching". The
+            // verdict keeps the state; the descriptor still contributes the freshest labels.
             let state = match facts.get(&descriptor.session_id) {
                 Some(prior) if state_for(&descriptor) == "unknown" => prior.state,
                 _ => state_for(&descriptor),
@@ -306,12 +287,10 @@ mod tests {
         }
     }
 
-    /// The three answers a session can get, and the precedence between them. A live descriptor
-    /// speaks for its own session; a persisted record speaks only where none does; and a session
-    /// neither owner knows about is `None`, which is how delivery keeps the labels captured at
-    /// opt-in instead of inventing a claim.
+    /// A live descriptor speaks for its own session, and a session nobody knows about is `None`,
+    /// which is how delivery keeps the labels captured at opt-in instead of inventing a claim.
     #[test]
-    fn a_live_descriptor_outranks_a_stored_record_and_an_unknown_session_has_no_fact() {
+    fn a_live_descriptor_carries_its_labels_and_an_unknown_session_has_no_fact() {
         let mut descriptor = fixture_descriptor();
         descriptor.session_id = "session-live".into();
         descriptor.turn = TurnState::Idle;
@@ -319,29 +298,7 @@ mod tests {
         descriptor.workspace_display = "ciao".into();
         descriptor.recent_prompt = Some("Fix the reconnect wedge".into());
 
-        let stored = |session_id: &str, reason: Option<&str>| ManagedSessionSummary {
-            session_id: session_id.to_owned(),
-            presence: "stored".into(),
-            stored_reason: reason.map(str::to_owned),
-            workspace_label: "ciao".into(),
-            process_generation: 1,
-            updated_at: 100,
-        };
-        let mut live_record = stored("session-live", Some("worker_crash"));
-        live_record.presence = "live".into();
-
-        let overview = LiveActivityOverview::project(
-            vec![descriptor],
-            vec![
-                // The same session persisted *and* live: the descriptor is the current truth.
-                stored("session-live", Some("worker_crash")),
-                stored("session-stopped", None),
-                stored("session-crashed", Some("worker_crash")),
-                // A live managed record is not a Live Activity claim; its descriptor is.
-                live_record,
-            ],
-            &HashSet::new(),
-        );
+        let overview = LiveActivityOverview::project(vec![descriptor], &HashSet::new());
 
         let live = overview.fact("session-live").unwrap();
         assert_eq!(live.state, "idle");
@@ -349,11 +306,6 @@ mod tests {
         assert_eq!(labels.agent, "claude");
         assert_eq!(labels.workspace, "ciao");
         assert_eq!(labels.prompt.as_deref(), Some("Fix the reconnect wedge"));
-
-        // A persisted record carries a state and no labels — the row keeps its opt-in ones.
-        assert_eq!(overview.fact("session-stopped").unwrap().state, "stopped");
-        assert!(overview.fact("session-stopped").unwrap().labels.is_none());
-        assert_eq!(overview.fact("session-crashed").unwrap().state, "failed");
 
         assert!(overview.fact("session-never-seen").is_none());
     }
@@ -377,7 +329,6 @@ mod tests {
             "session-swept".to_owned(),
             "session-downgraded".to_owned(),
             "session-revived".to_owned(),
-            "session-crashed".to_owned(),
         ]
         .into();
 
@@ -398,22 +349,7 @@ mod tests {
                         activity: "thinking".into(),
                     },
                 ),
-                descriptor(
-                    "session-crashed",
-                    TurnState::Unknown {
-                        reason_code: "bridge_disconnected".into(),
-                    },
-                ),
             ],
-            // The directory's word is more specific than a bare end verdict and outranks it.
-            vec![ManagedSessionSummary {
-                session_id: "session-crashed".into(),
-                presence: "stored".into(),
-                stored_reason: Some("worker_crash".into()),
-                workspace_label: "ciao".into(),
-                process_generation: 1,
-                updated_at: 100,
-            }],
             &ended,
         );
 
@@ -429,7 +365,6 @@ mod tests {
         assert_eq!(downgraded.labels.as_ref().unwrap().workspace, "fresh-label");
 
         assert_eq!(overview.fact("session-revived").unwrap().state, "active");
-        assert_eq!(overview.fact("session-crashed").unwrap().state, "failed");
 
         // No verdict and no owner: absence still proves nothing.
         assert!(overview.fact("session-never-seen").is_none());
@@ -446,8 +381,7 @@ mod tests {
         descriptor.workspace_display = "🧪".repeat(64);
         descriptor.recent_prompt = Some("🧪".repeat(64));
 
-        let overview =
-            LiveActivityOverview::project(vec![descriptor.clone()], Vec::new(), &HashSet::new());
+        let overview = LiveActivityOverview::project(vec![descriptor.clone()], &HashSet::new());
         let labels = overview.fact("session-1").unwrap().labels.clone().unwrap();
         assert_eq!(labels.agent.len(), MAX_LIVE_ACTIVITY_ADAPTER_CHARACTERS);
         assert!(labels.workspace.len() <= MAX_LIVE_ACTIVITY_DISPLAY_BYTES);
@@ -465,7 +399,7 @@ mod tests {
         for absent in [None, Some(String::new()), Some("\t\u{202e}\n".into())] {
             let mut empty = descriptor.clone();
             empty.recent_prompt = absent;
-            let overview = LiveActivityOverview::project(vec![empty], Vec::new(), &HashSet::new());
+            let overview = LiveActivityOverview::project(vec![empty], &HashSet::new());
             assert!(
                 overview
                     .fact("session-1")

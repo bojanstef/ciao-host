@@ -18,7 +18,6 @@ use crate::{
         read_verified_archive, refuse_if_active_work, restore_previous, signature_path,
         stable_binary_path, stage_and_swap, swap_with_previous, valid_release_version,
     },
-    ipc,
     ipc::{
         DaemonStatus, request_create_pairing, request_pairing_status, request_status,
         request_status_from, request_unpair,
@@ -59,7 +58,7 @@ enum Command {
     /// Pair this host to local Orca. Pipe an Orca runtime pairing link into stdin.
     #[command(name = "orca-pair")]
     OrcaPair,
-    /// Explicit host links and remote managed-agent work (JSON output)
+    /// Explicit host links and remote agent work (JSON output)
     Peers {
         #[command(subcommand)]
         action: crate::peer_cli::Command,
@@ -111,7 +110,7 @@ enum Command {
         #[arg(long)]
         release_base: Option<String>,
     },
-    /// Manage agent integrations and Ciao-managed sessions
+    /// Manage agent integrations
     Agent {
         #[command(subcommand)]
         action: AgentCommand,
@@ -167,38 +166,6 @@ enum AgentCommand {
         /// Print the usage result as JSON
         #[arg(long)]
         json: bool,
-    },
-    /// List Ciao-managed agent sessions
-    Sessions,
-    /// Start a Ciao-managed session in a workspace directory (default: current directory)
-    Start {
-        /// Workspace directory for the managed session
-        path: Option<PathBuf>,
-    },
-    /// Stop a live Ciao-managed session; it remains stored and resumable
-    Stop {
-        /// Managed session ID from `ciao agent sessions`
-        session_id: String,
-    },
-    /// Forget a stored Ciao-managed session; the conversation stays resumable in Claude
-    Forget {
-        /// Managed session ID from `ciao agent sessions`
-        session_id: String,
-    },
-    /// Resume a stored Ciao-managed session
-    Resume {
-        /// Managed session ID from `ciao agent sessions`
-        session_id: String,
-    },
-    /// Adopt a read-only attached Claude session so you can message it from Ciao
-    Promote {
-        /// Attached session ID from `ciao agent sessions`
-        session_id: String,
-    },
-    /// Hand a Ciao-managed session back to your own Claude and stop managing it
-    Release {
-        /// Managed session ID from `ciao agent sessions`
-        session_id: String,
     },
 }
 
@@ -361,135 +328,9 @@ async fn agent_command(paths: &CiaoPaths, action: AgentCommand) -> Result<()> {
                 format_agent_usage(&result)
             }
         }
-        AgentCommand::Sessions => {
-            let rows = ipc::request_agent_sessions(&paths.socket_file)
-                .await
-                .context(
-                    "The Ciao daemon is not reachable. Run `ciao setup` or check `ciao status`.",
-                )?;
-            if rows.is_empty() {
-                "No agent sessions. Start one with `ciao agent start`.".into()
-            } else {
-                rows.iter()
-                    .map(|row| {
-                        let detail = match row.stored_reason.as_deref() {
-                            Some(reason) => format!("{} ({reason})", row.presence),
-                            None => row.presence.clone(),
-                        };
-                        format!(
-                            "{}  {}  {}  gen {}  {}",
-                            row.session_id,
-                            row.topology,
-                            detail,
-                            row.process_generation,
-                            row.workspace_label
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-        }
-        AgentCommand::Start { path } => {
-            let workspace = match path {
-                Some(path) => path,
-                None => std::env::current_dir().context("resolve the current directory")?,
-            };
-            let workspace = workspace
-                .canonicalize()
-                .context("the workspace directory does not exist")?;
-            let outcome =
-                ipc::request_agent_start(&paths.socket_file, &workspace.to_string_lossy()).await?;
-            lifecycle_message("start", &outcome)
-        }
-        AgentCommand::Stop { session_id } => {
-            // The stop is fenced against the session's current generation so a
-            // raced resume cannot be stopped blindly.
-            let rows = ipc::request_agent_sessions(&paths.socket_file).await?;
-            let Some(row) = rows.iter().find(|row| row.session_id == session_id) else {
-                bail!("No managed session with that ID. See `ciao agent sessions`.");
-            };
-            let outcome =
-                ipc::request_agent_stop(&paths.socket_file, &session_id, row.process_generation)
-                    .await?;
-            lifecycle_message("stop", &outcome)
-        }
-        AgentCommand::Resume { session_id } => {
-            let outcome = ipc::request_agent_resume(&paths.socket_file, &session_id).await?;
-            lifecycle_message("resume", &outcome)
-        }
-        AgentCommand::Forget { session_id } => {
-            let outcome = ipc::request_agent_forget(&paths.socket_file, &session_id).await?;
-            match (outcome.state.as_str(), outcome.reason_code.as_deref()) {
-                // Says what was and was not given up, because the word "forget" does not
-                // distinguish them and the conversation surviving is the whole point.
-                ("accepted", _) =>
-                    "Forgotten. Ciao dropped its record of that session; the conversation itself is untouched and still resumable with `claude --resume`.".into(),
-                (_, Some("already_live")) =>
-                    "That session is running. Stop it first with `ciao agent stop`, then forget it.".into(),
-                (_, Some("unknown_session")) =>
-                    "No managed session with that ID. See `ciao agent sessions`.".into(),
-                _ => lifecycle_message("forget", &outcome),
-            }
-        }
-        AgentCommand::Promote { session_id } => {
-            let outcome = ipc::request_agent_promote(&paths.socket_file, &session_id).await?;
-            match (outcome.state.as_str(), outcome.reason_code.as_deref()) {
-                ("accepted", _) => format!(
-                    "Taken over. Ciao ended the terminal session and resumed that conversation as a managed one{}, so you can message it from your phone.",
-                    outcome
-                        .session_id
-                        .as_deref()
-                        .map(|id| format!(": {id}"))
-                        .unwrap_or_default()
-                ),
-                (_, Some("terminal_owner_live")) =>
-                    "That Claude did not exit when asked, so Ciao stopped rather than become a second writer on the same conversation. Quit it and try again.".into(),
-                (_, Some("no_vendor_session")) =>
-                    "That session has not taken a turn yet, so there is nothing for Ciao to resume. Send it a prompt in the terminal first.".into(),
-                (_, Some("promotion_unsupported")) =>
-                    "Only attached Claude sessions need promoting. Pi already accepts messages from Ciao.".into(),
-                (_, Some("workspace_path_unknown")) =>
-                    "Ciao does not know where that session is running, so it cannot start a worker there. Reconnect it under a current Ciao host.".into(),
-                _ => lifecycle_message("promote", &outcome),
-            }
-        }
-        AgentCommand::Release { session_id } => {
-            let outcome = ipc::request_agent_release(&paths.socket_file, &session_id).await?;
-            match (
-                outcome.state.as_str(),
-                outcome.vendor_session_id.as_deref(),
-                outcome.handback_session.as_deref(),
-            ) {
-                // Where it is, not what to type. The command stays as a second line because a
-                // terminal session can be closed, and then the ID is the only way back.
-                ("accepted", Some(vendor), Some(session)) => format!(
-                    "Released into a terminal session. Attach it from Ciao, or here:\n\n  tmux attach -t ={session}\n\nIf that session is gone, the conversation is still yours:\n\n  claude --resume {vendor}\n\nCiao has stopped managing it and will not resume it again."
-                ),
-                ("accepted", Some(vendor), None) => format!(
-                    "Released, but no terminal session could be started for it. This session is still yours to continue in Claude:\n\n  claude --resume {vendor}\n\nCiao has stopped managing it and will not resume it again."
-                ),
-                ("accepted", None, _) => "Released.".into(),
-                _ => lifecycle_message("release", &outcome),
-            }
-        }
     };
     println!("{message}");
     Ok(())
-}
-
-fn lifecycle_message(verb: &str, outcome: &ipc::LifecycleResult) -> String {
-    if outcome.state == "accepted" {
-        match (&outcome.session_id, outcome.process_generation) {
-            (Some(session_id), Some(generation)) => {
-                format!("Managed {verb} accepted: {session_id} (generation {generation})")
-            }
-            (Some(session_id), None) => format!("Managed {verb} accepted: {session_id}"),
-            _ => format!("Managed {verb} accepted"),
-        }
-    } else {
-        let reason = outcome.reason_code.as_deref().unwrap_or("unknown_reason");
-        format!("Managed {verb} refused: {reason}")
-    }
 }
 
 async fn default_command(paths: &CiaoPaths) -> Result<()> {
@@ -855,8 +696,6 @@ async fn install_command(paths: &CiaoPaths, arguments: InstallArguments) -> Resu
             bail!("--rollback takes no other installer options");
         }
         println!("Rolling back to the previous Ciao version…");
-        let chats = ManagedChatsToRestore::capture(paths).await;
-        chats.announce();
         swap_with_previous(paths)?;
         if let Err(error) =
             setup_service_and_check_health(paths, &stable_binary_path(paths), None).await
@@ -865,10 +704,8 @@ async fn install_command(paths: &CiaoPaths, arguments: InstallArguments) -> Resu
             // version that just failed its health check.
             let _ = swap_with_previous(paths);
             let _ = setup_service_and_check_health(paths, &stable_binary_path(paths), None).await;
-            chats.restore().await;
             return Err(error.context("rollback failed; the newer version was restored"));
         }
-        chats.restore().await;
         println!("Rollback complete.");
         return Ok(());
     }
@@ -957,82 +794,6 @@ fn terminal_devices(status: &DaemonStatus) -> String {
     match status.active_terminal_devices.as_deref() {
         Some([]) | None => String::new(),
         Some(devices) => format!(" ({})", devices.join(", ")),
-    }
-}
-
-/// Exactly the sessions the restart will take down and this run can start again: Ciao's own
-/// workers, currently live. An attached session runs in the operator's own terminal and Ciao
-/// only observes it — a restart does not stop it and resuming it is not Ciao's to do. A stored
-/// session was already not running, and starting one nobody asked for is not restoration.
-fn live_managed_ids(rows: Vec<ipc::ManagedSessionRow>) -> Vec<String> {
-    rows.into_iter()
-        .filter(|row| row.topology == "managed" && row.presence == "live")
-        .map(|row| row.session_id)
-        .collect()
-}
-
-/// The managed chats a restart is about to demote, so the same run can put them back.
-///
-/// A starting daemon stores every record still marked live with the reason `daemon_restart`: the
-/// conversation keeps its history and comes back on command. That is what makes an update
-/// recoverable rather than destructive, and why the installer no longer refuses over one. The
-/// exception no design closes is a reply being generated at that moment — it dies with its
-/// worker — so the intent is said out loud before anything moves.
-struct ManagedChatsToRestore {
-    socket: PathBuf,
-    session_ids: Vec<String>,
-}
-
-impl ManagedChatsToRestore {
-    /// An unreachable daemon has nothing live, and a listing this build cannot read is not
-    /// evidence that it does. Either way there is nothing to put back.
-    async fn capture(paths: &CiaoPaths) -> Self {
-        let session_ids = live_managed_ids(
-            ipc::request_agent_sessions(&paths.socket_file)
-                .await
-                .unwrap_or_default(),
-        );
-        Self {
-            socket: paths.socket_file.clone(),
-            session_ids,
-        }
-    }
-
-    fn announce(&self) {
-        if !self.session_ids.is_empty() {
-            println!(
-                "{} managed chat(s) are live. The restart stops them and this run resumes them with their history; a reply being written right now is lost.",
-                self.session_ids.len()
-            );
-        }
-    }
-
-    /// Runs after the daemon is healthy again, on the failed path too: a rollback restarts the
-    /// daemon exactly as an install does, so the chats were demoted either way. A resume that
-    /// refuses is reported and skipped — the update is done, and the app can still resume it.
-    async fn restore(self) {
-        let mut resumed = 0;
-        for session_id in &self.session_ids {
-            match ipc::request_agent_resume(&self.socket, session_id).await {
-                Ok(outcome) if outcome.state == "accepted" => resumed += 1,
-                // A daemon that resumes the chats its own start stored (`take_restart_resumable`)
-                // has usually done this already, so finding one live is success. Kept for the
-                // rollback path, where the restarted daemon may be one that does not.
-                Ok(outcome) if outcome.reason_code.as_deref() == Some("already_live") => {
-                    resumed += 1
-                }
-                Ok(outcome) => println!(
-                    "Could not resume {session_id}: {}. Resume it from the app.",
-                    outcome.reason_code.as_deref().unwrap_or("unknown_reason")
-                ),
-                Err(error) => {
-                    println!("Could not resume {session_id}: {error}. Resume it from the app.")
-                }
-            }
-        }
-        if resumed > 0 {
-            println!("Resumed {resumed} managed chat(s).");
-        }
     }
 }
 
@@ -1195,21 +956,11 @@ async fn run_verified_install(
             &signature_path(archive_path),
         )
     })?;
-    // Captured after verification, because a bad archive never restarts anything, and before the
-    // swap, because that is the last moment the old daemon can still be asked what was live.
-    let chats = ManagedChatsToRestore::capture(paths).await;
-    chats.announce();
     let had_previous = spinning(&format!("Installing Ciao {version}"), || {
         stage_and_swap(paths, &entries, Some(version))
     })?;
 
-    let result = match setup_service_and_check_health(
-        paths,
-        &stable_binary_path(paths),
-        Some(version),
-    )
-    .await
-    {
+    match setup_service_and_check_health(paths, &stable_binary_path(paths), Some(version)).await {
         Ok(()) => {
             println!(
                 "Ciao {version} is installed at {} and healthy.",
@@ -1234,11 +985,7 @@ async fn run_verified_install(
         Err(error) => Err(error.context(
             "the fresh install failed its health check; no previous version exists to restore",
         )),
-    };
-    // Both arms above have restarted the daemon — the failing one twice, into the previous
-    // version — so the chats it demoted are put back whichever version ended up running.
-    chats.restore().await;
-    result
+    }
 }
 
 /// `Verifying archive… ⠹` → `Verifying archive… done`. The same line the download draws, for the
@@ -1358,6 +1105,14 @@ async fn reset_command(paths: &CiaoPaths, yes: bool) -> Result<()> {
 }
 
 fn reset_identity_files(paths: &CiaoPaths) -> Result<()> {
+    // The workspace key names a peer grant's checkout (Spec 033 §2.1), and the retired managed
+    // record may still hold the key it was migrated from; a reset forgets both.
+    let workspace_key_file = paths
+        .state_dir
+        .join(crate::workspace_scan::WORKSPACE_KEY_FILE_NAME);
+    let legacy_managed_file = paths
+        .state_dir
+        .join(crate::workspace_scan::LEGACY_AGENT_MANAGED_FILE_NAME);
     for file in [
         // Revoke delegation before removing the identity. If this fails, a later setup
         // must not give a fresh host identity the old grants.
@@ -1367,7 +1122,8 @@ fn reset_identity_files(paths: &CiaoPaths) -> Result<()> {
         &paths.credentials_file,
         &paths.paired_devices_file,
         &paths.agent_metadata_file,
-        &paths.agent_managed_file,
+        &workspace_key_file,
+        &legacy_managed_file,
         &paths.config_file,
         &paths.socket_file,
         &paths.agent_socket_file,
@@ -1925,30 +1681,6 @@ mod tests {
         assert!(Cli::try_parse_from(["ciao", "update", "--version", "0.1.9"]).is_err());
     }
 
-    /// What the installer promises to put back. Missing a live managed chat leaves it stopped
-    /// after an update that said it would resume it; picking up an attached one would try to
-    /// start a conversation running in someone's own terminal, which Ciao does not own.
-    #[test]
-    fn only_ciaos_own_live_workers_are_restored_after_a_restart() {
-        let row = |session_id: &str, topology: &str, presence: &str| ipc::ManagedSessionRow {
-            session_id: session_id.into(),
-            presence: presence.into(),
-            stored_reason: None,
-            workspace_label: "ciao".into(),
-            process_generation: 1,
-            updated_at: 0,
-            topology: topology.into(),
-        };
-        let ids = live_managed_ids(vec![
-            row("live-managed", "managed", "live"),
-            row("stored-managed", "managed", "stored"),
-            row("live-attached", "attached", "live"),
-            row("second-live", "managed", "live"),
-        ]);
-        assert_eq!(ids, vec!["live-managed", "second-live"]);
-        assert!(live_managed_ids(Vec::new()).is_empty());
-    }
-
     #[test]
     fn update_resolves_this_target_and_stops_when_already_current() {
         let manifest = crate::install::parse_manifest(
@@ -1990,7 +1722,7 @@ mod tests {
         assert!(Cli::try_parse_from(["ciao", "agent", "status", "pi"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "claude"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "status", "claude"]).is_ok());
-        assert!(Cli::try_parse_from(["ciao", "agent", "install", "claude-managed"]).is_ok());
+        assert!(Cli::try_parse_from(["ciao", "agent", "install", "claude-managed"]).is_err());
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "codex"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "status", "codex"]).is_ok());
         assert!(Cli::try_parse_from(["ciao", "agent", "install", "agy"]).is_ok());

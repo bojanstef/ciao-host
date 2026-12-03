@@ -1,4 +1,10 @@
-//! Real CLI cancellation with a synthetic npm. No service, registry or user configuration.
+//! Real CLI cancellation while `ciao agent install claude` waits on a hung vendor version probe.
+//! No service, registry or user configuration.
+//!
+//! These replaced the npm-group tests when the managed runtime and its npm install were retired
+//! (Spec 033). The version probe is bounded by its own timeout and was never in a process group
+//! of its own, so what is asserted is the CLI's half: it answers the signal at once with the
+//! conventional code and installs nothing.
 use std::{
     fs,
     io::{Read, Write},
@@ -16,14 +22,11 @@ use nix::{
 
 struct OwnedProcesses {
     cli: Child,
-    npm: Vec<i32>,
 }
 
 impl Drop for OwnedProcesses {
     fn drop(&mut self) {
-        if let Some(pid) = self.npm.first() {
-            let _ = killpg(Pid::from_raw(*pid), Signal::SIGKILL);
-        }
+        // The synthetic version probe and its sleeper inherit the fixture CLI's group.
         let _ = killpg(Pid::from_raw(self.cli.id() as i32), Signal::SIGKILL);
         let _ = self.cli.kill();
         let _ = self.cli.wait();
@@ -43,16 +46,21 @@ fn exercise(inherited_ignore: bool, interruption: Signal, expected_code: i32) {
     let home = fs::canonicalize(root.path()).unwrap();
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
-    let ready = home.join("npm-pids");
-    let later = home.join("attached-ran");
-    script(&bin.join("node"), "#!/bin/sh\nexit 0\n");
+    let ready = home.join("probe-pids");
+    let later = home.join("second-version-probe");
     script(
         &bin.join("claude"),
-        "#!/bin/sh\necho reached > \"$TEST_ATTACHED\"\necho 2.1.314\n",
-    );
-    script(
-        &bin.join("npm"),
-        "#!/bin/sh\ntrap '' INT TERM\nsleep 60 &\necho \"$$ $!\" > \"$TEST_READY\"\nwait\n",
+        r#"#!/bin/sh
+[ "$1" = "--version" ] || exit 1
+if [ -f "$TEST_READY" ]; then
+    touch "$TEST_SECOND_PROBE"
+    exit 1
+fi
+trap '' INT TERM
+sleep 60 &
+echo "$$ $!" > "$TEST_READY"
+wait
+"#,
     );
     // A shell trap gives exec an ignored SIGINT without unsafe pre-exec hooks in the test.
     let mut command = Command::new("/bin/sh");
@@ -72,14 +80,13 @@ fn exercise(inherited_ignore: bool, interruption: Signal, expected_code: i32) {
         .env("HOME", &home)
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("TEST_READY", &ready)
-        .env("TEST_ATTACHED", &later)
+        .env("TEST_SECOND_PROBE", &later)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     let mut processes = OwnedProcesses {
         cli: command.spawn().unwrap(),
-        npm: Vec::new(),
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -89,19 +96,21 @@ fn exercise(inherited_ignore: bool, interruption: Signal, expected_code: i32) {
                 .filter_map(|p| p.parse().ok())
                 .collect();
             if pids.len() == 2 {
-                processes.npm = pids;
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "fixture npm did not start");
+        assert!(
+            Instant::now() < deadline,
+            "fixture version probe did not start"
+        );
         assert!(
             processes.cli.try_wait().unwrap().is_none(),
-            "CLI exited before fixture npm"
+            "CLI exited before the fixture version probe"
         );
         thread::sleep(Duration::from_millis(5));
     }
-    // Signal the CLI alone. It must terminate its own npm group, not rely on the terminal
-    // delivering another signal to the child or accidentally kill an unrelated daemon.
+    // Signal the CLI alone, not the terminal's whole foreground group: the probe ignores both
+    // signals, so only the CLI's own handling can end the command before the probe's timeout.
     kill(Pid::from_raw(processes.cli.id() as i32), interruption).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let status = loop {
@@ -114,26 +123,12 @@ fn exercise(inherited_ignore: bool, interruption: Signal, expected_code: i32) {
     assert_eq!(status.code(), Some(expected_code));
     assert!(
         !later.exists(),
-        "cancellation must not run the next component"
+        "cancellation must not continue to a second version probe"
     );
-    for pid in &processes.npm {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while kill(Pid::from_raw(*pid), None).is_ok() {
-            // A killed orphan may await init's reaper in minimal Linux test containers.
-            #[cfg(target_os = "linux")]
-            if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-                s.split_once(") ")
-                    .is_some_and(|(_, fields)| fields.starts_with("Z "))
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "npm process {pid} survived cancellation"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
+    assert!(
+        !home.join(".claude/skills").exists(),
+        "cancellation must not install hooks"
+    );
 }
 
 #[test]

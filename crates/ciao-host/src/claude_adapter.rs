@@ -181,6 +181,7 @@ fn decode_heartbeat_frame(value: &Value) -> Result<DecodedHeartbeat, AgentProtoc
 }
 
 impl AttachedAgentAdapter for ClaudeAttachedAdapter {
+    #[cfg(test)]
     fn configuration_source(&self) -> crate::agent_adapter::ConfigurationSource {
         crate::agent_adapter::ConfigurationSource::ExistingProcess
     }

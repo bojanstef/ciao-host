@@ -17,10 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nix::{
-    sys::signal::{Signal, kill},
-    unistd::Pid,
-};
+use nix::{sys::signal::kill, unistd::Pid};
 
 use crate::workspace::{read_capped, run_bounded};
 
@@ -33,11 +30,6 @@ pub(crate) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const MAX_VERSION_PROBE_BYTES: usize = 4 * 1024;
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// How long `request_exit` waits for a SIGTERMed process to go away, as a poll interval and a
-/// count rather than a deadline, because the poll is the only way to observe the exit.
-const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const EXIT_POLL_ATTEMPTS: usize = 50;
-
 pub(crate) fn ps_binary() -> Option<&'static Path> {
     [Path::new("/bin/ps"), Path::new("/usr/bin/ps")]
         .into_iter()
@@ -45,7 +37,6 @@ pub(crate) fn ps_binary() -> Option<&'static Path> {
 }
 
 pub(crate) struct BoundedProcessOutput {
-    pub(crate) status_success: bool,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stdout_truncated: bool,
 }
@@ -72,9 +63,9 @@ pub(crate) async fn run_bounded_inheriting(
         .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
     let outcome = tokio::time::timeout(deadline, async move {
         let (stdout, stdout_truncated) = read_capped(stdout, stdout_cap).await;
-        let status = child.wait().await?;
+        // Reaped for its exit, not judged by it: `lsof -t` exits 1 when nothing holds the file.
+        child.wait().await?;
         Ok::<_, io::Error>(BoundedProcessOutput {
-            status_success: status.success(),
             stdout,
             stdout_truncated,
         })
@@ -483,28 +474,6 @@ pub(crate) async fn arguments(pid: u32) -> Option<Vec<String>> {
     None
 }
 
-/// Returns `(pid, argv)` for same-user processes without spawning `ps` where supported (macOS
-/// `proc_listpids` + `KERN_PROCARGS2`), or `None` when callers should fall back to bounded `ps`.
-#[cfg(target_os = "macos")]
-pub(crate) async fn same_user_arguments(deadline: Duration) -> Option<Vec<(u32, Vec<String>)>> {
-    tokio::time::timeout(
-        deadline,
-        tokio::task::spawn_blocking(|| {
-            let pids = ciao_native_process::same_user_process_ids()?;
-            let mut entries = Vec::with_capacity(pids.len());
-            for pid in pids {
-                if let Some(args) = ciao_native_process::native_arguments(pid) {
-                    entries.push((pid, args));
-                }
-            }
-            Some(entries)
-        }),
-    )
-    .await
-    .ok()?
-    .ok()?
-}
-
 #[cfg(any(target_os = "linux", test))]
 const MAX_PROCESS_ARGUMENT_BYTES: usize = 64 * 1024;
 #[cfg(any(target_os = "linux", test))]
@@ -774,41 +743,6 @@ pub(crate) fn exists(pid: u32) -> bool {
         .is_some_and(|pid| kill(Pid::from_raw(pid), None).is_ok())
 }
 
-/// Asks the process holding a terminal to exit, so its conversation can be taken over or its
-/// session closed.
-///
-/// `SIGTERM`, never `SIGKILL`: the agent exits the way it would on `/exit`, which fires its
-/// own end-of-session hook and lets Ciao downgrade the attached row honestly rather than
-/// leaving one that still claims to be live. It also gives the agent its chance to finish
-/// writing the transcript a managed worker is about to resume.
-///
-/// Returns whether the process is gone. A terminal that ignores the request refuses the
-/// takeover, because the alternative is two processes appending to one conversation.
-///
-/// Bounded: this runs inside a lifecycle request a phone is waiting on.
-pub(crate) async fn request_exit(pid: u32) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if !exists(pid) {
-        return true;
-    }
-    if kill(Pid::from_raw(raw), Signal::SIGTERM).is_err() {
-        // Losing the race between the check and the request is success, not failure.
-        return !exists(pid);
-    }
-    for _ in 0..EXIT_POLL_ATTEMPTS {
-        if !exists(pid) {
-            return true;
-        }
-        tokio::time::sleep(EXIT_POLL_INTERVAL).await;
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -944,51 +878,6 @@ mod tests {
             .expect("test sleeper must spawn")
     }
 
-    /// Spawns a terminal owner that installs `trap_action` for SIGTERM, and returns its pid only
-    /// once that trap is actually armed.
-    ///
-    /// Two things here are load-bearing rather than incidental. The owner is deliberately **not**
-    /// this test's child: `request_exit`'s real callers ask a user-launched process to exit and it
-    /// is reaped by its own parent, whereas a direct child of this test would linger as an
-    /// unreaped zombie — which still answers `kill(pid, 0)`, so it would never be observed to exit
-    /// and every assertion below would read backwards. And the returned pid is withheld until the
-    /// owner writes its ready marker, because a SIGTERM that arrives before the `trap` line runs
-    /// is handled by the default action; that race made an owner which ignores SIGTERM look like
-    /// one that honours it.
-    fn spawn_orphan(directory: &Path, trap_action: &str) -> u32 {
-        let script = directory.join("owner.sh");
-        let ready = directory.join("ready");
-        fs::write(
-            &script,
-            format!(
-                "trap '{trap_action}' TERM\nprintf armed > \"{}\"\nsleep 30 &\nwait\n",
-                ready.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("'{}' >/dev/null 2>&1 & printf %s \"$!\"", script.display()),
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .expect("test orphan must spawn");
-        let pid: u32 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .expect("the shell must report the background pid");
-        for _ in 0..500 {
-            if ready.exists() {
-                return pid;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("test orphan {pid} never armed its SIGTERM trap");
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_executable_refers_to_the_running_inode_not_relative_argv_or_replaced_install() {
@@ -1032,56 +921,6 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-    }
-
-    #[tokio::test]
-    async fn request_exit_asks_with_sigterm_so_the_owner_can_flush_its_transcript() {
-        let temp = tempdir().unwrap();
-        let flushed = temp.path().join("flushed");
-        // A SIGKILLed process cannot run a trap, so this marker existing is the proof that the
-        // owner was *asked*: that is what lets the agent fire its end-of-session hook and finish
-        // writing the transcript a managed worker is about to resume.
-        let pid = spawn_orphan(
-            temp.path(),
-            &format!("printf gone > \"{}\"; exit 0", flushed.display()),
-        );
-        assert!(exists(pid), "precondition: the terminal owner is live");
-        assert!(!flushed.exists(), "precondition: nothing has signalled yet");
-
-        assert!(request_exit(pid).await, "a SIGTERM-able owner must exit");
-        assert!(!exists(pid), "the owner must actually be gone");
-        assert!(
-            flushed.exists(),
-            "the owner must have been SIGTERMed, not SIGKILLed"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_owner_that_ignores_the_request_refuses_the_takeover() {
-        let temp = tempdir().unwrap();
-        // Refusal is the safety property: the alternative to giving up here is two processes
-        // appending to one conversation.
-        let pid = spawn_orphan(temp.path(), "");
-        assert!(exists(pid), "precondition: the terminal owner is live");
-
-        assert!(
-            !request_exit(pid).await,
-            "an owner still alive after the bounded wait must refuse the takeover"
-        );
-        assert!(exists(pid), "precondition: it refused by surviving");
-        kill(Pid::from_raw(i32::try_from(pid).unwrap()), Signal::SIGKILL).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_already_dead_owner_is_success_not_refusal() {
-        let mut child = spawn_sleeper();
-        let pid = child.id();
-        child.kill().unwrap();
-        child.wait().unwrap();
-
-        // Racing the owner to its own exit is the common case on a busy host: the takeover asked
-        // for something that has already happened, which must not read as "the terminal refused".
-        assert!(request_exit(pid).await);
     }
 
     #[tokio::test]
@@ -1328,11 +1167,16 @@ mod tests {
         assert!(start_fingerprint(own, 1).await.is_none());
     }
 
-    #[tokio::test]
-    async fn zero_and_init_pids_are_never_treated_as_live_or_signalled() {
+    #[test]
+    fn zero_pid_is_never_treated_as_live() {
         assert!(!exists(0));
-        assert!(!request_exit(0).await);
-        assert!(!request_exit(1).await);
+    }
+
+    #[test]
+    fn pid_zero_is_never_treated_as_live() {
+        // `kill(0, None)` probes the caller's own process group, so only the guard stops a
+        // missing PID from reading as a live process.
+        assert!(!exists(0));
     }
 
     #[test]

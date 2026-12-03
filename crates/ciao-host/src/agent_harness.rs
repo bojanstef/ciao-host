@@ -5,7 +5,7 @@
 //! refresh. CLI setup, `ciao agent`, the Spec 029 status probe, and daemon startup all iterate
 //! `PRODUCTION_HARNESSES` instead of duplicating per-vendor branches.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 
 use crate::{
     agent_adapter::{AgentHarness, HarnessFuture},
@@ -19,10 +19,7 @@ use crate::{
     claude_integration::{
         ClaudeIntegrationStatus, claude_integration_status, claude_integration_status_with_version,
         install_claude_plugin, installed_claude_version, refresh_installed_claude_plugin,
-        uninstall_claude_plugin,
-    },
-    claude_managed_integration::{
-        install_managed_claude, managed_claude_status, uninstall_managed_claude,
+        require_pinned_claude_version, uninstall_claude_plugin,
     },
     codex_adapter::PINNED_CODEX_VERSION,
     codex_integration::{
@@ -145,49 +142,30 @@ pub(crate) fn opencode_state(status: OpencodeIntegrationStatus) -> Option<Integr
     })
 }
 
-pub(crate) fn install_claude_components(
-    install_attached: impl FnOnce() -> Result<()>,
-    install_managed: impl FnOnce() -> Result<()>,
-) -> Result<String> {
-    let managed = install_managed();
-    let attached = install_attached();
-    match (attached, managed) {
-        (Ok(()), Ok(())) => Ok("✓ Claude is set up. The Agents tab can start sessions on this host, and sessions you start in your own terminal appear in the app too.".into()),
-        (Err(reason), Ok(())) => Ok(format!(
-            "✓ Managed Claude runtime installed — the Agents tab can start sessions on this host.\n○ Read-only hooks skipped: {reason:#}.\n  Sessions you start in your own terminal won't appear in the app; everything the Agents tab starts will."
-        )),
-        (Ok(()), Err(error)) => {
-            Err(error
-                .context("Claude's read-only hooks are installed, but the managed runtime is not"))
+/// Where the retired managed Claude runtime (Spec 033 §2.1) kept its SDK and worker: one
+/// Ciao-owned directory under the state directory, on macOS and Linux alike.
+const RETIRED_MANAGED_RUNTIME_DIR: &str = "managed";
+
+/// Removes the retired managed Claude runtime, if an older Ciao left one. Only Ciao's own
+/// directory goes; Claude's installation, configuration and sessions are never touched.
+pub(crate) fn remove_retired_managed_runtime(state_dir: &std::path::Path) -> Result<bool> {
+    let root = state_dir.join(RETIRED_MANAGED_RUNTIME_DIR);
+    match std::fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {}", root.display()));
         }
-        (Err(attached), Err(managed)) => Err(anyhow!(
-            "neither Claude component could be installed; read-only hooks: {attached:#}; managed runtime: {managed:#}"
-        )),
     }
+    std::fs::remove_dir_all(&root)
+        .with_context(|| format!("remove the retired managed runtime {}", root.display()))?;
+    Ok(true)
 }
 
-pub(crate) fn uninstall_claude_components(
-    uninstall_attached: impl FnOnce() -> Result<bool>,
-    uninstall_managed: impl FnOnce() -> Result<bool>,
-) -> Result<bool> {
-    let managed = uninstall_managed();
-    let attached = uninstall_attached();
-    match (attached, managed) {
-        (Ok(attached), Ok(managed)) => Ok(attached || managed),
-        (Err(error), Ok(managed_removed)) => Err(error.context(if managed_removed {
-            "the managed runtime was removed, but the read-only hooks were not"
-        } else {
-            "the managed runtime was not installed, and the read-only hooks could not be removed"
-        })),
-        (Ok(attached_removed), Err(error)) => Err(error.context(if attached_removed {
-            "the read-only hooks were removed, but the managed runtime was not"
-        } else {
-            "the read-only hooks were not installed, and the managed runtime could not be removed"
-        })),
-        (Err(attached), Err(managed)) => Err(anyhow!(
-            "neither Claude component could be removed; read-only hooks: {attached:#}; managed runtime: {managed:#}"
-        )),
-    }
+pub(crate) fn claude_pin_miss_note(reason: &anyhow::Error) -> String {
+    format!(
+        "○ Claude read-only hooks skipped: {reason:#}.\n  Your own Claude sessions won't appear in the app until Ciao on this host supports that version. Nothing else about Ciao is affected."
+    )
 }
 
 pub(crate) fn codex_pin_miss_note(reason: &anyhow::Error) -> String {
@@ -208,9 +186,9 @@ pub(crate) fn opencode_pin_miss_note(reason: &anyhow::Error) -> String {
     )
 }
 
-pub(crate) fn format_claude_status(attached: &str, managed: &str) -> String {
+pub(crate) fn format_claude_status(attached: &str) -> String {
     format!(
-        "Ciao Claude integrations:\n  Attached hooks (read-only, Claude Code {PINNED_CLAUDE_VERSION}+): {attached}\n  Managed runtime (headless, no terminal window): {managed}"
+        "Ciao Claude integration:\n  Attached hooks (read-only, Claude Code {PINNED_CLAUDE_VERSION}+): {attached}"
     )
 }
 
@@ -228,7 +206,7 @@ impl AgentHarness for ClaudeHarness {
     }
 
     fn drift_vendors(&self) -> &'static [&'static str] {
-        &["claude", "claude-managed"]
+        &["claude"]
     }
 
     fn detect(&self, paths: &CiaoPaths) -> bool {
@@ -237,10 +215,18 @@ impl AgentHarness for ClaudeHarness {
 
     fn install<'a>(&'a self, paths: &'a CiaoPaths) -> HarnessFuture<'a, Result<String>> {
         Box::pin(async move {
-            let managed = install_managed_claude(paths).await;
             let paths = paths.clone();
-            tokio::task::spawn_blocking(move || {
-                install_claude_components(|| install_claude_plugin(&paths).map(|_| ()), || managed)
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                // Best effort: a leftover runtime costs disk, not correctness, so it never
+                // stands between the operator and working hooks.
+                if let Err(error) = remove_retired_managed_runtime(&paths.state_dir) {
+                    tracing::warn!(error = %format!("{error:#}"), "retired managed runtime left in place");
+                }
+                if let Err(reason) = require_pinned_claude_version(&paths) {
+                    return Ok(claude_pin_miss_note(&reason));
+                }
+                install_claude_plugin(&paths)?;
+                Ok("✓ Claude is set up. Sessions you start in your own terminal appear in the app.".into())
             })
             .await
             .context("install attached Claude hooks")?
@@ -251,10 +237,9 @@ impl AgentHarness for ClaudeHarness {
         Box::pin(async move {
             let paths = paths.clone();
             let removed = tokio::task::spawn_blocking(move || {
-                uninstall_claude_components(
-                    || uninstall_claude_plugin(&paths),
-                    || uninstall_managed_claude(&paths),
-                )
+                let hooks = uninstall_claude_plugin(&paths)?;
+                let runtime = remove_retired_managed_runtime(&paths.state_dir)?;
+                anyhow::Ok(hooks || runtime)
             })
             .await
             .context("uninstall Claude integrations")??;
@@ -272,7 +257,6 @@ impl AgentHarness for ClaudeHarness {
             tokio::task::spawn_blocking(move || {
                 Ok(format_claude_status(
                     claude_integration_status(&paths)?.label(),
-                    &managed_claude_status(&paths),
                 ))
             })
             .await
@@ -636,6 +620,8 @@ impl AgentHarness for OpencodeHarness {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
+    use anyhow::anyhow;
 
     use super::*;
     use crate::agent_bridge::PRODUCTION_ADAPTERS;

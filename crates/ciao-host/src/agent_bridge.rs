@@ -30,11 +30,8 @@ use crate::{
     },
     agy_adapter::AgyAttachedAdapter,
     claude_adapter::ClaudeAttachedAdapter,
-    claude_managed_adapter::ClaudeManagedAdapter,
     codex_adapter::CodexAttachedAdapter,
     host_protocol::HOST_OPERATION_TIMEOUT,
-    managed_session::ManagedSessionDirectory,
-    managed_worker::SharedWorkerTable,
     notify::Notifier,
     opencode_adapter::OpencodeAttachedAdapter,
     pi_adapter::PiAttachedAdapter,
@@ -46,14 +43,12 @@ const MAX_ADAPTER_SNAPSHOT_ENTRIES: usize = 4096;
 
 static PI_ADAPTER: PiAttachedAdapter = PiAttachedAdapter;
 static CLAUDE_ADAPTER: ClaudeAttachedAdapter = ClaudeAttachedAdapter;
-static CLAUDE_MANAGED_ADAPTER: ClaudeManagedAdapter = ClaudeManagedAdapter;
 static CODEX_ADAPTER: CodexAttachedAdapter = CodexAttachedAdapter;
 static AGY_ADAPTER: AgyAttachedAdapter = AgyAttachedAdapter;
 static OPENCODE_ADAPTER: OpencodeAttachedAdapter = OpencodeAttachedAdapter;
-pub(crate) static PRODUCTION_ADAPTERS: [&'static dyn AttachedAgentAdapter; 6] = [
+pub(crate) static PRODUCTION_ADAPTERS: [&'static dyn AttachedAgentAdapter; 5] = [
     &PI_ADAPTER,
     &CLAUDE_ADAPTER,
-    &CLAUDE_MANAGED_ADAPTER,
     &CODEX_ADAPTER,
     &AGY_ADAPTER,
     &OPENCODE_ADAPTER,
@@ -133,15 +128,11 @@ struct AdapterEventContext<'a> {
     sessions: &'a AgentSessionSupervisor,
     adoptions: &'a std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
     notifier: &'a Notifier,
-    managed: &'a ManagedSessionDirectory,
     codec: &'a dyn AttachedAgentAdapter,
     registered: &'a RegisteredAgentSession,
     /// Vendor-side process identity, present only for transient hook connections. The Codex
     /// history read is the one consumer.
     agent: Option<&'a AgentProcessIdentity>,
-    /// The Ciao session ID the managed directory keys on — the registration's upstream
-    /// identity.
-    managed_session_id: &'a str,
     snapshot_entries: Vec<NormalizedTimelineEntry>,
     snapshot_bytes: usize,
     snapshot_open: bool,
@@ -249,21 +240,6 @@ async fn apply_adapter_event(
                 std::mem::take(&mut ctx.snapshot_entries),
                 history_complete,
             )?;
-            // A resumed worker refuses a transcript past its SDK reader's bound and opens on
-            // the boundary alone. The host reads the newest part itself, under the worker's
-            // own source IDs, so the live stream continues the same rows.
-            if ctx.codec.id() == "claude-managed"
-                && ctx.sessions.awaits_history(session_id)
-                && let Some(vendor_session_id) = ctx.managed.vendor_session(ctx.managed_session_id)
-            {
-                crate::claude_history::spawn_backfill(
-                    ctx.sessions.clone(),
-                    session_id.clone(),
-                    vendor_session_id,
-                    ctx.registered.process_generation,
-                    crate::claude_history::SourceScheme::Managed,
-                );
-            }
         }
         NormalizedAdapterEvent::UpsertEntry(entry) if !ctx.snapshot_open => {
             // A hook delivering a person's prompt is the one moment its agent can be told where
@@ -310,19 +286,6 @@ async fn apply_adapter_event(
         NormalizedAdapterEvent::CommandCapabilities(commands) => {
             ctx.sessions.update_bridge_commands(session_id, commands);
         }
-        NormalizedAdapterEvent::PermissionMode(mode) => {
-            ctx.sessions.update_bridge_permission_mode(session_id, mode);
-        }
-        NormalizedAdapterEvent::Model(model) => {
-            ctx.sessions.update_bridge_model(session_id, model);
-        }
-        NormalizedAdapterEvent::Effort(effort) => {
-            ctx.sessions.update_bridge_effort(session_id, effort);
-        }
-        NormalizedAdapterEvent::ModelCatalogue(models) => {
-            ctx.sessions
-                .update_bridge_model_catalogue(session_id, models);
-        }
         NormalizedAdapterEvent::CommandReceipt {
             command_id,
             state,
@@ -336,23 +299,6 @@ async fn apply_adapter_event(
                 evidence.as_deref(),
                 reason_code.as_deref(),
             );
-        }
-        // Interactions are session-level like receipts: a worker may raise
-        // or resolve one while a snapshot burst is in flight.
-        NormalizedAdapterEvent::VendorSession(vendor_session_id) => {
-            ctx.managed
-                .record_vendor_session(ctx.managed_session_id, &vendor_session_id);
-        }
-        NormalizedAdapterEvent::UpsertInteraction(interaction) => {
-            ctx.sessions
-                .upsert_bridge_interaction(session_id, *interaction)?;
-        }
-        NormalizedAdapterEvent::ResolveInteraction {
-            interaction_id,
-            resolution,
-        } => {
-            ctx.sessions
-                .resolve_bridge_interaction(session_id, &interaction_id, &resolution)?;
         }
         NormalizedAdapterEvent::SessionEnded => {
             return Ok(EventOutcome::End {
@@ -441,8 +387,6 @@ async fn process_looks_like_tui(pid: u32, adapter: &str) -> bool {
 pub(crate) async fn handle_agent_bridge(
     mut stream: UnixStream,
     sessions: AgentSessionSupervisor,
-    workers: SharedWorkerTable,
-    managed: ManagedSessionDirectory,
     adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
     notifier: Notifier,
     mut shutdown: watch::Receiver<bool>,
@@ -527,14 +471,6 @@ pub(crate) async fn handle_agent_bridge(
         );
         bind_shared_codex_registration(&mut selected.registration, binding)?;
     }
-    // A managed worker proves it is the process this daemon spawned by
-    // presenting its one-time registration token; the token is consumed here so
-    // a replayed or foreign registration cannot bind to a live worker.
-    if let Some(token) = managed_spawn_token(&first)
-        && !workers.consume_token(&selected.registration.upstream_identity, &token)
-    {
-        bail!("managed worker registration token was not accepted");
-    }
     let process_start = if let Some(binding) = &selected.registration.terminal_binding {
         binding.tui_identity.clone()
     } else {
@@ -615,7 +551,6 @@ pub(crate) async fn handle_agent_bridge(
             sessions,
             adoptions,
             notifier,
-            &managed,
             shutdown,
             selected.codec,
             registered,
@@ -631,9 +566,6 @@ pub(crate) async fn handle_agent_bridge(
     }
 
     let (command_sender, mut command_receiver) = mpsc::channel(ADAPTER_COMMAND_CHANNEL_CAPACITY);
-    // The managed directory keys its records on the Ciao session ID the
-    // launcher assigned, which is the registration's upstream identity.
-    let managed_session_id = selected.registration.upstream_identity.clone();
     let registered = sessions
         .register(selected.registration, command_sender)
         .await?;
@@ -645,11 +577,9 @@ pub(crate) async fn handle_agent_bridge(
         sessions: &sessions,
         adoptions: &adoptions,
         notifier: &notifier,
-        managed: &managed,
         codec: selected.codec,
         registered: &registered,
         agent: None,
-        managed_session_id: &managed_session_id,
         snapshot_entries: Vec::new(),
         snapshot_bytes: 0,
         snapshot_open: false,
@@ -779,20 +709,6 @@ fn confirming_whereabouts(mut registered: Value, asked: bool) -> Value {
         frame.insert("whereabouts".into(), true.into());
     }
     registered
-}
-
-/// Extracts a managed worker's one-time spawn token without giving the daemon
-/// any other view of an adapter's registration payload.
-fn managed_spawn_token(body: &[u8]) -> Option<String> {
-    let value: Value = decode_bridge_body(body).ok()?;
-    let object = value.as_object()?;
-    if object.get("adapter").and_then(Value::as_str)? != "claude-managed" {
-        return None;
-    }
-    object
-        .get("spawn_token")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
 fn codex_terminal_status_directory(first: &[u8]) -> Result<std::path::PathBuf> {
@@ -1162,7 +1078,6 @@ async fn handle_transient_agent_event(
     sessions: AgentSessionSupervisor,
     adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
     notifier: Notifier,
-    managed: &ManagedSessionDirectory,
     mut shutdown: watch::Receiver<bool>,
     codec: &dyn AttachedAgentAdapter,
     registered: RegisteredAgentSession,
@@ -1206,11 +1121,9 @@ async fn handle_transient_agent_event(
         sessions: &sessions,
         adoptions: &adoptions,
         notifier: &notifier,
-        managed,
         codec,
         registered: &registered,
         agent: Some(&agent),
-        managed_session_id: &agent.thread_id,
         snapshot_entries: Vec::new(),
         snapshot_bytes: 0,
         snapshot_open: false,
@@ -1671,17 +1584,9 @@ mod tests {
         .unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         let (_shutdown_sender, shutdown) = watch::channel(false);
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let task = tokio::spawn(handle_agent_bridge(
             server,
             sessions.clone(),
-            std::sync::Arc::new(crate::managed_worker::WorkerTable::default()),
-            managed,
             std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default()),
             Notifier::new(
                 std::sync::Arc::new(parking_lot::Mutex::new(
@@ -1775,17 +1680,9 @@ mod tests {
         .unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         let (_shutdown_sender, shutdown) = watch::channel(false);
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let task = tokio::spawn(handle_agent_bridge(
             server,
             sessions.clone(),
-            std::sync::Arc::new(crate::managed_worker::WorkerTable::default()),
-            managed,
             std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default()),
             Notifier::new(
                 std::sync::Arc::new(parking_lot::Mutex::new(
@@ -1878,17 +1775,9 @@ mod tests {
         .unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         let (_shutdown_sender, shutdown) = watch::channel(false);
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let task = tokio::spawn(handle_agent_bridge(
             server,
             sessions.clone(),
-            std::sync::Arc::new(crate::managed_worker::WorkerTable::default()),
-            managed,
             std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default()),
             Notifier::new(
                 std::sync::Arc::new(parking_lot::Mutex::new(
@@ -2261,7 +2150,6 @@ mod tests {
     /// and the acknowledgement that answers it.
     async fn claude_hook_round_trip(
         sessions: &AgentSessionSupervisor,
-        managed: &crate::managed_session::ManagedSessionDirectory,
         notifier: &Notifier,
         event: Value,
     ) -> Value {
@@ -2270,8 +2158,6 @@ mod tests {
         let task = tokio::spawn(handle_agent_bridge(
             server,
             sessions.clone(),
-            std::sync::Arc::new(crate::managed_worker::WorkerTable::default()),
-            managed.clone(),
             std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default()),
             notifier.clone(),
             shutdown,
@@ -2334,12 +2220,6 @@ mod tests {
             WorkspaceConfig::with_binary_dirs(Vec::new()),
         )
         .unwrap();
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let notifier = Notifier::new(
             std::sync::Arc::new(parking_lot::Mutex::new(
                 crate::storage::PairedDeviceStore::load(temporary.path().join("paired.json"))
@@ -2347,7 +2227,7 @@ mod tests {
             )),
             "fixture-host".into(),
         );
-        let round_trip = |event| claude_hook_round_trip(&sessions, &managed, &notifier, event);
+        let round_trip = |event| claude_hook_round_trip(&sessions, &notifier, event);
         let note = |applied: &Value| applied["additional_context"].as_str().map(str::to_owned);
 
         // Typed at the Mac: what every agent assumes already, so the acknowledgement is unchanged.
@@ -2398,12 +2278,6 @@ mod tests {
             WorkspaceConfig::with_binary_dirs(Vec::new()),
         )
         .unwrap();
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let notifier = Notifier::new(
             std::sync::Arc::new(parking_lot::Mutex::new(
                 crate::storage::PairedDeviceStore::load(temporary.path().join("paired.json"))
@@ -2413,7 +2287,6 @@ mod tests {
         );
         let connect = |asked: bool| {
             let sessions = sessions.clone();
-            let managed = managed.clone();
             let notifier = notifier.clone();
             async move {
                 let (server, mut client) = UnixStream::pair().unwrap();
@@ -2421,8 +2294,6 @@ mod tests {
                 let task = tokio::spawn(handle_agent_bridge(
                     server,
                     sessions,
-                    std::sync::Arc::new(crate::managed_worker::WorkerTable::default()),
-                    managed,
                     std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default()),
                     notifier,
                     shutdown,
@@ -2547,12 +2418,6 @@ mod tests {
             .whereabouts()
             .set_host_input(HostInput::IdleFor(std::time::Duration::from_secs(600)));
         sessions.whereabouts().note_device_input();
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let notifier = Notifier::new(
             std::sync::Arc::new(parking_lot::Mutex::new(
                 crate::storage::PairedDeviceStore::load(temporary.path().join("paired.json"))
@@ -2592,7 +2457,6 @@ mod tests {
 
         let send_event = |event: Value| {
             let sessions = sessions.clone();
-            let managed = managed.clone();
             let notifier = notifier.clone();
             let adoptions = adoptions.clone();
             let registered = registered.clone();
@@ -2611,7 +2475,6 @@ mod tests {
                         sessions,
                         adoptions,
                         notifier,
-                        &managed,
                         shutdown,
                         selected.codec,
                         registered,
@@ -2693,12 +2556,6 @@ mod tests {
             WorkspaceConfig::with_binary_dirs(Vec::new()),
         )
         .unwrap();
-        let managed = crate::managed_session::ManagedSessionDirectory::load(
-            &temporary.path().join("agent-managed.json"),
-            temporary.path(),
-            crate::managed_session::ManagedLauncher::Fake(Default::default()),
-        )
-        .unwrap();
         let notifier = Notifier::new(
             std::sync::Arc::new(parking_lot::Mutex::new(
                 crate::storage::PairedDeviceStore::load(temporary.path().join("paired.json"))
@@ -2733,7 +2590,6 @@ mod tests {
 
         let send = |reg_body: Vec<u8>, event: Value| {
             let sessions = sessions.clone();
-            let managed = managed.clone();
             let notifier = notifier.clone();
             let adoptions = adoptions.clone();
             async move {
@@ -2758,7 +2614,6 @@ mod tests {
                         sessions,
                         adoptions,
                         notifier,
-                        &managed,
                         shutdown,
                         selected.codec,
                         registered,

@@ -38,7 +38,6 @@ use crate::{
         MAX_USAGE_WINDOW_PERCENT, MAX_USAGE_WINDOWS_PER_GROUP, MIN_VALID_USAGE_UNIX_SECONDS,
         UsageProvider, UsageQuotaGroup, UsageState, UsageWindow, valid_usage_id,
     },
-    managed_worker::{self, ManagedRuntime},
     process::{MAX_VERSION_PROBE_BYTES, VERSION_PROBE_TIMEOUT},
     storage::CiaoPaths,
     workspace::{PROVIDER_BINARY_DIRS, sanitize_label},
@@ -181,14 +180,14 @@ fn find_binary(
         .find(|p| trusted_executable(p))
 }
 
-/// A package-manager CLI can be an env shebang that also needs its recorded runtime PATH.
-struct ProbeBinary {
-    path: PathBuf,
-    search_path: Option<OsString>,
+/// A package-manager CLI can be an env shebang that also needs a standard runtime PATH.
+pub(crate) struct ProbeBinary {
+    pub(crate) path: PathBuf,
+    pub(crate) search_path: Option<OsString>,
 }
 
 impl ProbeBinary {
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut cmd = Command::new(&self.path);
         if let Some(path) = &self.search_path {
             cmd.env("PATH", path);
@@ -197,34 +196,25 @@ impl ProbeBinary {
     }
 }
 
-fn resolve_binary(paths: &CiaoPaths, provider: UsageProvider) -> Option<ProbeBinary> {
+pub(crate) fn resolve_binary(paths: &CiaoPaths, provider: UsageProvider) -> Option<ProbeBinary> {
     let preferred = match provider {
         UsageProvider::Claude => claude_integration::claude_binary(paths),
         UsageProvider::Codex => codex_integration::codex_binary(paths),
         UsageProvider::Agy => agy_integration::agy_binary(paths),
         UsageProvider::Other(_) => return None,
     };
-    let recorded = managed_worker::read_recorded_runtime(&paths.managed_sdk_prefix);
-    let fallback: Vec<_> = recorded
+    let inherited = env::var_os("PATH").unwrap_or_default();
+    let fallback: Vec<_> = PROVIDER_BINARY_DIRS
         .iter()
-        .flat_map(|(_, path)| env::split_paths(path))
-        .chain(PROVIDER_BINARY_DIRS.iter().map(PathBuf::from))
+        .map(PathBuf::from)
+        .chain(env::split_paths(&inherited))
         .filter(|dir| dir.is_absolute())
         .collect();
-    let path = find_binary(&provider, preferred, fallback.iter().cloned()).or_else(|| {
-        if provider != UsageProvider::Claude {
-            return None;
-        }
-        let runtime =
-            ManagedRuntime::resolve(&paths.managed_sdk_prefix, &paths.managed_worker_entrypoint)
-                .ok()?;
-        trusted_executable(&runtime.cli_path).then_some(runtime.cli_path)
-    })?;
-    let inherited = env::var_os("PATH").unwrap_or_default();
+    let path = find_binary(&provider, preferred, fallback)?;
     let search_path = env::join_paths(
         env::split_paths(&inherited)
             .filter(|dir| dir.is_absolute())
-            .chain(fallback),
+            .chain(PROVIDER_BINARY_DIRS.iter().map(PathBuf::from)),
     )
     .ok();
     Some(ProbeBinary { path, search_path })
@@ -325,7 +315,11 @@ async fn capped_output(pipe: impl AsyncRead + Unpin, cap: usize) -> Result<Vec<u
     Ok(bytes)
 }
 
-async fn command_output(binary: &ProbeBinary, args: &[&str], cap: usize) -> Result<Output> {
+pub(crate) async fn command_output(
+    binary: &ProbeBinary,
+    args: &[&str],
+    cap: usize,
+) -> Result<Output> {
     let mut child = binary
         .command()
         .args(args)
@@ -393,7 +387,7 @@ async fn claude_exchange(binary: &ProbeBinary, replies: &mut ClaudeReplies) -> R
     let mut child = binary
         .command()
         .args(CLAUDE_USAGE_ARGS)
-        // The managed fallback is digest-verified. A read must never update its executable.
+        // A read-only quota probe must never self-update the user's CLI executable.
         .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

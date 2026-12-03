@@ -246,29 +246,6 @@ async fn codex_binary_of(process_id: u32) -> Option<PathBuf> {
         .then_some(binary)
 }
 
-/// One bounded read of a thread's history for the unheld read-only open (Spec 013 §7).
-/// Empty on any failure, logged: a short timeline is a degradation, a refused open was a wall.
-pub(crate) async fn read_thread_once(
-    binary: &std::path::Path,
-    thread_id: &str,
-) -> Vec<NormalizedTimelineEntry> {
-    match read_thread(binary, thread_id, "").await {
-        Ok(history) => history.entries,
-        Err(error) => {
-            tracing::debug!(error = %error, "reading Codex thread for the unheld open failed");
-            Vec::new()
-        }
-    }
-}
-
-async fn read_thread(
-    binary: &std::path::Path,
-    thread_id: &str,
-    live_run_id: &str,
-) -> anyhow::Result<ThreadHistory> {
-    read_thread_in_home(binary, thread_id, live_run_id, None).await
-}
-
 async fn read_thread_in_home(
     binary: &std::path::Path,
     thread_id: &str,
@@ -1101,7 +1078,10 @@ pub(crate) mod tests {
             binary.file_name().is_some_and(|name| name == "codex"),
             binary.starts_with("/proc")
         );
-        let entries = read_thread_once(&binary, &thread).await;
+        let entries = read_thread_in_home(&binary, &thread, "", None)
+            .await
+            .expect("thread/read answers")
+            .entries;
         let mut kinds = std::collections::BTreeMap::new();
         for entry in &entries {
             *kinds.entry(entry.kind.as_str()).or_insert(0usize) += 1;

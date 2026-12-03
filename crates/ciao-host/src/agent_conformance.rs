@@ -54,17 +54,10 @@ enum EventKind {
     WhereaboutsQuery,
     SessionEnded,
     CommandCapabilities,
-    PermissionMode,
-    Model,
-    Effort,
-    ModelCatalogue,
     CommandReceipt,
-    VendorSession,
     Turn,
     ChildActivity,
     ParentStop,
-    UpsertInteraction,
-    ResolveInteraction,
     Shutdown,
     Notification,
 }
@@ -81,17 +74,10 @@ fn kind_of(event: &NormalizedAdapterEvent) -> Option<EventKind> {
         NormalizedAdapterEvent::WhereaboutsQuery { .. } => EventKind::WhereaboutsQuery,
         NormalizedAdapterEvent::SessionEnded => EventKind::SessionEnded,
         NormalizedAdapterEvent::CommandCapabilities(_) => EventKind::CommandCapabilities,
-        NormalizedAdapterEvent::PermissionMode(_) => EventKind::PermissionMode,
-        NormalizedAdapterEvent::Model(_) => EventKind::Model,
-        NormalizedAdapterEvent::Effort(_) => EventKind::Effort,
-        NormalizedAdapterEvent::ModelCatalogue(_) => EventKind::ModelCatalogue,
         NormalizedAdapterEvent::CommandReceipt { .. } => EventKind::CommandReceipt,
-        NormalizedAdapterEvent::VendorSession(_) => EventKind::VendorSession,
         NormalizedAdapterEvent::Turn(_) => EventKind::Turn,
         NormalizedAdapterEvent::ParentStop { .. } => EventKind::ParentStop,
         NormalizedAdapterEvent::ChildActivity(_) => EventKind::ChildActivity,
-        NormalizedAdapterEvent::UpsertInteraction(_) => EventKind::UpsertInteraction,
-        NormalizedAdapterEvent::ResolveInteraction { .. } => EventKind::ResolveInteraction,
         NormalizedAdapterEvent::Shutdown { .. } => EventKind::Shutdown,
         NormalizedAdapterEvent::Notification(_) => EventKind::Notification,
         NormalizedAdapterEvent::Registration | NormalizedAdapterEvent::Unknown => return None,
@@ -193,9 +179,6 @@ struct ParityContract {
     /// Whether the canonical registration reports an absolute working directory. Pi's bridge
     /// reports none, which is the structural reason a Pi session can never be promoted.
     reports_workspace_path: bool,
-    /// The takeover verb this integration's rows advertise (`agent_session::takeover_verb`),
-    /// which the phone renders without inferring anything from the family name.
-    takeover: Option<&'static str>,
     commands: CommandCapabilities,
     /// Interaction kinds the pinned registration enables. Everything absent is disabled.
     interactions: &'static [&'static str],
@@ -236,26 +219,6 @@ fn delta_payload() -> Value {
         "delta": "Conformance delta.",
         "final_chunk": true,
         "truncation": { "truncated": false, "reason_code": null, "original_bytes": null }
-    })
-}
-
-fn permission_interaction_payload() -> Value {
-    json!({
-        "interaction_id": "interaction-a",
-        "interaction_revision": 1,
-        "kind": "permission",
-        "created_at": 1_700_000_000_u64,
-        "title": "Conformance permission",
-        "body": "Conformance bounded body.",
-        "response_schema": {
-            "type": "choices",
-            "minimum": 1,
-            "maximum": 1,
-            "choices": [
-                { "choice_id": "allow-once", "label": "Allow once", "scope": "once" },
-                { "choice_id": "deny", "label": "Deny", "scope": "request" },
-            ],
-        },
     })
 }
 
@@ -540,134 +503,6 @@ fn codex_events() -> Vec<(EventKind, Vec<u8>)> {
     ]
 }
 
-fn claude_managed_registration() -> Vec<u8> {
-    frame(json!({
-        "v": 1,
-        "type": "register",
-        "adapter": "claude-managed",
-        "adapter_version": crate::claude_managed_adapter::PINNED_MANAGED_CLI_VERSION,
-        "sdk_version": crate::claude_managed_adapter::PINNED_CLAUDE_SDK_VERSION,
-        "spawn_token": "0123456789abcdef0123456789abcdef",
-        "session_id": "conformance-managed-session",
-        "process_nonce": "fedcba9876543210fedcba9876543210",
-        "process_id": CONFORMANCE_PROCESS,
-        "workspace_display": "Conformance workspace",
-        "resumed": false,
-        "history_complete": true
-    }))
-}
-
-fn claude_managed_events() -> Vec<(EventKind, Vec<u8>)> {
-    vec![
-        (
-            EventKind::ChildActivity,
-            frame(
-                json!({"v": 1, "type": "child_activity", "report": {"ids": ["child-1"], "state": "started", "observed_us": 1}}),
-            ),
-        ),
-        (
-            EventKind::Heartbeat,
-            frame(json!({ "v": 1, "type": "heartbeat" })),
-        ),
-        (
-            EventKind::SnapshotStart,
-            frame(json!({ "v": 1, "type": "snapshot_start" })),
-        ),
-        (
-            EventKind::SnapshotEntry,
-            frame(json!({ "v": 1, "type": "snapshot_entry", "entry": entry_payload() })),
-        ),
-        (
-            EventKind::SnapshotEnd,
-            frame(json!({ "v": 1, "type": "snapshot_end" })),
-        ),
-        (
-            EventKind::UpsertEntry,
-            frame(json!({ "v": 1, "type": "upsert_entry", "entry": entry_payload() })),
-        ),
-        (
-            EventKind::AppendText,
-            frame(json!({ "v": 1, "type": "append_text", "delta": delta_payload() })),
-        ),
-        (
-            EventKind::CommandCapabilities,
-            frame(json!({
-                "v": 1, "type": "command_capabilities",
-                "prompt": true, "interrupt": true, "permission_mode": true
-            })),
-        ),
-        (
-            EventKind::PermissionMode,
-            frame(json!({ "v": 1, "type": "permission_mode", "mode": "default" })),
-        ),
-        (
-            // The worker mirrors `valid_model_id` before reporting (worker.mjs
-            // MODEL_ID_GRAMMAR): the CLI's synthetic assistant messages carry model
-            // "<synthetic>", and one refused frame ends the whole bridge — so the filter has
-            // to live on the sending side. Change either grammar only with the other.
-            EventKind::Model,
-            frame(json!({ "v": 1, "type": "model", "model": "claude-opus-5[1m]" })),
-        ),
-        (
-            EventKind::Effort,
-            frame(json!({ "v": 1, "type": "effort", "effort": "high" })),
-        ),
-        (
-            EventKind::ModelCatalogue,
-            frame(json!({
-                "v": 1, "type": "model_catalogue",
-                "models": [{
-                    "value": "claude-opus-5[1m]",
-                    "display_name": "Opus 5 (1M)",
-                    "supports_effort": true,
-                    "supported_effort_levels": ["low", "medium", "high", "xhigh", "max"]
-                }]
-            })),
-        ),
-        (
-            EventKind::CommandReceipt,
-            frame(json!({
-                "v": 1, "type": "command_receipt",
-                "command_id": "conformance-command-a", "state": "delivered"
-            })),
-        ),
-        (
-            EventKind::VendorSession,
-            frame(json!({
-                "v": 1, "type": "vendor_session", "vendor_session_id": "vendor-session-a"
-            })),
-        ),
-        (
-            EventKind::Turn,
-            frame(json!({
-                "v": 1, "type": "turn",
-                "state": "running", "run_id": "conformance-run-a", "activity": "responding"
-            })),
-        ),
-        (
-            EventKind::UpsertInteraction,
-            frame(json!({
-                "v": 1, "type": "upsert_interaction", "interaction": permission_interaction_payload()
-            })),
-        ),
-        (
-            EventKind::ResolveInteraction,
-            frame(json!({
-                "v": 1, "type": "resolve_interaction",
-                "interaction_id": "interaction-a", "resolution": "answered"
-            })),
-        ),
-        (
-            EventKind::Notification,
-            frame(json!({ "v": 1, "type": "notification", "kind": "permission_prompt" })),
-        ),
-        (
-            EventKind::SessionEnded,
-            frame(json!({ "v": 1, "type": "session_end" })),
-        ),
-    ]
-}
-
 fn agy_registration() -> Vec<u8> {
     frame(json!({
         "v": 1,
@@ -824,7 +659,7 @@ fn future_shaped_input_opencode_store_is_accounted() {
 /// The ledger. One row per production adapter, in `PRODUCTION_ADAPTERS` order; the adopted-Codex
 /// path is registration-only and has its own test below because it does not implement the trait —
 /// itself a `GAP(parity):` recorded in the audit.
-fn contracts() -> [ParityContract; 6] {
+fn contracts() -> [ParityContract; 5] {
     [
         ParityContract {
             id: "pi",
@@ -845,7 +680,6 @@ fn contracts() -> [ParityContract; 6] {
             // GAP(parity): the Pi bridge reports no workspace path, so a Pi session can never
             // become a managed one.
             reports_workspace_path: false,
-            takeover: None,
             commands: CommandCapabilities {
                 prompt: true,
                 steer: true,
@@ -902,10 +736,6 @@ fn contracts() -> [ParityContract; 6] {
             history: "live_tail",
             pending_rehydration: "none",
             reports_workspace_path: true,
-            // A row withholds it, stating `takeover_refusal: code_mode_terminal_only`, when the
-            // transcript requires Code Mode and the destination cannot resume it headless
-            // (grounded 2026-11-26, `claude_transcript::code_mode`). The verb itself is unchanged.
-            takeover: Some("promote"),
             commands: CommandCapabilities::none(),
             interactions: &[],
             encodes: &[],
@@ -925,74 +755,6 @@ fn contracts() -> [ParityContract; 6] {
             whereabouts: WhereaboutsDelivery::HookAcknowledgement,
             registration: claude_registration,
             events: claude_events,
-        },
-        ParityContract {
-            id: "claude-managed",
-            configuration_source: ConfigurationSource::Destination,
-            // Candidate SDK 0.3.325 / CLI 2.1.325 preserve the consumed declaration read-set.
-            // Exact-pair runtime acknowledgement/permission/resume grounding stays manual.
-            family: "Claude",
-            topology: "managed",
-            connection: AdapterConnectionKind::PersistentBridge,
-            restart_recovery: RestartRecovery::Resumed,
-            requires_tui: false,
-            accepts_legacy: false,
-            coverage: "authoritative",
-            control_owner: "none",
-            // The current worker maps a complete bounded transcript before registration. A
-            // failed/over-bound read advertises live_tail instead; that downgrade is pinned in
-            // `claude_managed_adapter` rather than hidden behind this happy-path row.
-            history: "full",
-            pending_rehydration: "current_process",
-            reports_workspace_path: false,
-            takeover: None,
-            commands: CommandCapabilities {
-                prompt: true,
-                steer: false,
-                follow_up: false,
-                interrupt: true,
-                permission_mode: true,
-                model: true,
-                effort: true,
-            },
-            interactions: &["permission", "question"],
-            encodes: &[
-                CommandName::Prompt,
-                CommandName::Interrupt,
-                CommandName::InteractionResponse,
-                CommandName::SetPermissionMode,
-                CommandName::SetModel,
-                CommandName::SetEffort,
-            ],
-            speaks: &[
-                EventKind::Heartbeat,
-                EventKind::SnapshotStart,
-                EventKind::SnapshotEntry,
-                EventKind::SnapshotEnd,
-                EventKind::UpsertEntry,
-                EventKind::AppendText,
-                EventKind::CommandCapabilities,
-                EventKind::PermissionMode,
-                // The only integration that speaks these: the pinned SDK exposes a live model
-                // switch and a flag-settings layer for effort, and publishes the catalogue that
-                // makes a picker show real choices rather than compiled-in ones.
-                EventKind::Model,
-                EventKind::Effort,
-                EventKind::ModelCatalogue,
-                EventKind::CommandReceipt,
-                EventKind::VendorSession,
-                EventKind::Turn,
-                EventKind::ChildActivity,
-                EventKind::UpsertInteraction,
-                EventKind::ResolveInteraction,
-                // The worker pushes when it raises a blocking card — the managed half of the
-                // notification inversion, closed 2026-08-05.
-                EventKind::Notification,
-                EventKind::SessionEnded,
-            ],
-            whereabouts: WhereaboutsDelivery::PromptCommand,
-            registration: claude_managed_registration,
-            events: claude_managed_events,
         },
         ParityContract {
             id: "codex",
@@ -1021,7 +783,6 @@ fn contracts() -> [ParityContract; 6] {
             history: "live_tail",
             pending_rehydration: "none",
             reports_workspace_path: true,
-            takeover: Some("pickup"),
             commands: CommandCapabilities::none(),
             interactions: &[],
             encodes: &[],
@@ -1054,7 +815,6 @@ fn contracts() -> [ParityContract; 6] {
             history: "live_tail",
             pending_rehydration: "none",
             reports_workspace_path: true,
-            takeover: None,
             commands: CommandCapabilities::none(),
             interactions: &[],
             encodes: &[],
@@ -1091,7 +851,6 @@ fn contracts() -> [ParityContract; 6] {
             history: "full",
             pending_rehydration: "none",
             reports_workspace_path: true,
-            takeover: None,
             commands: CommandCapabilities::none(),
             interactions: &[],
             encodes: &[],
@@ -1302,7 +1061,7 @@ fn every_adapter_declares_its_ledger_restart_recovery() {
                 assert_eq!(rebuilt.upstream_identity, sighting.vendor_session_id);
                 assert_eq!(rebuilt.process_id, sighting.process_id);
             }
-            RestartRecovery::Reconnects | RestartRecovery::Resumed => {
+            RestartRecovery::Reconnects => {
                 assert!(
                     nonce.is_none(),
                     "{id}: no rebuild nonce outside rediscovery"
@@ -1357,14 +1116,6 @@ fn every_pinned_registration_matches_its_ledger_row() {
             contract.reports_workspace_path,
             "{id}: workspace path"
         );
-        assert_eq!(
-            crate::agent_session::takeover_verb(
-                &registration.topology,
-                &registration.adapter_family
-            ),
-            contract.takeover,
-            "{id}: takeover verb"
-        );
         // Two invariants every integration shares. Spec 005 §1: no registration path may state
         // a working turn — turns travel as their own events. And a canonical fresh registration
         // has no history boundary; `resume` is the resumed-worker case, tested where it lives.
@@ -1384,7 +1135,6 @@ fn every_pinned_registration_matches_its_ledger_row() {
 #[test]
 fn the_adopted_codex_registration_matches_its_ledger_row() {
     let params = |version: &str| AdoptParams {
-        binary: std::path::PathBuf::from("/usr/bin/true"),
         thread_id: "conformance-thread-a".into(),
         rollout: None,
         workspace_display: "Conformance workspace".into(),
@@ -1455,11 +1205,6 @@ fn the_adopted_codex_registration_matches_its_ledger_row() {
         vec!["permission"]
     );
     assert!(!registration.turn.is_authoritative_working());
-    // An adopted conversation is already Ciao's; there is nothing left to take over.
-    assert_eq!(
-        crate::agent_session::takeover_verb(&registration.topology, &registration.adapter_family),
-        None
-    );
     // The full thread is backfilled through `thread/resume` at adoption, so there is no unshown
     // history for a boundary to mark. GAP(parity): a very long thread's bounded tail read still
     // goes unmarked — honest marking needs the mapper to say when it truncated.
@@ -1801,16 +1546,6 @@ fn drift_reports_are_tallied_and_invisible_for_every_dialect_that_carries_one() 
                 "unrecognized_event": "ConformanceFutureHookEvent",
             })),
             "ConformanceFutureHookEvent",
-        ),
-        (
-            "claude-managed",
-            frame(json!({
-                "v": 1,
-                "type": "drift_note",
-                "surface": "sdk_stream",
-                "name": "ConformanceFutureStreamMessage",
-            })),
-            "ConformanceFutureStreamMessage",
         ),
         (
             "codex",

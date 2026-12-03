@@ -15,8 +15,7 @@ use crate::{
     agent_protocol::{
         AgentCapabilities, AgentCommand, AgentProtocolError, CommandCapabilities,
         InteractionCapabilities, MAX_BRIDGE_FRAME_BYTES, MAX_WORKSPACE_DISPLAY_BYTES, Observation,
-        PendingInteraction, TimelineBody, Truncation, TurnState, classify_vendor_version,
-        valid_opaque_id, valid_token,
+        TimelineBody, Truncation, TurnState, classify_vendor_version, valid_opaque_id, valid_token,
     },
     agent_route::AgentSighting,
     agent_session::{
@@ -129,8 +128,6 @@ pub(crate) enum RestartRecovery {
     /// its hook would have, and accepts it only where the metadata already binds that exact
     /// process (`agent_bridge::readopt_attached`).
     Rediscovered(VendorRecord),
-    /// The daemon owns the worker, stores it at startup and resumes it (managed sessions).
-    Resumed,
 }
 
 /// Where a restarted daemon finds a vendor's live processes and the session ID each holds.
@@ -173,28 +170,12 @@ pub(crate) enum NormalizedAdapterEvent {
     },
     SessionEnded,
     CommandCapabilities(CommandCapabilities),
-    /// The permission mode the adapter is now running under. Session-level, and reported by
-    /// the adapter rather than assumed from what Ciao last asked for: a mode can also be
-    /// changed at the vendor's own end, and the session's own word is the only truthful source.
-    PermissionMode(String),
-    /// The model now answering, as the adapter observed it rather than as Ciao requested it.
-    /// Same rule as the mode above, and the same reason: the vendor can change this out from
-    /// under a request, and only the session's own report is worth showing.
-    Model(String),
-    /// The reasoning effort in force, reported only when actually known.
-    Effort(String),
-    /// The models this session can switch to, read from the running adapter. Sent whole,
-    /// because a menu is only ever correct as a complete set.
-    ModelCatalogue(Vec<crate::agent_protocol::AgentModelOption>),
     CommandReceipt {
         command_id: String,
         state: String,
         evidence: Option<String>,
         reason_code: Option<String>,
     },
-    /// The managed worker's real vendor session ID, reported once its first
-    /// turn creates one. Until then the session has no vendor session at all.
-    VendorSession(String),
     /// An adapter that can see its own turn boundaries saying one changed. Session-level, and
     /// the only sanctioned source of "working": Ciao never infers it from timing or output.
     Turn(TurnState),
@@ -202,13 +183,6 @@ pub(crate) enum NormalizedAdapterEvent {
     ParentStop {
         run_id: Option<String>,
         background: crate::child_activity::ChildReport,
-    },
-    /// A blocking interaction raised by a managed worker (Spec 006 §9.5).
-    UpsertInteraction(Box<PendingInteraction>),
-    /// The worker's authoritative single resolution of one interaction.
-    ResolveInteraction {
-        interaction_id: String,
-        resolution: String,
     },
     Shutdown {
         process_exited: bool,
@@ -248,6 +222,7 @@ pub(crate) trait AttachedAgentAdapter: Send + Sync {
     fn id(&self) -> &'static str;
 
     /// Required for every integration, and checked by the cross-adapter parity ledger.
+    #[cfg(test)]
     fn configuration_source(&self) -> ConfigurationSource;
 
     fn connection_kind(&self) -> AdapterConnectionKind {

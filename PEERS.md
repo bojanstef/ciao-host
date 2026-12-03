@@ -38,22 +38,23 @@ ciao peers interrupt --host 'Build Computer' <session-id> --request-id <another-
 ciao peers stop --host 'Build Computer' <session-id> --request-id <another-id>
 ```
 
-Any agent with shell access on the source can use these commands. Omit `--agent` for
-managed Claude, or pass `--agent claude` explicitly. Both hosts need the new CLI/daemon
-for Codex. A destination that supports the choice includes `codex` in the `agents`
-array returned by `workspaces`. Using `--agent codex` against an older destination
-returns `unsupported_peer_agent`.
+Any agent with shell access on the source can use these commands. Pass `--agent codex`.
+A destination no longer runs managed Claude, so `--agent claude` (also what an omitted
+`--agent` asks for) is refused with `managed_runtime_unavailable`. Both hosts need the new
+CLI/daemon for Codex. A destination that supports it includes `codex` in the `agents` array
+returned by `workspaces`. Using `--agent codex` against an older destination returns
+`unsupported_peer_agent`.
 
 Install the complete native Codex distribution on the destination, including the tool
 executables shipped beside its binary. Sign in there as the user running Ciao. The
 destination daemon uses its recorded Codex executable, its own PATH, or the user's
 `~/.local/bin/codex`. Codex can use that user's eligible ChatGPT login. Each start
 creates a fresh thread.
-Use its returned Ciao session ID with send, follow, interrupt and stop. A phone can
-open that conversation and answer approvals. Closing the phone or disconnecting the
-source leaves it running. After a peer stop, snapshot, follow and send report
-`session_stopped`. Retrying the same stop ID recovers the original receipt. After
-terminal handback or a destination daemon restart, the peer run is unavailable.
+Use its returned Ciao session ID with send, follow, interrupt and stop. The app is
+terminal-only and has no screen for a peer-created Codex thread, so the phone cannot answer
+its approvals; a run that asks for one waits. Disconnecting the source leaves it running. After a peer stop, snapshot, follow and send report
+`session_stopped`. Retrying the same stop ID recovers the original receipt. After a
+destination daemon restart, the peer run is unavailable.
 Codex retains its ordinary written conversation history on the destination.
 
 Calls to one computer share one encrypted connection, so each call after the first costs about
@@ -65,8 +66,7 @@ path. If a connection fails after a request was sent, the command reports `outco
 `--prompt-file -` reads a bounded UTF-8 prompt from stdin. Keep prompts out of shell arguments.
 A newly spawned worker may briefly answer `session_unavailable` until it registers; inspect
 its snapshot before sending. A canonical command receipt distinguishes submission from
-application. Tool approvals and questions are answered by the person through Ciao, not by
-these peer commands. For the specified interval, `follow` prints the canonical snapshot as one
+application. Tool approvals and questions are not answered by these peer commands. For the specified interval, `follow` prints the canonical snapshot as one
 JSON line when it first reads it, and again only when it changes (soon after the change, at most
 four a second). After each second with no change it prints a small heartbeat line instead:
 
@@ -100,16 +100,11 @@ does not revoke the destination's grant.
 
 A grant authorizes the source computer's OS user, not a sandboxed individual agent. The
 destination agent runs tools with the destination's existing credentials and permission
-settings. Managed workers load the destination's user/project/local configuration, including
-its installed integrations, native coding-agent prompt and browser opt-in; explicit saved session choices survive resume.
-Daemon startup refreshes an already installed Ciao worker to the code shipped in that daemon,
-so ordinary updates apply launch-policy fixes without reinstalling the vendor SDK or changing
-the recorded Node/PATH. An absent managed installation remains absent.
-Source-host settings and credentials are never copied. This is the same launch contract used
-by the phone and local CLI, rather than a peers-only mode. A selected project chooses its working directory; it does not contain filesystem
+settings. Codex loads the destination user's own Codex configuration and login.
+Source-host settings and credentials are never copied. A selected project chooses its working directory; it does not contain filesystem
 or network access. Use an appropriate provider/OS sandbox when you need containment.
 
-The peer protocol permits selected-workspace discovery, managed Claude and native Codex creation, and
+The peer protocol permits selected-workspace discovery, native Codex creation, and
 snapshot/prompt/interrupt/stop for sessions created under that exact grant. It exposes no
 terminal, arbitrary command/argv/environment API, other-session history, tool approval,
 permission-mode change, file transfer, port forward, or peer-administration operation.
@@ -117,8 +112,11 @@ Grants are directional. New hosts, reverse links and further destinations requir
 grants. No credentials or authority propagate through introductions. An agent's tool access
 can still exercise other access its OS user already holds.
 
-An all-projects grant covers every project the destination itself can resolve: Ciao-managed
-session directories plus Git checkouts it discovers under home, including later ones. The
+An all-projects grant covers every project the destination itself can resolve: the Git
+checkouts it discovers under home, including later ones. Workspace IDs survive the update
+(the key moves from `agent-managed.json` to `workspace-key.json`), but a granted directory
+that was known only as a retired managed session's directory, and is not such a checkout, no
+longer resolves (`unknown_workspace`). The
 source can see all of their names. The source still names a project by its opaque ID, never by
 a path.
 

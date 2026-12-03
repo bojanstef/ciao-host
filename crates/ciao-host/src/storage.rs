@@ -42,14 +42,6 @@ pub struct CiaoPaths {
     pub peers_file: PathBuf,
     /// Metadata-only Agent Session identity/receipt store. It never contains timeline content.
     pub agent_metadata_file: PathBuf,
-    /// Metadata-only managed-session lifecycle/ownership store (Spec 006 §8.3). A separate file
-    /// so a pre-006 host rolls back cleanly without ever reading it.
-    pub agent_managed_file: PathBuf,
-    /// Ciao-owned prefix holding the digest-verified pinned Agent SDK. Ciao never
-    /// redistributes it; `ciao agent install claude` fetches it here.
-    pub managed_sdk_prefix: PathBuf,
-    /// Ciao-owned managed worker entrypoint installed alongside the SDK prefix.
-    pub managed_worker_entrypoint: PathBuf,
     pub run_dir: PathBuf,
     pub socket_file: PathBuf,
     /// Same-user full-duplex socket used only by the attached agent bridge.
@@ -98,9 +90,6 @@ impl CiaoPaths {
             paired_devices_file: support_dir.join("paired-devices.json"),
             peers_file: support_dir.join("peers.json"),
             agent_metadata_file: support_dir.join("agent-metadata.json"),
-            agent_managed_file: support_dir.join("agent-managed.json"),
-            managed_sdk_prefix: support_dir.join("managed/claude-sdk"),
-            managed_worker_entrypoint: support_dir.join("managed/worker.mjs"),
             socket_file: run_dir.join("ciao.sock"),
             agent_socket_file: run_dir.join("agent.sock"),
             stdout_log: logs_dir.join("daemon.stdout.log"),
@@ -146,9 +135,6 @@ impl CiaoPaths {
             paired_devices_file: state_dir.join("paired-devices.json"),
             peers_file: state_dir.join("peers.json"),
             agent_metadata_file: state_dir.join("agent-metadata.json"),
-            agent_managed_file: state_dir.join("agent-managed.json"),
-            managed_sdk_prefix: state_dir.join("managed/claude-sdk"),
-            managed_worker_entrypoint: state_dir.join("managed/worker.mjs"),
             socket_file: run_dir.join("ciao.sock"),
             agent_socket_file: run_dir.join("agent.sock"),
             stdout_log: logs_dir.join("daemon.stdout.log"),

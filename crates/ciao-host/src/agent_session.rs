@@ -5,7 +5,7 @@
 //! and bounded command receipts.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -53,7 +53,6 @@ const RECEIPT_TTL_SECONDS: u64 = 24 * 60 * 60;
 const SUBSCRIPTION_FRAME_CAPACITY: usize = 16; // 16 × 64 KiB = the 1 MiB queue bound.
 const MAX_HOST_TIMELINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HOST_TIMELINE_ENTRIES: usize = 4096;
-const MAX_CARRIED_HISTORY_ENTRIES: usize = 16;
 const MAX_AGENT_METADATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UPSTREAM_SOURCE_ID_BYTES: usize = 128;
 /// How long a hook-reported `Running` survives without a single further hook event before the
@@ -145,14 +144,13 @@ impl NormalizedRegistration {
         if self.process_id == 0
             || self.workspace_display.is_empty()
             || self.workspace_display.len() > 256
-            || !matches!(self.topology.as_str(), "attached" | "managed" | "adopted")
+            || !matches!(self.topology.as_str(), "attached" | "adopted")
             || !matches!(
                 self.version_state.as_str(),
                 "grounded" | "carried" | "ahead" | "unsupported"
             )
             || (self.version_state == "unsupported") == self.compatible
-            || (matches!(self.topology.as_str(), "managed" | "adopted")
-                && self.control_owner != "none")
+            || (self.topology == "adopted" && self.control_owner != "none")
             || self.capabilities.terminal_continuity != "unavailable"
             || (!self.observation.is_authoritative() && self.turn.is_authoritative_working())
             || (!self.compatible && self.capabilities.commands != CommandCapabilities::none())
@@ -252,15 +250,6 @@ pub(crate) struct RegisteredAgentSession {
     pub(crate) disconnect_token: String,
 }
 
-#[derive(Clone)]
-struct CodeModeTerminalOnlyProbe(Arc<dyn Fn() -> bool + Send + Sync>);
-
-impl std::fmt::Debug for CodeModeTerminalOnlyProbe {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("CodeModeTerminalOnlyProbe")
-    }
-}
-
 #[derive(Debug, Default)]
 struct FailClosedTerminalBindingProbe;
 
@@ -287,7 +276,6 @@ pub(crate) struct AgentSessionSupervisor {
     registration_gate: Arc<AsyncMutex<()>>,
     routes: TerminalRouteResolver,
     terminal_binding_probe: Arc<dyn TerminalBindingProbe>,
-    code_mode_terminal_only: CodeModeTerminalOnlyProbe,
     /// Where the person is, as the daemon last observed it (Spec 025). One per daemon: the
     /// evidence is about the host and its paired devices, not about any one session.
     whereabouts: Whereabouts,
@@ -298,12 +286,6 @@ struct SupervisorInner {
     sessions: HashMap<String, LiveSession>,
     routes: HashMap<String, RouteRecord>,
     server_epoch: u64,
-    /// Transcript held for a session that does not exist yet, keyed by the ID it will register
-    /// under. Takeover mints a new session for a conversation Ciao was already observing, and
-    /// without this the owner watches their own history disappear at the moment they adopt it.
-    /// Consumed by the first bridge snapshot and never persisted.
-    carried_history: HashMap<String, Vec<TimelineEntry>>,
-    carried_history_order: VecDeque<String>,
     /// Sessions this daemon watched end, keyed to when. Removal alone erased the evidence: a
     /// Live Activity row whose session vanished read `unknown` ("Watching") forever, when the
     /// daemon had stood there and seen the process die. Any registration for the ID revokes the
@@ -419,9 +401,6 @@ struct LiveSession {
     proof_revision: u64,
     process_id: u32,
     terminal_binding: Option<TerminalBinding>,
-    /// The conversation is in Claude Code's experimental Code Mode, as its transcript last
-    /// said. The directory tests headless capability before offering promotion.
-    code_mode: bool,
     /// Required at-use evidence belongs to live authority, never solely to an evictable
     /// recovery candidate. Only an actual hook may replace it with hook authority.
     derived_admission: Option<Arc<dyn DerivedAdmissionProof>>,
@@ -462,25 +441,6 @@ impl LiveSession {
         }
         self.children.turn(&self.snapshot.turn)
     }
-
-    fn blocks_adoption(&self) -> bool {
-        self.terminal_binding.is_some()
-    }
-}
-
-/// An attached session that can become a managed one, resolved before any worker is spawned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromotionTarget {
-    /// Claude's own session ID, which the SDK resumes. `None` when the attached session never
-    /// prompted: there is no conversation in Claude's store to resume, so the takeover starts a
-    /// fresh managed session in the same workspace instead of refusing. The two are the same
-    /// outcome — an empty worker in that directory — and refusing only made the person do it
-    /// themselves from the New agent sheet.
-    pub(crate) vendor_session_id: Option<String>,
-    pub(crate) workspace_path: String,
-    /// The terminal Claude holding this session. Taking over means ending it: two processes
-    /// appending to one session fork silently, so exactly one has to own it.
-    pub(crate) process_id: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -510,8 +470,6 @@ impl AgentSessionSupervisor {
                 sessions: HashMap::new(),
                 routes: HashMap::new(),
                 server_epoch: nonzero_random_u64(),
-                carried_history: HashMap::new(),
-                carried_history_order: VecDeque::new(),
                 ended: HashMap::new(),
                 shared_recovery: HashMap::new(),
                 unanswered_routes: HashMap::new(),
@@ -522,7 +480,6 @@ impl AgentSessionSupervisor {
             routes: TerminalRouteResolver::new(workspace)
                 .with_orca_pairing(path.with_file_name(crate::storage::ORCA_PAIRING_FILE)),
             terminal_binding_probe: Arc::new(FailClosedTerminalBindingProbe),
-            code_mode_terminal_only: CodeModeTerminalOnlyProbe(Arc::new(|| true)),
             whereabouts: Whereabouts::default(),
         })
     }
@@ -532,14 +489,6 @@ impl AgentSessionSupervisor {
         probe: Arc<dyn TerminalBindingProbe>,
     ) -> Self {
         self.terminal_binding_probe = probe;
-        self
-    }
-
-    pub(crate) fn with_code_mode_terminal_only(
-        mut self,
-        probe: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
-        self.code_mode_terminal_only = CodeModeTerminalOnlyProbe(probe);
         self
     }
 
@@ -1205,11 +1154,11 @@ impl AgentSessionSupervisor {
             None
         };
         // Attached upstream IDs are vendor identities and stay behind a random Ciao mapping.
-        // A managed worker is different: its upstream identity is already the random Ciao ID
-        // minted by ManagedSessionDirectory before launch. Preserving it keeps lifecycle and
-        // live-stream operations on one stable session identity.
-        let preferred_session_id = matches!(registration.topology.as_str(), "managed" | "adopted")
-            .then_some(registration.upstream_identity.as_str());
+        // An adopted (peer-created Codex) registration is different: its upstream identity is
+        // already a random Ciao ID, and preserving it keeps the peer's follow stream on one
+        // stable session identity.
+        let preferred_session_id =
+            (registration.topology == "adopted").then_some(registration.upstream_identity.as_str());
         let (session_id, process_generation, snapshot_epoch, revision) =
             self.metadata.lock().register_with_lineage_in_memory(
                 &registration.upstream_identity,
@@ -1233,16 +1182,12 @@ impl AgentSessionSupervisor {
                 continuity: "resumable_session".into(),
                 route_id: Some(random_id()),
                 availability_reason: Some("adopted_resume".into()),
-                handback_session: None,
-                resume_command: None,
             }
         } else {
             TerminalFallback {
                 continuity: "unavailable".into(),
                 route_id: None,
                 availability_reason: Some("route_resolving".into()),
-                handback_session: None,
-                resume_command: None,
             }
         };
         let mut capabilities = registration.capabilities.clone();
@@ -1266,7 +1211,6 @@ impl AgentSessionSupervisor {
             drift: drift_note_for(&registration),
             topology: registration.topology.clone(),
             presence: "live".into(),
-            stored_reason: None,
             control_owner: registration.control_owner.clone(),
             observation: registration.observation.clone(),
             turn: registration.turn.clone(),
@@ -1337,9 +1281,7 @@ impl AgentSessionSupervisor {
             let mut history = Vec::new();
             let mut next_sequence = 1;
             let mut whereabouts = Announced::default();
-            let mut code_mode = false;
             if let Some(mut previous) = inner.sessions.remove(&session_id) {
-                code_mode = previous.code_mode;
                 // What the agent was told belongs to the conversation, not the process: a resumed
                 // Claude carries its old notes in its history, so a new process inherits them.
                 whereabouts = std::mem::take(&mut previous.whereabouts);
@@ -1365,7 +1307,6 @@ impl AgentSessionSupervisor {
                 proof_revision: 0,
                 process_id: registration.process_id,
                 terminal_binding: registration.terminal_binding,
-                code_mode,
                 derived_admission: None,
                 compatible: registration.compatible,
                 offered_commands: registration.capabilities.commands,
@@ -1399,49 +1340,8 @@ impl AgentSessionSupervisor {
         })
     }
 
-    /// The adapter's own word on the mode it is now running under, which is the only truthful
-    /// source: a mode can be changed at the vendor's end too, so Ciao never assumes the last
-    /// thing it asked for took effect.
-    pub(crate) fn update_bridge_permission_mode(&self, session_id: &str, mode: String) {
-        let mut inner = self.inner.lock();
-        let Some(session) = inner.sessions.get_mut(session_id) else {
-            return;
-        };
-        if session.snapshot.permission_mode.as_deref() == Some(mode.as_str()) {
-            return;
-        }
-        let base_revision = session.snapshot.revision;
-        bump_revision(session);
-        session.snapshot.permission_mode = Some(mode.clone());
-        let delta = AgentSessionDelta {
-            v: AGENT_PROTOCOL_VERSION,
-            session_id: session.snapshot.session_id.clone(),
-            snapshot_epoch: session.snapshot.snapshot_epoch,
-            process_generation: session.snapshot.process_generation,
-            base_revision,
-            revision: session.snapshot.revision,
-            changes: vec![AgentDeltaChange::PermissionMode {
-                permission_mode: mode,
-            }],
-        };
-        let _ = session.updates.send(AgentServerFrame::SessionDelta {
-            v: AGENT_PROTOCOL_VERSION,
-            delta,
-        });
-    }
-
     /// The model the adapter says is answering. Same contract as the mode above: reported, not
     /// requested, and idempotent so a worker restating it costs no revision.
-    /// Records whether the conversation is in Claude Code's Code Mode, as its transcript says.
-    ///
-    /// Deliberately not a snapshot delta: what changes is the directory row's takeover offer,
-    /// which the phone re-reads with the list, not the open conversation's state.
-    pub(crate) fn note_code_mode(&self, session_id: &str, code_mode: bool) {
-        if let Some(session) = self.inner.lock().sessions.get_mut(session_id) {
-            session.code_mode = code_mode;
-        }
-    }
-
     pub(crate) fn update_bridge_model(&self, session_id: &str, model: String) {
         let mut inner = self.inner.lock();
         let Some(session) = inner.sessions.get_mut(session_id) else {
@@ -1562,50 +1462,6 @@ impl AgentSessionSupervisor {
         });
     }
 
-    /// A complete bridge snapshot reconciles source entries in one transaction. Existing
-    /// subscribers resync instead of receiving a guessed delta assembled from a partial tail.
-    /// The transcript Ciao is currently holding for a session, for handing to the session that
-    /// replaces it. Bounded by whatever the live window already enforces, so this can never carry
-    /// more than the host was already willing to hold.
-    pub(crate) fn timeline_for_handover(&self, session_id: &str) -> Vec<TimelineEntry> {
-        let inner = self.inner.lock();
-        inner
-            .sessions
-            .get(session_id)
-            .map(|session| session.history.clone())
-            .unwrap_or_default()
-    }
-
-    /// Hold a transcript for a session that has not registered yet. Must be called before the
-    /// worker is spawned: its first snapshot consumes this, and a snapshot that arrives first
-    /// would leave the history behind for good. Bounded so failed promotions cannot leak buffers.
-    pub(crate) fn carry_history_into(&self, session_id: &str, history: Vec<TimelineEntry>) {
-        if history.is_empty() {
-            return;
-        }
-        let mut inner = self.inner.lock();
-        if inner.carried_history.contains_key(session_id) {
-            inner.carried_history_order.retain(|id| id != session_id);
-        } else {
-            while inner.carried_history.len() >= MAX_CARRIED_HISTORY_ENTRIES {
-                let Some(evicted) = inner.carried_history_order.pop_front() else {
-                    break;
-                };
-                inner.carried_history.remove(&evicted);
-            }
-        }
-        inner.carried_history_order.push_back(session_id.to_owned());
-        inner.carried_history.insert(session_id.to_owned(), history);
-    }
-
-    /// Drops buffered handover history if a promotion fails before its worker ever registers.
-    pub(crate) fn discard_carried_history(&self, session_id: &str) {
-        let mut inner = self.inner.lock();
-        if inner.carried_history.remove(session_id).is_some() {
-            inner.carried_history_order.retain(|id| id != session_id);
-        }
-    }
-
     /// The snapshot with no word on coverage, which is how the reconcile tests drive it; the
     /// bridge always passes along what the adapter said.
     #[cfg(test)]
@@ -1637,10 +1493,6 @@ impl AgentSessionSupervisor {
         }
         {
             let mut inner = self.inner.lock();
-            let mut inner_carried = inner.carried_history.remove(session_id);
-            if inner_carried.is_some() {
-                inner.carried_history_order.retain(|id| id != session_id);
-            }
             let session = inner
                 .sessions
                 .get_mut(session_id)
@@ -1661,35 +1513,6 @@ impl AgentSessionSupervisor {
             session
                 .source_entries
                 .retain(|source_id, _| source_ids.contains(source_id));
-            // A promoted session inherits the transcript Ciao already had only when the worker could
-            // not supply complete history itself. A current managed worker's full snapshot is the
-            // authoritative copy of that same conversation; prepending the attached adapter's copy
-            // would draw every turn twice under unrelated source IDs. A live-tail fallback still puts
-            // the carried entries ahead of the worker's boundary, which is where they happened.
-            //
-            // Both sides of that fallback were numbered from their own session's counter, so both
-            // start at 1. A client requires one strictly increasing order over the window, so the
-            // worker's entries are shifted above the inherited ones — and the source mapping and the
-            // counter move with them, or the next upsert would reuse a sequence behind the window.
-            if session.snapshot.capabilities.history != "full"
-                && let Some(carried) = inner_carried.take()
-            {
-                let carried_count = carried.len() as u64;
-                for mapping in session.source_entries.values_mut() {
-                    mapping.sequence = mapping.sequence.saturating_add(carried_count);
-                }
-                for entry in &mut history {
-                    entry.sequence = entry.sequence.saturating_add(carried_count);
-                }
-                session.next_sequence = session.next_sequence.saturating_add(carried_count);
-                let mut combined = Vec::with_capacity(carried.len() + history.len());
-                for (index, mut entry) in carried.into_iter().enumerate() {
-                    entry.sequence = index as u64 + 1;
-                    combined.push(entry);
-                }
-                combined.extend(history);
-                history = combined;
-            }
             session.history = history;
             // The adapter's word on whether its snapshot was whole, and the host's own bound either
             // way: evicting the start withdraws `full` whatever the adapter said. Run bound eviction
@@ -2325,110 +2148,13 @@ impl AgentSessionSupervisor {
             .clone()
     }
 
-    /// What promotion needs from an attached session, or why it cannot have it.
-    ///
-    /// The vendor session ID is Claude's own, forwarded raw by the hook, so a managed worker
-    /// resumes the real conversation rather than being told about it. Refuses while the TUI
-    /// still holds the session: two operating-system processes appending to one Claude
-    /// session have nothing arbitrating between them, and the result is a silent fork rather
-    /// than an error, which is worse.
-    pub(crate) fn promotion_target(&self, session_id: &str) -> Result<PromotionTarget, &str> {
-        let (workspace_path, upstream_identity, process_id, observed_a_prompt) = {
-            let inner = self.inner.lock();
-            let session = inner.sessions.get(session_id).ok_or("unknown_session")?;
-            if session.snapshot.topology != "attached" {
-                return Err("not_attached");
-            }
-            if session.snapshot.adapter.family != "Claude" {
-                // Pi already accepts native control in-process; there is nothing to promote.
-                return Err("promotion_unsupported");
-            }
-            let workspace_path = session
-                .workspace_path
-                .clone()
-                .ok_or("workspace_path_unknown")?;
-            // A session that never prompted has nothing in Claude's store to resume, the same
-            // condition release refuses on from the other direction.
-            //
-            // In-memory history alone is not evidence of that. Hook delivery is best-effort and is
-            // dropped under load — a single IPC step blowing its deadline loses the frame, and a
-            // lost `UserPromptSubmit` never comes back, so a conversation with turns behind it can
-            // hold no `user_message` here at all. Refusing on that made a dropped hook cost the
-            // whole takeover, permanently, for a session Claude still has on disk. Falling back to
-            // the transcript is the same one Ciao already trusts to *name* these rows, so a row
-            // showing a title can no longer refuse to be promoted.
-            let observed_a_prompt = session
-                .history
-                .iter()
-                .any(|entry| entry.kind == "user_message");
-            (
-                workspace_path,
-                session.upstream_identity.clone(),
-                session.process_id,
-                observed_a_prompt,
-            )
-        };
-        let resumable = has_resumable_conversation(observed_a_prompt, || {
-            crate::claude_transcript::recent_prompt(&upstream_identity, MAX_RECENT_PROMPT_BYTES)
-        });
-        // A live terminal is no longer a refusal. Taking over means Ciao ends it, which the
-        // caller does after this resolves — together with `promotion_preflight`, which settles
-        // the reasons this cannot see. Only the launch itself can still fail after the terminal
-        // is gone, because it cannot be attempted any earlier.
-        Ok(PromotionTarget {
-            // The adapter's identity, not Ciao's: resuming Ciao's opaque session ID would
-            // ask Claude for a conversation that never existed. Absent entirely when the
-            // conversation itself never existed, which starts one rather than refusing.
-            vendor_session_id: resumable.then_some(upstream_identity),
-            workspace_path,
-            process_id,
-        })
-    }
-
-    /// A live shared terminal's binding is positive ownership evidence even if a vendor
-    /// stops holding rollout files. Presentation capabilities never authorize adoption.
-    pub(crate) fn adoption_refusal(&self, session_id: &str) -> Option<&'static str> {
-        self.inner
-            .lock()
-            .sessions
-            .get(session_id)
-            .filter(|session| session.blocks_adoption())
-            .map(|_| "terminal_holds_conversation")
-    }
-
-    pub(crate) fn thread_adoption_refusal(&self, thread_id: &str) -> Option<&'static str> {
-        self.inner
-            .lock()
-            .sessions
-            .values()
-            .any(|session| session.upstream_identity == thread_id && session.blocks_adoption())
-            .then_some("terminal_holds_conversation")
-    }
-
-    /// The live list, with attached rows told which managed session already owns their
-    /// conversation.
-    ///
-    /// Only an attached session's `upstream_identity` is the vendor's own ID — a managed
-    /// worker's is the Ciao ID minted before launch — so this match is one-directional by
-    /// construction and cannot pair two managed rows with each other.
-    pub(crate) fn list_with_managed_owners(
-        &self,
-        live_vendor_owners: &std::collections::HashMap<String, String>,
-    ) -> AgentSessionList {
-        self.list_with_prompt_reader(live_vendor_owners, read_transcript_prompt, || {
-            (self.code_mode_terminal_only.0)()
-        })
-    }
-
     pub(crate) fn list(&self) -> AgentSessionList {
-        self.list_with_managed_owners(&HashMap::new())
+        self.list_with_prompt_reader(read_transcript_prompt)
     }
 
     fn list_with_prompt_reader(
         &self,
-        live_vendor_owners: &HashMap<String, String>,
         read_prompt: impl Fn(&str) -> Option<String>,
-        terminal_only: impl FnOnce() -> bool,
     ) -> AgentSessionList {
         // Capture each descriptor and the identity that supplied it together. Transcript I/O
         // enriches only this returned list; a later registration cannot be changed by the read.
@@ -2437,25 +2163,11 @@ impl AgentSessionSupervisor {
             .lock()
             .sessions
             .values()
-            .map(|session| {
-                let (mut descriptor, prompt) = descriptor_for(session);
-                if descriptor.topology == "attached" {
-                    descriptor.managed_session_id =
-                        live_vendor_owners.get(&session.upstream_identity).cloned();
-                }
-                (descriptor, prompt, session.code_mode)
-            })
+            .map(descriptor_for)
             .collect();
-        let terminal_only = std::cell::LazyCell::new(terminal_only);
         let descriptors = rows
             .into_iter()
-            .map(|(mut descriptor, prompt, code_mode)| {
-                if code_mode && descriptor.takeover.as_deref() == Some("promote") && *terminal_only
-                {
-                    descriptor.takeover = None;
-                    descriptor.takeover_refusal =
-                        Some(crate::agent_protocol::CODE_MODE_TERMINAL_ONLY.into());
-                }
+            .map(|(mut descriptor, prompt)| {
                 descriptor.recent_prompt = prompt.resolve(&read_prompt);
                 descriptor
             })
@@ -2776,22 +2488,6 @@ impl AgentSessionSupervisor {
         ))
     }
 
-    /// Whether a session opened on nothing but the marker that earlier history exists — a
-    /// resumed managed worker whose own reader refused the transcript. Anything already on the
-    /// timeline (a promoted session's carried copy, say) is a different source-ID domain, and
-    /// laying a second copy beside it would draw every turn twice.
-    pub(crate) fn awaits_history(&self, session_id: &str) -> bool {
-        self.inner
-            .lock()
-            .sessions
-            .get(session_id)
-            .is_some_and(|session| {
-                session.history.is_empty()
-                    && session.snapshot.timeline_window.history_boundary.as_deref()
-                        == Some("resume")
-            })
-    }
-
     /// A snapshot and the stream that continues it, taken under one lock.
     ///
     /// Taken separately, a delta applied between the two reached neither: the snapshot predated
@@ -3083,27 +2779,6 @@ impl AgentSessionSupervisor {
     /// Ends an adopted session on release (Spec 013 §5). The session becomes the user's own
     /// unheld conversation again, which is the attached shape — the flip happens before the
     /// downgrade so the adopted live-and-resumable invariant never sees downgraded values.
-    /// The raw Codex thread behind an attached session row, when that is what the row is.
-    /// Pick-up resolves the row a person actually tapped — live tail, ended record, either —
-    /// back to its conversation, instead of requiring them to find a twin row.
-    pub(crate) fn codex_thread_for_session(&self, session_id: &str) -> Option<String> {
-        let inner = self.inner.lock();
-        let session = inner.sessions.get(session_id)?;
-        (session.snapshot.adapter.family == "Codex" && session.snapshot.topology == "attached")
-            .then(|| session.upstream_identity.clone())
-    }
-
-    /// Whether any session — live or record — speaks for this upstream identity. The discovery
-    /// merge uses it so one conversation is one row: the attached row carries the pick-up
-    /// verb, and a duplicate unheld row never appears beside it.
-    pub(crate) fn has_upstream(&self, upstream_identity: &str) -> bool {
-        let inner = self.inner.lock();
-        inner
-            .sessions
-            .values()
-            .any(|session| session.upstream_identity == upstream_identity)
-    }
-
     pub(crate) fn end_adopted_session(
         &self,
         session_id: &str,
@@ -3788,8 +3463,6 @@ impl AgentSessionSupervisor {
                         route_id: Some(route_id.clone()),
                         availability_reason: (continuity == RouteContinuity::WorkspaceOnly)
                             .then(|| "exact_context_unqualified".into()),
-                        handback_session: None,
-                        resume_command: None,
                     },
                     Some((
                         route_id,
@@ -3807,8 +3480,6 @@ impl AgentSessionSupervisor {
                     continuity: "unavailable".into(),
                     route_id: None,
                     availability_reason: Some("durable_context_unavailable".into()),
-                    handback_session: None,
-                    resume_command: None,
                 },
                 None,
             ),
@@ -4735,23 +4406,6 @@ fn entry_delta(
     }))
 }
 
-/// The takeover verb an attached row offers, decided in the one place vendor knowledge
-/// belongs. Claude promotes — a managed worker resumes the conversation by Claude's own
-/// session ID. Codex is picked up — the daemon adopts the thread through the app-server. Pi
-/// offers nothing: its bridge already accepts native control inside the Pi process, so there
-/// is no second writer to resolve and nothing to take over. The phone renders exactly what
-/// this advertises and infers nothing from the family name.
-pub(crate) fn takeover_verb(topology: &str, family: &str) -> Option<&'static str> {
-    if topology != "attached" {
-        return None;
-    }
-    match family {
-        "Claude" => Some("promote"),
-        "Codex" => Some("pickup"),
-        _ => None,
-    }
-}
-
 /// The drift note a registration puts on its snapshot and descriptor (Spec 017 §4.5), and the
 /// place every registration reports its sighting for release-meta resolution (§4.4). Grounded
 /// and carried rows carry no note — nothing to say, or CLI-only news; `ahead` always carries
@@ -4760,11 +4414,7 @@ pub(crate) fn takeover_verb(topology: &str, family: &str) -> Option<&'static str
 /// blocks. The gap count is read at registration time, which stays fresh for the sessions that
 /// can be ahead — an attached observer re-registers on every event.
 fn drift_note_for(registration: &NormalizedRegistration) -> Option<DriftNote> {
-    let vendor = if registration.topology == "managed" {
-        "claude-managed".to_owned()
-    } else {
-        registration.adapter_family.to_lowercase()
-    };
+    let vendor = registration.adapter_family.to_lowercase();
     crate::release_meta::sighted(
         &vendor,
         &registration.adapter_version,
@@ -4790,11 +4440,6 @@ fn drift_note_for(registration: &NormalizedRegistration) -> Option<DriftNote> {
 mod directory_preview;
 
 fn descriptor_for(session: &LiveSession) -> (AgentSessionDescriptor, RecentPrompt) {
-    let takeover = session
-        .terminal_binding
-        .is_none()
-        .then(|| takeover_verb(&session.snapshot.topology, &session.snapshot.adapter.family))
-        .flatten();
     let turn = session.visible_turn();
     let context_preview = directory_preview::for_session(session, &turn);
     let descriptor = AgentSessionDescriptor {
@@ -4804,7 +4449,6 @@ fn descriptor_for(session: &LiveSession) -> (AgentSessionDescriptor, RecentPromp
         adapter_version: session.snapshot.adapter.version.clone(),
         topology: session.snapshot.topology.clone(),
         presence: session.snapshot.presence.clone(),
-        stored_reason: session.snapshot.stored_reason.clone(),
         process_generation: session.snapshot.process_generation,
         observation: session.snapshot.observation.clone(),
         turn,
@@ -4814,9 +4458,6 @@ fn descriptor_for(session: &LiveSession) -> (AgentSessionDescriptor, RecentPromp
         terminal_fallback: session.snapshot.terminal_fallback.clone(),
         recent_prompt: None,
         // Filled in by the caller, which is the only place that can see both directories.
-        managed_session_id: None,
-        takeover: takeover.map(str::to_owned),
-        takeover_refusal: None,
         drift: session.snapshot.drift.clone(),
         revision: session.snapshot.revision,
         updated_at: session.updated_at,
@@ -4873,16 +4514,7 @@ fn clear_hook_attention(session: &mut LiveSession) -> Option<AgentDeltaChange> {
 /// sequence-sorted, so the last matching entry is the current subject of the conversation.
 /// Prompt text is content the phone is already authorized to read in full over this same
 /// stream; it never reaches the control service.
-/// Whether there is a Claude conversation to resume. Taken as a lazily-read fallback rather than
-/// a value so the transcript is only touched when Ciao has nothing observed — that read walks
-/// Claude's project directories, and the common case must not pay for it.
-fn has_resumable_conversation(
-    observed_a_prompt: bool,
-    transcript_prompt: impl FnOnce() -> Option<String>,
-) -> bool {
-    observed_a_prompt || transcript_prompt().is_some()
-}
-
+///
 /// A missing Claude prompt may be read from its upstream transcript once the lock is released.
 enum RecentPrompt {
     Observed(Option<String>),
@@ -5018,8 +4650,6 @@ fn apply_downgrade_fields(session: &mut LiveSession, reason: &str) {
         continuity: "unavailable".into(),
         route_id: None,
         availability_reason: Some(reason.into()),
-        handback_session: None,
-        resume_command: None,
     };
 }
 
@@ -5084,8 +4714,6 @@ fn downgrade_route(session: &mut LiveSession, reason: &str) {
         continuity: "unavailable".into(),
         route_id: None,
         availability_reason: Some(reason.into()),
-        handback_session: None,
-        resume_command: None,
     };
     session.snapshot.capabilities.terminal_continuity = "unavailable".into();
     let delta = AgentSessionDelta {
@@ -5532,24 +5160,20 @@ mod tests {
         registration.adapter_family = "Claude".into();
         let original_turn = registration.turn.clone();
         let registered = supervisor.register_new(registration, None).unwrap();
-        let listed = supervisor.list_with_prompt_reader(
-            &HashMap::new(),
-            |upstream| {
-                assert_eq!(upstream, "fixture-upstream-a");
-                assert!(
-                    supervisor.inner.try_lock().is_some(),
-                    "transcript I/O blocks other sessions"
-                );
-                supervisor
-                    .note_bridge_turn(
-                        &registered.session_id,
-                        TurnState::Completed { run_id: None },
-                    )
-                    .unwrap();
-                Some("Recovered topic".into())
-            },
-            || false,
-        );
+        let listed = supervisor.list_with_prompt_reader(|upstream| {
+            assert_eq!(upstream, "fixture-upstream-a");
+            assert!(
+                supervisor.inner.try_lock().is_some(),
+                "transcript I/O blocks other sessions"
+            );
+            supervisor
+                .note_bridge_turn(
+                    &registered.session_id,
+                    TurnState::Completed { run_id: None },
+                )
+                .unwrap();
+            Some("Recovered topic".into())
+        });
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.sessions[0].session_id, registered.session_id);
         assert_eq!(listed.sessions[0].turn, original_turn);
@@ -5659,22 +5283,6 @@ mod tests {
         assert!(supervisor.snapshot(&old.session_id).is_none());
     }
 
-    fn managed_registration(nonce: &str, session_id: &str) -> NormalizedRegistration {
-        let mut registration = registration_with(nonce, session_id, std::process::id());
-        registration.topology = "managed".into();
-        registration.observation = Observation {
-            coverage: "authoritative".into(),
-            reason_code: "worker_stream".into(),
-            last_authoritative_at: None,
-        };
-        registration.turn = TurnState::Idle;
-        registration.capabilities.history = "live_tail".into();
-        registration.capabilities.commands.steer = false;
-        registration.capabilities.commands.follow_up = false;
-        registration.control_owner = "none".into();
-        registration
-    }
-
     /// The worker's vocabulary for a command whose fate it genuinely cannot know —
     /// `outcome_unknown` — was silently dropped by `record_bridge_receipt`, so the phone
     /// waited on "accepted" forever: the /status spinner of 2026-08-09, and the same wall
@@ -5687,7 +5295,7 @@ mod tests {
         let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
         let (sender, mut receiver) = mpsc::channel(4);
         let registered = supervisor
-            .register(managed_registration("nonce-a", "fixture-managed-a"), sender)
+            .register(registration("nonce-a"), sender)
             .await
             .unwrap();
         let snapshot = supervisor.snapshot(&registered.session_id).unwrap();
@@ -5762,6 +5370,25 @@ mod tests {
             .await
             .unwrap();
         let snapshot = supervisor.snapshot(&registered.session_id).unwrap();
+        snapshot.validate().unwrap();
+        let list = supervisor.list();
+        list.validate().unwrap();
+        let descriptor = &list.sessions[0];
+        assert_eq!(descriptor.session_id, registered.session_id);
+        for (presence, continuity) in [
+            ("stored", "resumable_session"),
+            ("live", "unavailable"),
+            ("live", "exact_live"),
+        ] {
+            let mut invalid = descriptor.clone();
+            invalid.presence = presence.into();
+            invalid.capabilities.terminal_continuity = continuity.into();
+            invalid.terminal_fallback.continuity = continuity.into();
+            if continuity == "unavailable" {
+                invalid.terminal_fallback.route_id = None;
+            }
+            assert!(invalid.validate().is_err(), "{presence}/{continuity}");
+        }
         assert_eq!(snapshot.topology, "adopted");
         assert_eq!(
             snapshot.capabilities.terminal_continuity,
@@ -5808,43 +5435,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_registration_preserves_and_migrates_the_directory_session_id() {
+    async fn adopted_registration_preserves_and_migrates_the_directory_session_id() {
         let temp = tempdir().unwrap();
         let metadata = temp.path().join("agent-metadata.json");
         let first = supervisor(&metadata);
-        let managed_id = "managed-directory-session";
+        let adopted_id = "adopted-directory-session";
 
-        // Reproduce metadata written by the old path: it treated the already-Ciao managed ID
+        // Reproduce metadata written by the old path: it treated the already-Ciao adopted ID
         // as a vendor identity and minted a second random ID for the live row.
         let (old_sender, _old_receiver) = mpsc::channel(4);
         let old = first
             .register(
-                registration_with("nonce-old", managed_id, std::process::id()),
+                registration_with("nonce-old", adopted_id, std::process::id()),
                 old_sender,
             )
             .await
             .unwrap();
-        assert_ne!(old.session_id, managed_id);
+        assert_ne!(old.session_id, adopted_id);
         first.bridge_disconnected(&old.session_id, &old.disconnect_token, false);
 
         let (sender, _receiver) = mpsc::channel(4);
         let registered = first
-            .register(managed_registration("nonce-managed", managed_id), sender)
+            .register(adopted_registration("nonce-adopted", adopted_id), sender)
             .await
             .unwrap();
-        assert_eq!(registered.session_id, managed_id);
+        assert_eq!(registered.session_id, adopted_id);
         assert!(first.snapshot(&old.session_id).is_none());
-        assert_eq!(first.snapshot(managed_id).unwrap().session_id, managed_id);
+        assert_eq!(first.snapshot(adopted_id).unwrap().session_id, adopted_id);
 
         // The repaired identity is metadata, not an in-memory alias: a daemon reload keeps it.
         drop(first);
         let reloaded = supervisor(&metadata);
         let (sender, _receiver) = mpsc::channel(4);
         let registered = reloaded
-            .register(managed_registration("nonce-next", managed_id), sender)
+            .register(adopted_registration("nonce-next", adopted_id), sender)
             .await
             .unwrap();
-        assert_eq!(registered.session_id, managed_id);
+        assert_eq!(registered.session_id, adopted_id);
     }
 
     fn observer_registration(nonce: &str) -> NormalizedRegistration {
@@ -6422,11 +6049,6 @@ mod tests {
         // Avoid background route work: the test drives the exact invalidation boundary.
         let registered = supervisor.register_new(registration, None).unwrap();
         assert!(supervisor.snapshot(&registered.session_id).is_some());
-        assert!(supervisor.list().sessions[0].takeover.is_none());
-        assert_eq!(
-            supervisor.adoption_refusal(&registered.session_id),
-            Some("terminal_holds_conversation")
-        );
         assert!(
             !supervisor
                 .revalidate_terminal_binding(&registered.session_id)
@@ -6435,22 +6057,6 @@ mod tests {
         assert!(supervisor.snapshot(&registered.session_id).is_none());
         assert!(process_exists(std::process::id()));
         assert_eq!(supervisor.active_count(), 0);
-        assert_eq!(supervisor.adoption_refusal(&registered.session_id), None);
-    }
-
-    #[test]
-    fn standalone_codex_keeps_the_existing_kernel_ownership_check() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let mut registration = observer_registration("standalone-kernel-owner");
-        registration.adapter_family = "Codex".into();
-        assert!(registration.terminal_binding.is_none());
-        let registered = supervisor.register_new(registration, None).unwrap();
-        assert_eq!(supervisor.adoption_refusal(&registered.session_id), None);
-        assert_eq!(
-            supervisor.list().sessions[0].takeover.as_deref(),
-            Some("pickup")
-        );
     }
 
     /// How many times a subscriber has been told the session's terminal route is gone.
@@ -6687,45 +6293,6 @@ mod tests {
         assert!(plan.is_none());
         assert!(s.session_for_route(&route).is_none());
         assert_eq!(withdrawn_frames(&mut updates), 1);
-    }
-
-    /// An attached Code Mode row offers takeover only on a capable destination.
-    #[test]
-    fn a_code_mode_claude_row_withholds_its_takeover_and_says_why() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let mut registration = observer_registration("code-mode-claude");
-        registration.adapter_family = "Claude".into();
-        let registered = supervisor.register_new(registration.clone(), None).unwrap();
-        let row = || {
-            supervisor
-                .list_with_prompt_reader(&HashMap::new(), |_| None, || true)
-                .sessions[0]
-                .clone()
-        };
-        assert_eq!(row().takeover.as_deref(), Some("promote"));
-        assert_eq!(row().takeover_refusal, None);
-
-        supervisor.note_code_mode(&registered.session_id, true);
-        let supported = supervisor.list_with_prompt_reader(&HashMap::new(), |_| None, || false);
-        assert_eq!(supported.sessions[0].takeover.as_deref(), Some("promote"));
-        assert_eq!(supported.sessions[0].takeover_refusal, None);
-        assert_eq!(row().takeover, None);
-        assert_eq!(
-            row().takeover_refusal.as_deref(),
-            Some(crate::agent_protocol::CODE_MODE_TERMINAL_ONLY)
-        );
-        row().validate().unwrap();
-
-        // The mode belongs to the conversation, not the process: a new process registering the
-        // same conversation keeps it until a transcript read says otherwise.
-        let mut next = registration.clone();
-        next.process_nonce = "code-mode-claude-next".into();
-        supervisor.register_new(next, None).unwrap();
-        assert_eq!(row().takeover, None);
-        supervisor.note_code_mode(&registered.session_id, false);
-        assert_eq!(row().takeover.as_deref(), Some("promote"));
-        assert_eq!(row().takeover_refusal, None);
     }
 
     fn install_fixture_route(
@@ -8411,44 +7978,6 @@ int main(int argc,char **argv) {
             ))
     }
 
-    /// An attached row kept advertising the takeover that had already created a managed
-    /// session, so tapping it could only come back `already_live`. The list has to name the
-    /// session that owns the conversation instead.
-    #[tokio::test]
-    async fn an_attached_row_names_the_managed_session_already_running_its_conversation() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
-        let vendor = "fixture-upstream-a";
-        let (sender, _receiver) = mpsc::channel(4);
-        let attached = supervisor
-            .register(registration("nonce-attached"), sender)
-            .await
-            .unwrap();
-
-        // Nothing is running this conversation yet, so the row stays promotable.
-        let untouched = supervisor.list_with_managed_owners(&HashMap::new());
-        assert_eq!(
-            untouched
-                .sessions
-                .iter()
-                .find(|row| row.session_id == attached.session_id)
-                .and_then(|row| row.managed_session_id.as_deref()),
-            None
-        );
-
-        let owners = HashMap::from([(vendor.to_string(), "managed-owner-1".to_string())]);
-        let taken = supervisor.list_with_managed_owners(&owners);
-        assert_eq!(
-            taken
-                .sessions
-                .iter()
-                .find(|row| row.session_id == attached.session_id)
-                .and_then(|row| row.managed_session_id.as_deref()),
-            Some("managed-owner-1"),
-            "the attached row must point at the session that took its conversation over"
-        );
-    }
-
     /// The `Notification` hook has to move the row the phone shows, or the alert and the session
     /// disagree about the same moment — which is what shipped before this.
     #[tokio::test]
@@ -8696,17 +8225,14 @@ int main(int argc,char **argv) {
 
     /// The expiry is scoped by structure rather than by vendor: only a session with no persistent
     /// bridge can strand a claim, because a bridge that dies takes its turn down with it. A
-    /// managed worker thinking for an hour must never be demoted by this.
+    /// connected agent thinking for an hour must never be demoted by this.
     #[tokio::test]
     async fn a_session_holding_a_live_bridge_is_never_expired() {
         let temp = tempdir().unwrap();
         let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
         let (sender, _receiver) = mpsc::channel(4);
         let registered = supervisor
-            .register(
-                managed_registration("nonce-bridge", "fixture-upstream-managed"),
-                sender,
-            )
+            .register(registration("nonce-bridge"), sender)
             .await
             .unwrap();
         let running = TurnState::Running {
@@ -8730,15 +8256,15 @@ int main(int argc,char **argv) {
         );
     }
 
-    /// A managed worker reports its own turn authoritatively. Its streaming output must not clear
+    /// A connected bridge reports its own turn authoritatively. Its streaming output must not clear
     /// a question it is genuinely still blocked on.
     #[tokio::test]
-    async fn a_managed_workers_pending_question_survives_its_own_output() {
+    async fn a_bridges_pending_question_survives_its_own_output() {
         let temp = tempdir().unwrap();
         let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
         let (sender, _receiver) = mpsc::channel(4);
         let registered = supervisor
-            .register(registration("nonce-managed-turn"), sender)
+            .register(registration("nonce-live-turn"), sender)
             .await
             .unwrap();
         supervisor
@@ -8760,8 +8286,6 @@ int main(int argc,char **argv) {
                         continuity: "unavailable".into(),
                         route_id: None,
                         availability_reason: Some("managed_headless".into()),
-                        handback_session: None,
-                        resume_command: None,
                     },
                     state: "pending".into(),
                 },
@@ -9058,8 +8582,6 @@ int main(int argc,char **argv) {
                 continuity: "unavailable".into(),
                 route_id: None,
                 availability_reason: Some("managed_headless".into()),
-                handback_session: None,
-                resume_command: None,
             },
             state: "pending".into(),
         };
@@ -9112,79 +8634,6 @@ int main(int argc,char **argv) {
             TurnState::Unknown {
                 reason_code: "awaiting_worker_state".into()
             }
-        );
-    }
-
-    /// Hook delivery is best-effort: a single IPC step blowing its deadline drops the frame, and
-    /// a dropped `UserPromptSubmit` never returns. Refusing promotion on observed history alone
-    /// therefore cost the whole takeover, permanently, for a conversation Claude still held on
-    /// disk — so an unobserved prompt must fall through to the transcript, and only a session
-    /// neither source knows may refuse.
-    #[test]
-    fn a_conversation_is_resumable_when_either_source_knows_a_prompt() {
-        assert!(
-            has_resumable_conversation(true, || panic!(
-                "the transcript must not be read when \
-                Ciao already observed the prompt — that read walks Claude's project directories"
-            )),
-            "an observed prompt is enough on its own"
-        );
-        assert!(
-            has_resumable_conversation(false, || Some("bonjour".into())),
-            "a prompt Ciao missed but Claude still holds is still resumable"
-        );
-        assert!(
-            !has_resumable_conversation(false, || None),
-            "a session neither source knows has nothing to resume"
-        );
-    }
-
-    #[tokio::test]
-    async fn promotion_target_names_claudes_session_and_refuses_a_live_terminal() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
-        let (sender, _receiver) = mpsc::channel(4);
-        let mut facts = registration("nonce-promote");
-        facts.adapter_family = "Claude".into();
-        facts.upstream_identity = "claude-vendor-session-0001".into();
-        facts.workspace_path = Some(temp.path().to_string_lossy().into_owned());
-        // A live process is the current one, so the terminal still owns the session.
-        facts.process_id = std::process::id();
-        let registered = supervisor.register(facts, sender).await.unwrap();
-
-        // Nothing has been prompted, so there is no conversation in Claude's store to resume.
-        // That is no longer a refusal: the takeover proceeds and starts a fresh managed session
-        // in the same workspace, which is the identical outcome to refusing and making the
-        // person open the New agent sheet themselves.
-        let empty = supervisor
-            .promotion_target(&registered.session_id)
-            .expect("an empty conversation is started, not refused");
-        assert_eq!(empty.vendor_session_id, None);
-        assert_eq!(empty.workspace_path, temp.path().to_string_lossy());
-        supervisor
-            .replace_bridge_snapshot(
-                &registered.session_id,
-                vec![prompt_entry("source-a", 1, "Fix the login bug")],
-            )
-            .unwrap();
-
-        // Now it has one. A live terminal no longer refuses: taking over means Ciao ends it,
-        // so this reports the process to end rather than declining because it is running.
-        let target = supervisor
-            .promotion_target(&registered.session_id)
-            .expect("a live terminal is a takeover, not a refusal");
-        assert_eq!(
-            target.vendor_session_id.as_deref(),
-            Some("claude-vendor-session-0001")
-        );
-        assert_eq!(
-            target.process_id,
-            std::process::id(),
-            "the caller ends this process before a worker resumes the conversation"
-        );
-        assert_eq!(
-            supervisor.promotion_target("no-such-session"),
-            Err("unknown_session")
         );
     }
 
@@ -9763,10 +9212,7 @@ int main(int argc,char **argv) {
         let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
         let (sender, _receiver) = mpsc::channel(4);
         let registered = supervisor
-            .register(
-                managed_registration("nonce-history", "managed-history"),
-                sender,
-            )
+            .register(registration("nonce-history"), sender)
             .await
             .unwrap();
         let history: Vec<_> = (0..130)
@@ -9945,187 +9391,6 @@ int main(int argc,char **argv) {
         let persisted = fs::read_to_string(path).unwrap();
         assert!(!persisted.contains("fixture-upstream-a"));
         assert!(!persisted.contains("Fixture workspace"));
-    }
-
-    /// Takeover mints a new session for a conversation Ciao was already observing. When the
-    /// worker cannot read that conversation, its first snapshot still has to inherit the carried
-    /// transcript and put it before the boundary — the history happened before the worker did.
-    #[tokio::test]
-    async fn a_promoted_live_tail_session_inherits_the_transcript_it_was_observed_with() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join("agent-metadata.json");
-        let supervisor = supervisor(&path);
-
-        // The attached session the owner was reading.
-        let (sender, _) = mpsc::channel(4);
-        let observed = supervisor
-            .register(registration("nonce-observed"), sender)
-            .await
-            .unwrap();
-        supervisor
-            .replace_bridge_snapshot(
-                &observed.session_id,
-                vec![
-                    entry("source-a", 1, "What did I say last?"),
-                    entry("source-b", 1, "You asked about the terminal."),
-                ],
-            )
-            .unwrap();
-        let inherited = supervisor.timeline_for_handover(&observed.session_id);
-        assert_eq!(inherited.len(), 2);
-
-        // Promotion: the transcript is stashed against the ID the launcher minted, before the
-        // worker exists. Only a managed registration keeps that ID, which is exactly what the
-        // daemon's pre-spawn hook depends on.
-        let promoted_id = "0123456789abcdef0123456789abcdef";
-        supervisor.carry_history_into(promoted_id, inherited);
-        let (sender, _) = mpsc::channel(4);
-        let promoted = supervisor
-            .register(managed_registration("nonce-promoted", promoted_id), sender)
-            .await
-            .unwrap();
-        assert_eq!(promoted.session_id, promoted_id);
-        supervisor
-            .replace_bridge_snapshot(
-                &promoted.session_id,
-                vec![entry(
-                    "history-boundary",
-                    1,
-                    "Earlier turns are in Claude history.",
-                )],
-            )
-            .unwrap();
-
-        let snapshot = supervisor.snapshot(&promoted.session_id).unwrap();
-        let bodies: Vec<String> = snapshot
-            .timeline_window
-            .entries
-            .iter()
-            .map(|entry| format!("{:?}", entry.body))
-            .collect();
-        assert_eq!(
-            bodies.len(),
-            3,
-            "carried transcript plus the worker boundary"
-        );
-        assert!(bodies[0].contains("What did I say last?"));
-        assert!(bodies[1].contains("You asked about the terminal."));
-        // The boundary reads as the join between what was observed and what the worker will say.
-        assert!(bodies[2].contains("Earlier turns"));
-
-        // The property a client actually enforces, and the one that matters more than the order
-        // of the bodies: one strictly increasing sequence across both halves. Each side was
-        // numbered from its own session's counter, so both arrive starting at 1 — a window that
-        // merely reads correctly while repeating a sequence is rejected outright, which is what
-        // being stuck on "could not be opened" looks like from the phone.
-        let sequences: Vec<u64> = snapshot
-            .timeline_window
-            .entries
-            .iter()
-            .map(|entry| entry.sequence)
-            .collect();
-        assert!(
-            sequences.windows(2).all(|pair| pair[0] < pair[1]),
-            "timeline sequences must strictly increase, got {sequences:?}"
-        );
-        assert_eq!(
-            snapshot.timeline_window.oldest_sequence,
-            sequences.first().copied()
-        );
-        assert_eq!(
-            snapshot.timeline_window.newest_sequence,
-            sequences.last().copied()
-        );
-
-        // The counter moved with them, so the first live turn after the takeover extends the
-        // order instead of colliding with a sequence the inherited transcript already used.
-        supervisor
-            .upsert_bridge_entry(
-                &promoted.session_id,
-                entry("source-live", 1, "First live turn after the takeover."),
-            )
-            .unwrap();
-        let after = supervisor.snapshot(&promoted.session_id).unwrap();
-        let tail: Vec<u64> = after
-            .timeline_window
-            .entries
-            .iter()
-            .map(|entry| entry.sequence)
-            .collect();
-        assert!(
-            tail.windows(2).all(|pair| pair[0] < pair[1]),
-            "a live entry must extend the order, got {tail:?}"
-        );
-
-        // Consumed once: a later reconciliation must not duplicate the history.
-        supervisor
-            .replace_bridge_snapshot(
-                &promoted.session_id,
-                vec![entry(
-                    "history-boundary",
-                    2,
-                    "Earlier turns are in Claude history.",
-                )],
-            )
-            .unwrap();
-        let again = supervisor.snapshot(&promoted.session_id).unwrap();
-        assert_eq!(again.timeline_window.entries.len(), 1);
-    }
-
-    /// The current managed worker reads the same persisted conversation the attached adapter was
-    /// observing. Its complete snapshot must replace, not follow, that carried adapter-specific
-    /// copy: their source IDs are intentionally unrelated, so combining them duplicates turns.
-    #[tokio::test]
-    async fn a_promoted_full_snapshot_supersedes_the_carried_attached_copy() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
-        let (sender, _) = mpsc::channel(4);
-        let attached = supervisor
-            .register(registration("nonce-attached-copy"), sender)
-            .await
-            .unwrap();
-        supervisor
-            .replace_bridge_snapshot(
-                &attached.session_id,
-                vec![
-                    prompt_entry("attached-a", 1, "Carried attached question."),
-                    entry("attached-b", 1, "Carried attached answer."),
-                ],
-            )
-            .unwrap();
-        let promoted_id = "0123456789abcdef0123456789abcdef";
-        supervisor.carry_history_into(
-            promoted_id,
-            supervisor.timeline_for_handover(&attached.session_id),
-        );
-        let mut registration = managed_registration("nonce-promoted-full", promoted_id);
-        registration.capabilities.history = "full".into();
-        let (sender, _) = mpsc::channel(4);
-        let promoted = supervisor.register(registration, sender).await.unwrap();
-
-        supervisor
-            .replace_bridge_snapshot(
-                &promoted.session_id,
-                vec![
-                    entry("managed-user", 1, "Stored managed question."),
-                    entry("managed-assistant", 1, "Stored managed answer."),
-                ],
-            )
-            .unwrap();
-
-        let snapshot = supervisor.snapshot(&promoted.session_id).unwrap();
-        let bodies: Vec<_> = snapshot
-            .timeline_window
-            .entries
-            .iter()
-            .map(|entry| format!("{:?}", entry.body))
-            .collect();
-        assert_eq!(bodies.len(), 2);
-        assert!(bodies[0].contains("Stored managed question"));
-        assert!(bodies[1].contains("Stored managed answer"));
-        assert!(bodies.iter().all(|body| !body.contains("Carried attached")));
-        assert_eq!(snapshot.timeline_window.oldest_sequence, Some(1));
-        assert_eq!(snapshot.timeline_window.newest_sequence, Some(2));
     }
 
     #[tokio::test]
@@ -11514,60 +10779,5 @@ int main(int argc,char **argv) {
             .unwrap();
         drop(oversized);
         assert!(AgentMetadataStore::load(&link).is_err());
-    }
-
-    #[test]
-    fn carried_history_is_bounded_and_discardable_on_failed_promotion() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("agent-metadata.json"));
-        let sample_entry = TimelineEntry {
-            entry_id: "entry-1".into(),
-            sequence: 1,
-            entry_revision: 1,
-            timestamp: 1,
-            state: "complete".into(),
-            kind: "user_message".into(),
-            body: TimelineBody::Text {
-                text: "hello".into(),
-            },
-            truncation: Truncation {
-                truncated: false,
-                reason_code: None,
-                original_bytes: None,
-            },
-        };
-
-        for idx in 0..(MAX_CARRIED_HISTORY_ENTRIES + 4) {
-            supervisor.carry_history_into(&format!("session-{idx}"), vec![sample_entry.clone()]);
-        }
-        {
-            let inner = supervisor.inner.lock();
-            assert_eq!(inner.carried_history.len(), MAX_CARRIED_HISTORY_ENTRIES);
-            assert_eq!(
-                inner.carried_history_order.len(),
-                MAX_CARRIED_HISTORY_ENTRIES
-            );
-            assert!(!inner.carried_history.contains_key("session-0"));
-            assert!(!inner.carried_history.contains_key("session-3"));
-            assert!(inner.carried_history.contains_key("session-4"));
-            assert!(
-                inner
-                    .carried_history
-                    .contains_key(&format!("session-{}", MAX_CARRIED_HISTORY_ENTRIES + 3))
-            );
-        }
-
-        supervisor.discard_carried_history("session-4");
-        {
-            let inner = supervisor.inner.lock();
-            assert!(!inner.carried_history.contains_key("session-4"));
-            assert!(
-                !inner
-                    .carried_history_order
-                    .iter()
-                    .any(|id| id == "session-4")
-            );
-            assert_eq!(inner.carried_history.len(), MAX_CARRIED_HISTORY_ENTRIES - 1);
-        }
     }
 }
