@@ -12,10 +12,18 @@ anyhow = "1.0.100"
 base64 = "0.22.1"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.5.53", features = ["derive"] }
-iroh = "=1.0.2"
+# tls-aws-lc-rs instead of the default tls-ring: ring has no ML-KEM, so a ring build can only
+# negotiate classical key exchange. iroh's presets pick ring whenever tls-ring is on, so the
+# default features stay off.
+iroh = { version = "=1.0.2", default-features = false, features = [
+    "fast-apple-datapath",
+    "metrics",
+    "portmapper",
+    "tls-aws-lc-rs",
+] }
 # Pinned with iroh: `RelayQuicConfig` is the one relay type iroh does not re-export, and a
 # skew between the two would be a wire-level mismatch rather than a compile error.
-iroh-relay = "=1.0.2"
+iroh-relay = { version = "=1.0.2", default-features = false, features = ["metrics", "tls-aws-lc-rs"] }
 iroh-tickets = "=1.0.0"
 nix = { version = "0.31.1", features = [
     "fs",
