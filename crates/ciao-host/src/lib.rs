@@ -43,6 +43,7 @@ pub mod identity;
 pub mod install;
 pub(crate) mod integration_status;
 pub mod ipc;
+pub mod key_exchange;
 pub(crate) mod live_activity;
 pub mod native_codex_image;
 #[cfg(test)]

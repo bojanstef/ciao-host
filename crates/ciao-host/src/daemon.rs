@@ -1715,7 +1715,11 @@ async fn handle_host_connection(connection: Connection, state: Arc<RuntimeState>
     // Open/close are logged as a pair with duration and a categorical close reason — the
     // 2026-08-04 connection-resilience audit found reconnect behaviour unobservable host-side.
     let opened_at = Instant::now();
-    tracing::info!(remote = %short_endpoint_id(remote_id), "host connection opened");
+    tracing::info!(
+        remote = %short_endpoint_id(remote_id),
+        kex = %crate::key_exchange::log_field(&connection),
+        "host connection opened"
+    );
     let flow_monitor = tokio::spawn(monitor_host_connection_flow(connection.clone(), remote_id));
     let result = handle_host_session(&connection, remote_id, state).await;
     flow_monitor.abort();
@@ -4402,6 +4406,13 @@ fn host_error_category(error: &anyhow::Error) -> &'static str {
 
 async fn handle_pairing_connection(connection: Connection, state: Arc<RuntimeState>) {
     let remote_id = connection.remote_id();
+    // The notification key's X25519 shares (ADR 005) travel inside this connection, so its key
+    // exchange is what protects them in a recording.
+    tracing::info!(
+        remote = %short_endpoint_id(remote_id),
+        kex = %crate::key_exchange::log_field(&connection),
+        "pairing connection opened"
+    );
     let result = handle_pairing_stream(&connection, remote_id, state).await;
     if result.is_err() {
         tracing::warn!(

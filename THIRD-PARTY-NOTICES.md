@@ -50,6 +50,8 @@ Only Ciao-authored integration code and protocol descriptions are included here.
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | attohttpc | 0.30.1 | MPL-2.0 |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
+| aws-lc-rs | 1.19.0 | ISC AND (Apache-2.0 OR ISC) |
+| aws-lc-sys | 0.47.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
 | backon | 1.6.0 | Apache-2.0 |
 | base16ct | 1.0.0 | Apache-2.0 OR MIT |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
@@ -77,6 +79,7 @@ Only Ciao-authored integration code and protocol descriptions are included here.
 | clap_builder | 4.6.2 | MIT OR Apache-2.0 |
 | clap_derive | 4.6.1 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
+| cmake | 0.1.58 | MIT OR Apache-2.0 |
 | cmov | 0.5.4 | Apache-2.0 OR MIT |
 | cobs | 0.3.0 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
@@ -122,6 +125,7 @@ Only Ciao-authored integration code and protocol descriptions are included here.
 | displaydoc | 0.2.6 | MIT OR Apache-2.0 |
 | dlopen2 | 0.8.2 | MIT |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 |
+| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT |
 | ed25519-dalek | 3.0.0-rc.0 | BSD-3-Clause |
 | either | 1.16.0 | MIT OR Apache-2.0 |
@@ -138,6 +142,7 @@ Only Ciao-authored integration code and protocol descriptions are included here.
 | fnv | 1.0.7 | Apache-2.0 / MIT |
 | foldhash | 0.2.0 | Zlib |
 | form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
+| fs_extra | 1.3.0 | MIT |
 | futures | 0.3.33 | MIT OR Apache-2.0 |
 | futures-buffered | 0.2.13 | MIT |
 | futures-channel | 0.3.33 | MIT OR Apache-2.0 |
@@ -209,6 +214,7 @@ Only Ciao-authored integration code and protocol descriptions are included here.
 | jni-sys | 0.3.1 | MIT OR Apache-2.0 |
 | jni-sys | 0.4.1 | MIT OR Apache-2.0 |
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 |
+| jobserver | 0.1.35 | MIT OR Apache-2.0 |
 | js-sys | 0.3.103 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 |
 | libc | 0.2.186 | MIT OR Apache-2.0 |
@@ -271,6 +277,7 @@ Only Ciao-authored integration code and protocol descriptions are included here.
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
 | pkcs8 | 0.11.0 | Apache-2.0 OR MIT |
+| pkg-config | 0.3.34 | MIT OR Apache-2.0 |
 | plist | 1.10.0 | MIT |
 | poly1305 | 0.8.0 | Apache-2.0 OR MIT |
 | poly1305 | 0.9.1 | Apache-2.0 OR MIT |

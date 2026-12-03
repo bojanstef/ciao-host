@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
+use ciao_host::key_exchange::KeyExchange;
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, presets};
-use noq::crypto::rustls::HandshakeData;
 use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 
@@ -17,11 +17,9 @@ const ALPN: &[u8] = b"ciao/test/key-exchange";
 
 /// What one side of a finished handshake agreed on.
 fn negotiated_group(connection: &Connection) -> NamedGroup {
-    let data = connection.handshake_data().expect("handshake finished");
-    let data = data
-        .downcast::<HandshakeData>()
-        .unwrap_or_else(|_| panic!("not a rustls session"));
-    data.negotiated_key_exchange_group.expect("group recorded")
+    KeyExchange::negotiated(connection)
+        .expect("a finished rustls handshake records its group")
+        .group()
 }
 
 /// The provider a ring-built peer uses: every released phone and host.

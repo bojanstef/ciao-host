@@ -22,13 +22,12 @@ iroh.workspace = true
 iroh-relay.workspace = true
 iroh-tickets.workspace = true
 nix.workspace = true
+noq.workspace = true
 parking_lot.workspace = true
 portable-pty.workspace = true
 qrcode.workspace = true
 rand.workspace = true
-# Only for `prefer-post-quantum`: without it rustls lists X25519MLKEM768 after X25519 and two
-# Ciao endpoints still settle on X25519 (tests/key_exchange.rs).
-rustls = { version = "0.23.46", default-features = false, features = ["prefer-post-quantum"] }
+rustls.workspace = true
 salsa20 = "0.10.2"
 serde.workspace = true
 serde_json.workspace = true
@@ -52,9 +51,8 @@ rustix = { version = "1", features = ["process", "event"] }
 
 [dev-dependencies]
 iroh = { workspace = true, features = ["unstable-net-report"] }
-# tests/key_exchange.rs reads the negotiated group from noq's rustls handshake data.
-noq = { version = "=1.0.1", default-features = false, features = ["rustls"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+# tests/key_exchange.rs: ring's provider stands in for released, classical-only peers.
+rustls = { workspace = true, features = ["ring", "std"] }
 
 [lints]
 workspace = true

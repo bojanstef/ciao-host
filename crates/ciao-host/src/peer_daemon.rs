@@ -334,6 +334,11 @@ async fn serve_within(connection: Connection, state: Arc<RuntimeState>, idle: Du
             }
         }
     };
+    tracing::info!(
+        remote = %super::short_endpoint_id(id),
+        kex = %crate::key_exchange::log_field(&connection),
+        "peer connection opened"
+    );
     match protocol {
         // One request per connection, as every 0.1.66 source expects.
         PeerProtocol::SingleRequest => {
