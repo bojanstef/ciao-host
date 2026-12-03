@@ -162,6 +162,12 @@ enum AgentCommand {
         #[arg(value_enum)]
         integration: AgentIntegration,
     },
+    /// Show subscription plans and quota windows for installed agents
+    Usage {
+        /// Print the usage result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List Ciao-managed agent sessions
     Sessions,
     /// Start a Ciao-managed session in a workspace directory (default: current directory)
@@ -309,11 +315,52 @@ fn drift_command(paths: &CiaoPaths, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn format_agent_usage(result: &crate::host_protocol::AgentUsageReadResult) -> String {
+    if result.providers.is_empty() {
+        return "No supported agent CLIs installed.".into();
+    }
+    let mut lines = Vec::new();
+    for provider in &result.providers {
+        let mut line = format!(
+            "{}  {}",
+            provider.provider.as_str(),
+            provider.state.as_str().replace('_', " ")
+        );
+        if let Some(plan) = &provider.plan_label {
+            line.push_str(&format!("  {plan}"));
+        }
+        lines.push(line);
+        for group in &provider.groups {
+            if let Some(title) = &group.title {
+                lines.push(format!("  {title}"));
+            }
+            for window in &group.windows {
+                lines.push(format!(
+                    "    {}  {}% used",
+                    window.label, window.used_percent
+                ));
+            }
+        }
+        if let Some(credits) = &provider.credits_label {
+            lines.push(format!("  {credits}"));
+        }
+    }
+    lines.join("\n")
+}
+
 async fn agent_command(paths: &CiaoPaths, action: AgentCommand) -> Result<()> {
     let message = match action {
         AgentCommand::Install { integration } => integration.install(paths).await?,
         AgentCommand::Uninstall { integration } => integration.uninstall(paths).await?,
         AgentCommand::Status { integration } => integration.status(paths).await?,
+        AgentCommand::Usage { json } => {
+            let result = crate::agent_usage::probe(paths).await;
+            if json {
+                serde_json::to_string_pretty(&result)?
+            } else {
+                format_agent_usage(&result)
+            }
+        }
         AgentCommand::Sessions => {
             let rows = ipc::request_agent_sessions(&paths.socket_file)
                 .await
@@ -1724,6 +1771,31 @@ fn unix_now() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_usage_formats_the_shared_result_and_accepts_the_json_flag() {
+        for (args, json) in [
+            (vec!["ciao", "agent", "usage"], false),
+            (vec!["ciao", "agent", "usage", "--json"], true),
+        ] {
+            assert!(matches!(Cli::try_parse_from(args).unwrap().command,
+                Some(Command::Agent { action: AgentCommand::Usage { json: parsed } }) if parsed == json));
+        }
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase9/agent-usage-v1.json"
+        ))
+        .unwrap();
+        let result = serde_json::from_value(fixture["response"]["result"].clone()).unwrap();
+        let human = format_agent_usage(&result);
+        for line in [
+            "claude  available  Claude Ultra",
+            "    Weekly  21% used",
+            "  2 rate-limit resets available",
+            "  Gemini Models",
+        ] {
+            assert!(human.lines().any(|l| l == line), "{line}");
+        }
+    }
 
     #[test]
     fn reset_never_carries_peer_authority_into_a_new_host_identity() {

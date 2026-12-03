@@ -286,6 +286,7 @@ struct RuntimeState {
     /// Spec 029: which agent integrations this host has, probed in the background and read by
     /// `workspace.snapshot.v3` without ever making a snapshot wait.
     integrations: crate::integration_status::IntegrationStatusCache,
+    agent_usage: Arc<crate::agent_usage::AgentUsageCache>,
 }
 
 impl RuntimeState {
@@ -871,6 +872,7 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
         host_info,
         uploads: crate::uploads::UploadStore::new(paths.state_dir.join("uploads")),
         integrations: crate::integration_status::IntegrationStatusCache::for_host(paths.clone()),
+        agent_usage: Arc::new(crate::agent_usage::AgentUsageCache::for_host(paths.clone())),
     });
 
     // Spec 017 §4.2: from here on, unrecognized vendor input is tallied durably. Before the
@@ -2306,6 +2308,17 @@ async fn hello_phase_rpc(
             let _ = send.finish();
             Ok(HelloPhaseOutcome::HelloDone)
         }
+        Ok(RpcRequest::AgentUsageRead(request)) => {
+            send_rpc_error_code(
+                send,
+                Some(request.request_id),
+                "not_ready",
+                "The Ciao host connection is not ready for this request.",
+            )
+            .await;
+            let _ = recv.stop(VarInt::from_u32(crate::host_protocol::STREAM_CANCELLED));
+            Ok(HelloPhaseOutcome::KeepWaiting)
+        }
         Ok(RpcRequest::HostInfo(request)) => {
             send_rpc_error_code(
                 send,
@@ -2472,6 +2485,44 @@ async fn ready_phase_rpc(
             let response = HostInfoResponse::new(request.request_id, state.host_info.clone());
             let _ = write_rpc(send, &response).await;
             finish_rpc_send(send).await;
+        }
+        Ok(RpcRequest::AgentUsageRead(request)) => {
+            if require_finished_request(send, recv, Some(request.request_id.clone()))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            if !state.paired_devices.lock().contains(remote_id) {
+                send_rpc_error_code(
+                    send,
+                    Some(request.request_id),
+                    "authorization_denied",
+                    "This installation is no longer authorized.",
+                )
+                .await;
+                return Ok(());
+            }
+            let result = state.agent_usage.read(request.params.refresh).await;
+            let response = crate::host_protocol::AgentUsageReadResponse {
+                v: crate::host_protocol::HOST_PROTOCOL_VERSION,
+                message_type: "response".into(),
+                request_id: request.request_id,
+                result,
+            };
+            if !state.paired_devices.lock().contains(remote_id) {
+                send_rpc_error_code(
+                    send,
+                    Some(response.request_id),
+                    "authorization_denied",
+                    "This installation is no longer authorized.",
+                )
+                .await;
+            } else {
+                let encoded = response.encode_bounded()?;
+                send.write_all(&encoded).await?;
+                finish_rpc_send(send).await;
+            }
         }
         Ok(RpcRequest::WorkspaceSnapshot(request)) => {
             if require_finished_request(send, recv, Some(request.request_id.clone()))
@@ -5998,6 +6049,7 @@ mod tests {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .join("uploads"),
             ),
+            agent_usage: Arc::new(crate::agent_usage::AgentUsageCache::empty()),
             // A fixture never runs agent CLIs: its probe answers one fixed entry, so a test can
             // tell "before the first probe" (no field) from "after it" (this entry).
             integrations: crate::integration_status::IntegrationStatusCache::with_probe(
@@ -7075,6 +7127,20 @@ mod tests {
         };
         assert_eq!(error.error.code, "not_ready");
 
+        let usage_request = encode_rpc(&serde_json::json!({
+            "v":1, "type":"request", "request_id":"AAECAwQFBgcICQoLDA0ODw",
+            "method":crate::host_protocol::METHOD_AGENT_USAGE_V1, "params":{"refresh":true}
+        }))
+        .unwrap();
+        let usage = open_rpc_stream(&connection, &usage_request).await;
+        assert_eq!(
+            serde_json::from_slice::<RpcErrorResponse>(&usage)
+                .unwrap()
+                .error
+                .code,
+            "not_ready"
+        );
+
         // 2. An unknown method → method_unknown, still without closing the connection.
         let unknown = {
             let body = br#"{"v":1,"type":"request","request_id":"AAECAwQFBgcICQoLDA0ODw","method":"shell.exec","params":{}}"#;
@@ -7112,6 +7178,13 @@ mod tests {
         ] {
             assert!(response.result.capabilities.iter().any(|c| c == capability));
         }
+
+        let usage = open_rpc_stream(&connection, &usage_request).await;
+        let usage: crate::host_protocol::AgentUsageReadResponse =
+            serde_json::from_slice(&usage).unwrap();
+        assert_eq!(usage.request_id, hello.request_id);
+        usage.result.validate().unwrap();
+        assert!(usage.result.providers.is_empty());
 
         // 4. Two concurrent snapshots: exactly one succeeds, the other is busy.
         let first = tokio::spawn({
@@ -7165,6 +7238,15 @@ mod tests {
             panic!("expected authorization error after revocation");
         };
         assert_eq!(error.error.code, "authorization_denied");
+
+        let usage = open_rpc_stream(&connection, &usage_request).await;
+        assert_eq!(
+            serde_json::from_slice::<RpcErrorResponse>(&usage)
+                .unwrap()
+                .error
+                .code,
+            "authorization_denied"
+        );
 
         connection.close(0_u32.into(), b"test complete");
         timeout(Duration::from_secs(5), server)

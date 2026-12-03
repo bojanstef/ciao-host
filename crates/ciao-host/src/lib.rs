@@ -8,6 +8,7 @@ pub(crate) mod agent_integration;
 pub mod agent_protocol;
 pub(crate) mod agent_route;
 pub(crate) mod agent_session;
+pub(crate) mod agent_usage;
 pub(crate) mod agy_adapter;
 pub(crate) mod agy_history;
 pub(crate) mod agy_hook;

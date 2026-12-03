@@ -161,6 +161,18 @@ pub const PROVIDER_STATE_NOT_INSTALLED: &str = "not_installed";
 pub const PROVIDER_STATE_UNSUPPORTED_VERSION: &str = "unsupported_version";
 pub const PROVIDER_STATE_ERROR: &str = "error";
 
+pub const METHOD_AGENT_USAGE_V1: &str = "agent.usage.v1";
+pub const MAX_USAGE_PROVIDERS: usize = 8;
+pub const MAX_USAGE_TOKEN_BYTES: usize = 32;
+pub const MAX_USAGE_ID_BYTES: usize = 64;
+pub const MAX_USAGE_LABEL_BYTES: usize = 64;
+pub const ACCOUNT_FINGERPRINT_HEX_BYTES: usize = 16;
+pub const MAX_USAGE_GROUPS: usize = 8;
+pub const MAX_USAGE_WINDOWS_PER_GROUP: usize = 8;
+pub const MAX_USAGE_WINDOW_PERCENT: u8 = 100;
+pub const MAX_USAGE_WINDOW_MINUTES: u32 = 525_600;
+pub const MIN_VALID_USAGE_UNIX_SECONDS: u64 = 86_401;
+
 /// Spec 029: the newest workspace snapshot, `v2`'s result plus `agent_integrations`. The older
 /// methods never carry that field, because the apps that ask them decode results strictly.
 pub const METHOD_WORKSPACE_SNAPSHOT_V4: &str = "workspace.snapshot.v4";
@@ -1605,8 +1617,233 @@ pub mod orca_protocol {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUsageReadRequest {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub method: String,
+    pub params: AgentUsageReadParams,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUsageReadParams {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUsageReadResponse {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub result: AgentUsageReadResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUsageReadResult {
+    pub v: u8,
+    pub fetched_at_unix_seconds: u64,
+    pub providers: Vec<AgentProviderUsage>,
+}
+
+// Each known spelling has one owner. New vocabulary survives a decode/encode round trip.
+macro_rules! usage_token {
+    ($name:ident { $($variant:ident => $token:literal),+ }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub enum $name {
+            $($variant,)+
+            Other(String),
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $token,)+
+                    Self::Other(token) => token,
+                }
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = HostProtocolError;
+
+            fn try_from(token: String) -> Result<Self, Self::Error> {
+                if !valid_usage_token(&token) {
+                    return Err(HostProtocolError::InvalidControlValue);
+                }
+                Ok(match token.as_str() {
+                    $($token => Self::$variant,)+
+                    _ => Self::Other(token),
+                })
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.as_str().to_owned()
+            }
+        }
+    };
+}
+
+usage_token!(UsageProvider { Claude => "claude", Codex => "codex", Agy => "agy" });
+usage_token!(UsageState {
+    Available => "available", PlanOnly => "plan_only", ApiKey => "api_key",
+    Unauthenticated => "unauthenticated", UnsupportedVersion => "unsupported_version",
+    Unavailable => "unavailable"
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProviderUsage {
+    pub provider: UsageProvider,
+    pub state: UsageState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits_label: Option<String>,
+    pub groups: Vec<UsageQuotaGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageQuotaGroup {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub windows: Vec<UsageWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageWindow {
+    pub id: String,
+    pub label: String,
+    pub used_percent: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at_unix_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u32>,
+}
+
+fn valid_usage_token(token: &str) -> bool {
+    (1..=MAX_USAGE_TOKEN_BYTES).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+pub(crate) fn valid_usage_id(id: &str) -> bool {
+    id.len() <= MAX_USAGE_ID_BYTES
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn valid_usage_label(label: &str) -> bool {
+    label.len() <= MAX_USAGE_LABEL_BYTES
+        && !label.trim().is_empty()
+        && !label.bytes().any(|b| b.is_ascii_control())
+}
+
+impl AgentUsageReadResponse {
+    /// The per-field bounds allow heavily escaped labels across many groups to fill a frame.
+    /// Retain every provider and at least one window for each available provider.
+    pub(crate) fn encode_bounded(mut self) -> Result<Vec<u8>, HostProtocolError> {
+        self.result.validate()?;
+        loop {
+            match encode_rpc(&self) {
+                Err(HostProtocolError::FrameTooLarge) => {}
+                encoded => return encoded,
+            }
+            let providers = &mut self.result.providers;
+            if let Some(group) = providers
+                .iter_mut()
+                .flat_map(|p| &mut p.groups)
+                .filter(|g| g.windows.len() > 1)
+                .max_by_key(|g| g.windows.len())
+            {
+                group.windows.pop();
+            } else if let Some(provider) = providers
+                .iter_mut()
+                .filter(|p| p.groups.len() > 1)
+                .max_by_key(|p| p.groups.len())
+            {
+                provider.groups.pop();
+            } else {
+                return Err(HostProtocolError::FrameTooLarge);
+            }
+        }
+    }
+}
+
+impl AgentUsageReadResult {
+    pub fn validate(&self) -> Result<(), HostProtocolError> {
+        if self.v != HOST_PROTOCOL_VERSION {
+            return Err(HostProtocolError::UnsupportedVersion);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if self.fetched_at_unix_seconds < MIN_VALID_USAGE_UNIX_SECONDS
+            || self.providers.len() > MAX_USAGE_PROVIDERS
+            || !self
+                .providers
+                .iter()
+                .all(|p| seen.insert(p.provider.as_str()) && p.valid())
+        {
+            return Err(HostProtocolError::InvalidControlValue);
+        }
+        Ok(())
+    }
+}
+
+impl AgentProviderUsage {
+    fn valid(&self) -> bool {
+        valid_usage_token(self.provider.as_str())
+            && valid_usage_token(self.state.as_str())
+            && self.plan_label.as_deref().is_none_or(valid_usage_label)
+            && self.credits_label.as_deref().is_none_or(valid_usage_label)
+            && self.account_fingerprint.as_ref().is_none_or(|s| {
+                s.len() == ACCOUNT_FINGERPRINT_HEX_BYTES
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })
+            && self.groups.len() <= MAX_USAGE_GROUPS
+            && (self.state.as_str() != UsageState::Available.as_str() || !self.groups.is_empty())
+            && self.groups.iter().all(|g| {
+                valid_usage_id(&g.id)
+                    && g.title.as_deref().is_none_or(valid_usage_label)
+                    && (1..=MAX_USAGE_WINDOWS_PER_GROUP).contains(&g.windows.len())
+                    && g.windows.iter().all(UsageWindow::valid)
+            })
+    }
+}
+
+impl UsageWindow {
+    fn valid(&self) -> bool {
+        valid_usage_id(&self.id)
+            && valid_usage_label(&self.label)
+            && self.used_percent <= MAX_USAGE_WINDOW_PERCENT
+            && self
+                .resets_at_unix_seconds
+                .is_none_or(|s| s >= MIN_VALID_USAGE_UNIX_SECONDS)
+            && self
+                .window_minutes
+                .is_none_or(|m| (1..=MAX_USAGE_WINDOW_MINUTES).contains(&m))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcRequest {
+    AgentUsageRead(AgentUsageReadRequest),
     Hello(HostHelloRequest),
     HostInfo(HostInfoRequest),
     WorkspaceSnapshot(WorkspaceSnapshotRequest),
@@ -2326,6 +2563,18 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
                 serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
             request.validate()?;
             Ok(RpcRequest::HostInfo(request))
+        }
+        METHOD_AGENT_USAGE_V1 => {
+            let request: AgentUsageReadRequest =
+                serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
+            if request.v != HOST_PROTOCOL_VERSION {
+                return Err(HostProtocolError::UnsupportedVersion);
+            }
+            if request.message_type != "request" {
+                return Err(HostProtocolError::UnexpectedOrder);
+            }
+            validate_request_id(&request.request_id)?;
+            Ok(RpcRequest::AgentUsageRead(request))
         }
         "workspace.snapshot"
         | "workspace.snapshot.v2"
@@ -3191,6 +3440,148 @@ mod tests {
             dimensions: dimensions(),
             term: "xterm-256color".into(),
         }
+    }
+
+    #[test]
+    fn agent_usage_shared_wire_contract() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase9/agent-usage-v1.json"
+        ))
+        .unwrap();
+        for (key, refresh) in [
+            ("request", false),
+            ("refresh_request", true),
+            ("minimal_request", false),
+        ] {
+            let RpcRequest::AgentUsageRead(req) =
+                decode_rpc_request(&serde_json::to_vec(&fixture[key]).unwrap()).unwrap()
+            else {
+                panic!("unexpected request in {key}");
+            };
+            assert_eq!(req.params.refresh, refresh);
+        }
+        let error: RpcErrorResponse =
+            serde_json::from_value(fixture["unsupported_response"].clone()).unwrap();
+        error.validate().unwrap();
+        assert_eq!(error.error.code, "method_unknown");
+        for key in [
+            "response",
+            "states_response",
+            "future_response",
+            "empty_response",
+        ] {
+            let response: AgentUsageReadResponse =
+                serde_json::from_value(fixture[key].clone()).unwrap();
+            response.result.validate().unwrap();
+            assert_eq!(serde_json::to_value(response).unwrap(), fixture[key]);
+        }
+        for case in fixture["refused_responses"].as_array().unwrap() {
+            if let Ok(response) =
+                serde_json::from_value::<AgentUsageReadResponse>(case["response"].clone())
+            {
+                assert!(response.result.validate().is_err(), "{}", case["why"]);
+            }
+        }
+        let mut invalid = fixture["minimal_request"].clone();
+        invalid["params"]["unknown"] = serde_json::json!(true);
+        assert!(decode_rpc_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
+
+    #[test]
+    fn usage_bounds_apply_to_future_providers_and_utf8_labels() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase9/agent-usage-v1.json"
+        ))
+        .unwrap();
+        let mut result: AgentUsageReadResult =
+            serde_json::from_value(fixture["future_response"]["result"].clone()).unwrap();
+        let mut provider = result.providers.pop().unwrap();
+        let group = &mut provider.groups[0];
+        group.id = "a".repeat(MAX_USAGE_ID_BYTES);
+        let window = &mut group.windows[0];
+        window.label = "é".repeat(MAX_USAGE_LABEL_BYTES / 2);
+        window.used_percent = MAX_USAGE_WINDOW_PERCENT;
+        window.window_minutes = Some(MAX_USAGE_WINDOW_MINUTES);
+        window.resets_at_unix_seconds = Some(MIN_VALID_USAGE_UNIX_SECONDS);
+        result.providers = vec![provider];
+        result.fetched_at_unix_seconds = MIN_VALID_USAGE_UNIX_SECONDS;
+        result.validate().unwrap();
+
+        let valid = serde_json::to_value(result).unwrap();
+        for (path, invalid) in [
+            ("/v", serde_json::json!(2)),
+            (
+                "/fetched_at_unix_seconds",
+                serde_json::json!(MIN_VALID_USAGE_UNIX_SECONDS - 1),
+            ),
+            (
+                "/providers/0/provider",
+                serde_json::json!("a".repeat(MAX_USAGE_TOKEN_BYTES + 1)),
+            ),
+            ("/providers/0/state", serde_json::json!("future-state")),
+            ("/providers/0/groups/0/id", serde_json::json!("._-")),
+            (
+                "/providers/0/groups/0/id",
+                serde_json::json!("a".repeat(MAX_USAGE_ID_BYTES + 1)),
+            ),
+            ("/providers/0/groups/0/windows", serde_json::json!([])),
+            (
+                "/providers/0/groups/0/windows/0/label",
+                serde_json::json!(" ".repeat(3)),
+            ),
+            (
+                "/providers/0/groups/0/windows/0/label",
+                serde_json::json!("a\u{7f}b"),
+            ),
+            (
+                "/providers/0/groups/0/windows/0/label",
+                serde_json::json!("é".repeat(MAX_USAGE_LABEL_BYTES / 2 + 1)),
+            ),
+            (
+                "/providers/0/groups/0/windows/0/window_minutes",
+                serde_json::json!(0),
+            ),
+            (
+                "/providers/0/groups/0/windows/0/window_minutes",
+                serde_json::json!(MAX_USAGE_WINDOW_MINUTES + 1),
+            ),
+        ] {
+            let mut changed = valid.clone();
+            *changed.pointer_mut(path).unwrap() = invalid;
+            assert!(
+                !serde_json::from_value::<AgentUsageReadResult>(changed)
+                    .is_ok_and(|value| value.validate().is_ok()),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_usage_encodes_large_valid_answers_within_the_rpc_frame() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase9/agent-usage-v1.json"
+        ))
+        .unwrap();
+        let mut response: AgentUsageReadResponse =
+            serde_json::from_value(fixture["response"].clone()).unwrap();
+        let provider = &mut response.result.providers[2];
+        let mut group = provider.groups[0].clone();
+        let mut window = group.windows[0].clone();
+        window.label = "\"".repeat(MAX_USAGE_LABEL_BYTES);
+        window.id = "a".repeat(MAX_USAGE_ID_BYTES);
+        group.windows = vec![window; MAX_USAGE_WINDOWS_PER_GROUP];
+        provider.groups = vec![group; MAX_USAGE_GROUPS];
+        response.result.validate().unwrap();
+        assert!(matches!(
+            encode_rpc(&response),
+            Err(HostProtocolError::FrameTooLarge)
+        ));
+        let bytes = response.encode_bounded().unwrap();
+        let decoded: AgentUsageReadResponse = serde_json::from_slice(&bytes[4..]).unwrap();
+        assert!(bytes.len() <= MAX_RPC_BODY + 4);
+        assert_eq!(decoded.result.providers.len(), 3);
+        assert_eq!(decoded.result.providers[2].groups.len(), MAX_USAGE_GROUPS);
+        decoded.result.validate().unwrap();
     }
 
     #[test]

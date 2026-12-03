@@ -944,7 +944,7 @@ fn entry_bytes(entry: &NormalizedTimelineEntry) -> usize {
 
 /// Whole seconds of an RFC 3339 instant — `2023-11-14T22:13:20.000Z`, the shape Claude writes —
 /// or `None`, in which case the caller falls back exactly as the worker's `Date.parse` miss does.
-fn rfc3339_seconds(value: &str) -> Option<u64> {
+pub(crate) fn rfc3339_seconds(value: &str) -> Option<u64> {
     let bytes = value.as_bytes();
     let digits = |range: std::ops::Range<usize>| -> Option<i64> {
         let slice = bytes.get(range)?;
@@ -964,12 +964,14 @@ fn rfc3339_seconds(value: &str) -> Option<u64> {
     }
     let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
     let (hour, minute, second) = (digits(11..13)?, digits(14..16)?, digits(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let days_in_month = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     let mut rest = 19;
@@ -989,6 +991,9 @@ fn rfc3339_seconds(value: &str) -> Option<u64> {
         [sign @ (b'+' | b'-'), ..] if bytes.len() == rest + 6 && bytes[rest + 3] == b':' => {
             let hours = digits(rest + 1..rest + 3)?;
             let minutes = digits(rest + 4..rest + 6)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
             let magnitude = hours * 3600 + minutes * 60;
             if *sign == b'+' { magnitude } else { -magnitude }
         }

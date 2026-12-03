@@ -483,9 +483,13 @@ fn claude_version_state(version: &str) -> VendorVersionState {
     classify_vendor_version(version, PINNED_CLAUDE_VERSION)
 }
 
+pub(crate) fn claude_version_supported(version: &str) -> bool {
+    claude_version_state(version).admitted()
+}
+
 fn require_pinned_claude_version(paths: &CiaoPaths) -> Result<()> {
     match installed_claude_version(paths)? {
-        Some(version) if claude_version_state(&version).admitted() => Ok(()),
+        Some(version) if claude_version_supported(&version) => Ok(()),
         Some(version) => bail!(
             "Claude Code {version} is installed, but this Ciao build supports {PINNED_CLAUDE_VERSION} and later releases of the same major version"
         ),
@@ -515,7 +519,7 @@ pub(crate) fn installed_claude_version(paths: &CiaoPaths) -> Result<Option<Strin
 ///
 /// Resolves via filesystem metadata without spawning a probe subprocess so detection never
 /// doubles or quadruples `claude --version` launches.
-fn claude_binary(paths: &CiaoPaths) -> Option<PathBuf> {
+pub(crate) fn claude_binary(paths: &CiaoPaths) -> Option<PathBuf> {
     resolve_claude_binary(paths, env::var_os("PATH").as_deref())
 }
 

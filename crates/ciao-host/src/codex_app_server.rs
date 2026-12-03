@@ -1,7 +1,7 @@
 //! Clients for the Codex app-server protocol.
 //!
 //! Two shapes, deliberately distinct. The **one-shot** (Spec 012 §6, §8) spawns `codex
-//! app-server`, asks exactly one question, and kills it — nothing held open, no vendor session,
+//! app-server`, reads one or more related results, and kills it — nothing held open, no vendor session,
 //! no thread loaded. The **standing connection** (Spec 013 §6) exists for exactly one case: an
 //! adopted thread, where the daemon *is* the vendor client and holds the thread for as long as
 //! the phone holds the conversation. It dispatches responses, notifications, and
@@ -24,10 +24,10 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take},
     process::{Child, Command},
     sync::{mpsc, oneshot},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 /// Whole-exchange budget. Spawning the binary and completing `initialize` dominates it; the
@@ -58,23 +58,45 @@ pub(crate) async fn request_with_codex_home(
     params: Value,
     codex_home: Option<&Path>,
 ) -> Result<Value> {
-    timeout(
-        APP_SERVER_TIMEOUT,
-        exchange(binary, method, params, codex_home),
-    )
+    timeout(APP_SERVER_TIMEOUT, async {
+        OneShot::start(Command::new(binary), codex_home, u64::MAX)
+            .await?
+            .request(2, method, params)
+            .await
+    })
     .await
     .map_err(|_| anyhow!("the Codex app-server did not answer in time"))?
+}
+
+/// A refused quota read must preserve the first reply, which identifies signed-out and
+/// API-key accounts. Both reads share the handshake, process and whole-exchange deadline.
+pub(crate) async fn request_pair(
+    command: Command,
+    first: (&str, Value),
+    second: (&str, Value),
+    provider_deadline: Instant,
+) -> Result<(Result<Value>, Result<Value>)> {
+    let deadline = provider_deadline.min(Instant::now() + APP_SERVER_TIMEOUT);
+    let mut client = timeout_at(
+        deadline,
+        OneShot::start(command, None, MAX_RESPONSE_BYTES as u64),
+    )
+    .await??;
+    let first = timeout_at(deadline, client.request(2, first.0, first.1)).await?;
+    let second = timeout_at(deadline, client.request(3, second.0, second.1))
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("the Codex app-server did not answer in time")));
+    Ok((first, second))
 }
 
 pub(crate) const CONFIGURATION_SOURCE: crate::agent_adapter::ConfigurationSource =
     crate::agent_adapter::ConfigurationSource::Destination;
 
 fn spawn_with_codex_home(
-    binary: &Path,
+    mut command: Command,
     codex_home: Option<&Path>,
     workspace: Option<&Path>,
 ) -> Result<Child> {
-    let mut command = Command::new(binary);
     CONFIGURATION_SOURCE.configure_launch(&mut command, workspace)?;
     command
         .arg("app-server")
@@ -93,54 +115,57 @@ fn spawn_with_codex_home(
     command.spawn().context("start the Codex app-server")
 }
 
-async fn exchange(
-    binary: &Path,
-    method: &str,
-    params: Value,
-    codex_home: Option<&Path>,
-) -> Result<Value> {
-    let mut child = spawn_with_codex_home(binary, codex_home, None)?;
-    let result = drive(&mut child, method, params).await;
-    let _ = child.start_kill();
-    result
+struct OneShot {
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<Take<tokio::process::ChildStdout>>,
+    // Close the pipes first, then kill the direct child on drop.
+    _child: Child,
 }
 
-async fn drive(child: &mut Child, method: &str, params: Value) -> Result<Value> {
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("the Codex app-server has no input"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("the Codex app-server has no output"))?;
-    let mut reader = BufReader::new(stdout);
+impl OneShot {
+    async fn start(command: Command, codex_home: Option<&Path>, output_limit: u64) -> Result<Self> {
+        let mut child = spawn_with_codex_home(command, codex_home, None)?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("the Codex app-server has no input"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("the Codex app-server has no output"))?;
+        let mut reader = BufReader::new(stdout.take(output_limit));
 
-    write_message(
-        &mut stdin,
-        &json!({
+        let initialize = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
                 "clientInfo": {"name": "ciao", "title": "Ciao", "version": env!("CARGO_PKG_VERSION")}
             }
-        }),
-    )
-    .await?;
-    read_result(&mut reader, 1).await?;
-    write_message(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
-    )
-    .await?;
+        });
+        write_message(&mut stdin, &initialize).await?;
+        read_result(&mut reader, 1).await?;
+        write_message(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        )
+        .await?;
 
-    write_message(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
-    )
-    .await?;
-    read_result(&mut reader, 2).await
+        Ok(Self {
+            stdin,
+            reader,
+            _child: child,
+        })
+    }
+
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+        write_message(
+            &mut self.stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+        .await?;
+        read_result(&mut self.reader, id).await
+    }
 }
 
 async fn write_message(stdin: &mut tokio::process::ChildStdin, message: &Value) -> Result<()> {
@@ -155,10 +180,7 @@ async fn write_message(stdin: &mut tokio::process::ChildStdin, message: &Value) 
 
 /// Reads until the response with `id` arrives, skipping the server-initiated notifications and
 /// requests that share the stream. An error response is an error here, not an empty result.
-async fn read_result(
-    reader: &mut BufReader<tokio::process::ChildStdout>,
-    id: u64,
-) -> Result<Value> {
+async fn read_result(reader: &mut (impl AsyncBufRead + Unpin), id: u64) -> Result<Value> {
     for _ in 0..MAX_SKIPPED_MESSAGES {
         let line = read_bounded_line(reader).await?;
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
@@ -187,7 +209,7 @@ async fn read_result(
 /// One newline-delimited message, refusing rather than allocating past the bound. `read_line`
 /// would grow without limit, and an unbounded vendor response must not become an unbounded
 /// allocation in the daemon.
-async fn read_bounded_line(reader: &mut BufReader<tokio::process::ChildStdout>) -> Result<Vec<u8>> {
+async fn read_bounded_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
         let available = reader
@@ -275,7 +297,7 @@ impl AppServerConnection {
         binary: &Path,
         workspace: Option<&Path>,
     ) -> Result<(Self, mpsc::Receiver<AppServerEvent>)> {
-        let mut child = spawn_with_codex_home(binary, None, workspace)?;
+        let mut child = spawn_with_codex_home(Command::new(binary), None, workspace)?;
         let stdin = child
             .stdin
             .take()
