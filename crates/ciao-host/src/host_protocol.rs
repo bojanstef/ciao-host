@@ -37,13 +37,14 @@ pub const MAX_ERROR_PAYLOAD: usize = 1024;
 pub const MAX_DATA_PAYLOAD: usize = 16 * 1024;
 
 pub const MAX_TERMINAL_STREAMS: u16 = 1;
-pub const MAX_INCOMING_BIDI_STREAMS: u16 = 8;
+pub const MAX_INCOMING_BIDI_STREAMS: u16 = 32;
 /// Concurrent forward streams, held well under `MAX_INCOMING_BIDI_STREAMS` on purpose. A
-/// browser opens up to six parallel connections per origin and QUIC makes an over-quota
-/// `open_bi` *wait* rather than fail, so an uncapped forward would starve the terminal's own
-/// stream and read as the terminal freezing. The app holds the same cap on its side, which is
-/// the one that actually queues the browser; this is the fence behind it.
-pub const MAX_FORWARD_STREAMS: usize = 3;
+/// browser opens up to six parallel connections per origin (plus WebSocket/SSE upgrades and
+/// optional companion API ports) and QUIC makes an over-quota `open_bi` *wait* rather than fail,
+/// so an uncapped forward would starve the terminal's own stream and read as the terminal
+/// freezing. Reserving twenty bidirectional streams for non-forward traffic keeps terminal, RPC,
+/// and agent streams clear even under parallel page loads.
+pub const MAX_FORWARD_STREAMS: usize = 12;
 pub const MAX_INCOMING_UNI_STREAMS: u16 = 0;
 pub const MAX_NORMAL_CONNECTIONS: usize = 16;
 pub const MAX_NORMAL_CONNECTIONS_PER_ENDPOINT: usize = 2;

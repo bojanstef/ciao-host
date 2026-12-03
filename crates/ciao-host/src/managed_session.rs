@@ -251,6 +251,20 @@ impl ManagedLauncher {
         }
     }
 
+    async fn foreign_owned_subset(&self, vendor_session_ids: &[String]) -> HashSet<String> {
+        match self {
+            Self::Worker(_) => {
+                crate::managed_worker::foreign_owner_evidence_set(vendor_session_ids).await
+            }
+            #[cfg(test)]
+            Self::Fake(fake) => vendor_session_ids
+                .iter()
+                .filter(|id| fake.foreign_owner_evidence(id, None))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Recheck the transcript and destination before relinquishing the current terminal.
     async fn terminal_only(&self, vendor_session_id: &str) -> bool {
         match self {
@@ -467,13 +481,14 @@ impl ManagedSessionDirectory {
                 Some((record.session_id.clone(), record.vendor_session_id.clone()?))
             })
             .collect();
-        let mut found = Vec::new();
-        for (session_id, vendor) in live {
-            if self.launcher.foreign_owner_evidence(&vendor, None).await {
-                found.push(session_id);
-            }
+        if live.is_empty() {
+            return Vec::new();
         }
-        found
+        let vendors: Vec<String> = live.iter().map(|(_, vendor)| vendor.clone()).collect();
+        let contended = self.launcher.foreign_owned_subset(&vendors).await;
+        live.into_iter()
+            .filter_map(|(session_id, vendor)| contended.contains(&vendor).then_some(session_id))
+            .collect()
     }
 
     /// Drops a stored record so it stops appearing in the directory.

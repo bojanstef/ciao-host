@@ -42,6 +42,40 @@ const MAX_KERNEL_ARGUMENT_BYTES: usize = 256 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 #[cfg(any(target_os = "macos", test))]
 const MAX_ARGUMENTS: usize = 256;
+#[cfg(target_os = "macos")]
+const MAX_SAME_USER_PIDS: usize = 8192;
+
+/// Lists positive PIDs owned by the effective user via `proc_listpids(PROC_UID_ONLY)` without
+/// spawning `ps`. Returns `None` on kernel error or buffer saturation so callers can fall back to
+/// bounded `ps` rather than miss a matching process on an overloaded table.
+#[cfg(target_os = "macos")]
+pub fn same_user_process_ids() -> Option<Vec<u32>> {
+    use nix::libc;
+    // XNU `<sys/proc_info.h>`: `#define PROC_UID_ONLY 4`
+    const PROC_UID_ONLY: u32 = 4;
+
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let mut pids = vec![0 as libc::pid_t; MAX_SAME_USER_PIDS];
+    let byte_capacity =
+        libc::c_int::try_from(pids.len().checked_mul(std::mem::size_of::<libc::pid_t>())?).ok()?;
+    // SAFETY: `pids` is a contiguous initialized buffer of `byte_capacity` bytes; `proc_listpids`
+    // writes at most `byte_capacity` bytes of `pid_t` entries and retains no pointer.
+    let bytes_written =
+        unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), byte_capacity) };
+    if bytes_written <= 0 || bytes_written >= byte_capacity {
+        return None;
+    }
+    let count = usize::try_from(bytes_written).ok()? / std::mem::size_of::<libc::pid_t>();
+    let mut out: Vec<u32> = pids[..count]
+        .iter()
+        .copied()
+        .filter(|&pid| pid > 0)
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
 
 /// Returns original argv only. The bounded kernel buffer also contains environment data; parsing
 /// stops at argc and never returns, logs, or includes that remainder in an error.
@@ -413,5 +447,13 @@ mod tests {
         let _ = child.wait();
         assert_eq!(child_sid, pid);
         assert_ne!(child_sid, parent_sid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn same_user_process_ids_includes_current_process() {
+        let pids = same_user_process_ids().expect("effective user process list should succeed");
+        assert!(pids.contains(&std::process::id()));
+        assert!(!pids.contains(&0));
     }
 }

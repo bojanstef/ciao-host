@@ -168,6 +168,51 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
     rx
 }
 
+/// Outcome of a bounded OS process query (`ps`), separating an authoritative answer from a
+/// helper timeout, truncated output, or missing binary under load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProcessAnswer<T> {
+    Answered(T),
+    Unanswered,
+}
+
+/// One bounded `ps -o <field>= -p <pid>` read, trimmed, separating a real answer (including the
+/// process no longer existing) from a timed-out or truncated `ps` invocation.
+async fn ps_field_answer(
+    pid: u32,
+    extra: &[&str],
+    field: &str,
+    strict: bool,
+) -> ProcessAnswer<Option<String>> {
+    let Some(binary) = ps_binary() else {
+        return ProcessAnswer::Unanswered;
+    };
+    let pid_arg = pid.to_string();
+    let mut args: Vec<&str> = Vec::with_capacity(extra.len() + 4);
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["-o", field, "-p", &pid_arg]);
+    let Ok(output) = run_bounded(binary, &args).await else {
+        return ProcessAnswer::Unanswered;
+    };
+    if output.stdout_truncated {
+        return ProcessAnswer::Unanswered;
+    }
+    if !output.status_success {
+        return if !exists(pid) {
+            ProcessAnswer::Answered(None)
+        } else {
+            ProcessAnswer::Unanswered
+        };
+    }
+    if strict && (!output.stderr.is_empty() || output.stdout.is_empty()) {
+        return ProcessAnswer::Answered(None);
+    }
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return ProcessAnswer::Unanswered;
+    };
+    ProcessAnswer::Answered(Some(text.trim().to_owned()))
+}
+
 /// One bounded `ps -o <field>= -p <pid>` read, trimmed, or `None` if it cannot be read.
 ///
 /// `extra` carries the flags a field needs before `-o` — `-ww` for an unwrapped command line —
@@ -177,19 +222,10 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
 /// Fields whose value identifies the process (its argv, its start time) take it; fields where a
 /// blank answer is a legitimate one — a process with no controlling terminal — do not.
 async fn ps_field(pid: u32, extra: &[&str], field: &str, strict: bool) -> Option<String> {
-    let binary = ps_binary()?;
-    let pid = pid.to_string();
-    let mut args: Vec<&str> = Vec::with_capacity(extra.len() + 4);
-    args.extend_from_slice(extra);
-    args.extend_from_slice(&["-o", field, "-p", &pid]);
-    let output = run_bounded(binary, &args).await.ok()?;
-    if !output.status_success
-        || output.stdout_truncated
-        || (strict && (!output.stderr.is_empty() || output.stdout.is_empty()))
-    {
-        return None;
+    match ps_field_answer(pid, extra, field, strict).await {
+        ProcessAnswer::Answered(value) => value,
+        ProcessAnswer::Unanswered => None,
     }
-    Some(std::str::from_utf8(&output.stdout).ok()?.trim().to_owned())
 }
 
 /// This account's processes whose executable file is named `name` — the running copies of one
@@ -382,15 +418,30 @@ pub(crate) async fn cwd(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Controlling terminal query preserving `Unanswered` when `ps` times out or cannot run.
+pub(crate) async fn tty_answer(pid: u32) -> ProcessAnswer<Option<String>> {
+    match ps_field_answer(pid, &[], "tty=", false).await {
+        ProcessAnswer::Unanswered => ProcessAnswer::Unanswered,
+        ProcessAnswer::Answered(None) => ProcessAnswer::Answered(None),
+        ProcessAnswer::Answered(Some(token)) => {
+            if token.is_empty() || token == "?" || token == "??" {
+                ProcessAnswer::Answered(None)
+            } else if token.starts_with("/dev/") {
+                ProcessAnswer::Answered(Some(token))
+            } else {
+                ProcessAnswer::Answered(Some(format!("/dev/{token}")))
+            }
+        }
+    }
+}
+
 /// The controlling terminal of a process, as `ps` names it and with the `/dev/` prefix it
 /// omits. Callers validate the shape; this only reports what was read.
 pub(crate) async fn tty(pid: u32) -> Option<String> {
-    let token = ps_field(pid, &[], "tty=", false).await?;
-    Some(if token.starts_with("/dev/") {
-        token
-    } else {
-        format!("/dev/{token}")
-    })
+    match tty_answer(pid).await {
+        ProcessAnswer::Answered(value) => value,
+        ProcessAnswer::Unanswered => None,
+    }
 }
 
 /// The full command line of a process, bounded, or `None` if it cannot be read.
@@ -430,6 +481,28 @@ pub(crate) async fn arguments(pid: u32) -> Option<Vec<String>> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     None
+}
+
+/// Returns `(pid, argv)` for same-user processes without spawning `ps` where supported (macOS
+/// `proc_listpids` + `KERN_PROCARGS2`), or `None` when callers should fall back to bounded `ps`.
+#[cfg(target_os = "macos")]
+pub(crate) async fn same_user_arguments(deadline: Duration) -> Option<Vec<(u32, Vec<String>)>> {
+    tokio::time::timeout(
+        deadline,
+        tokio::task::spawn_blocking(|| {
+            let pids = ciao_native_process::same_user_process_ids()?;
+            let mut entries = Vec::with_capacity(pids.len());
+            for pid in pids {
+                if let Some(args) = ciao_native_process::native_arguments(pid) {
+                    entries.push((pid, args));
+                }
+            }
+            Some(entries)
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -648,24 +721,48 @@ impl Drop for ExecutableFixture {
     }
 }
 
-pub(crate) async fn parent(pid: u32) -> Option<u32> {
-    ps_field(pid, &[], "ppid=", false).await?.parse().ok()
+pub(crate) async fn parent_answer(pid: u32) -> ProcessAnswer<Option<u32>> {
+    match ps_field_answer(pid, &[], "ppid=", false).await {
+        ProcessAnswer::Unanswered => ProcessAnswer::Unanswered,
+        ProcessAnswer::Answered(None) => ProcessAnswer::Answered(None),
+        ProcessAnswer::Answered(Some(text)) if text.is_empty() => ProcessAnswer::Answered(None),
+        ProcessAnswer::Answered(Some(text)) => match text.parse::<u32>() {
+            Ok(parent) => ProcessAnswer::Answered(Some(parent)),
+            Err(_) => ProcessAnswer::Unanswered,
+        },
+    }
 }
 
-pub(crate) async fn descends_from(mut pid: u32, ancestor: u32) -> bool {
+pub(crate) async fn parent(pid: u32) -> Option<u32> {
+    match parent_answer(pid).await {
+        ProcessAnswer::Answered(parent) => parent,
+        ProcessAnswer::Unanswered => None,
+    }
+}
+
+pub(crate) async fn descends_from_answer(mut pid: u32, ancestor: u32) -> ProcessAnswer<bool> {
     for _ in 0..MAX_PROCESS_ANCESTRY {
         if pid == ancestor {
-            return true;
+            return ProcessAnswer::Answered(true);
         }
-        let Some(parent) = parent(pid).await else {
-            return false;
+        let parent = match parent_answer(pid).await {
+            ProcessAnswer::Unanswered => return ProcessAnswer::Unanswered,
+            ProcessAnswer::Answered(Some(parent)) => parent,
+            ProcessAnswer::Answered(None) => return ProcessAnswer::Answered(false),
         };
         if parent == 0 || parent == pid {
-            return false;
+            return ProcessAnswer::Answered(false);
         }
         pid = parent;
     }
-    false
+    ProcessAnswer::Answered(false)
+}
+
+pub(crate) async fn descends_from(pid: u32, ancestor: u32) -> bool {
+    matches!(
+        descends_from_answer(pid, ancestor).await,
+        ProcessAnswer::Answered(true)
+    )
 }
 
 pub(crate) fn exists(pid: u32) -> bool {

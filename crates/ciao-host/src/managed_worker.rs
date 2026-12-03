@@ -508,8 +508,66 @@ pub(crate) async fn foreign_owner_evidence(vendor_session_id: &str, ignoring: Op
     if vendor_session_id.is_empty() {
         return false;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(found) =
+        native_foreign_owner_subset(&[vendor_session_id.to_owned()], ignoring).await
+    {
+        return found.contains(vendor_session_id);
+    }
+    ps_foreign_owner_subset(&[vendor_session_id.to_owned()], ignoring)
+        .await
+        .contains(vendor_session_id)
+}
+
+/// Checks every live managed vendor session in a single process-table pass (zero subprocesses on
+/// macOS via `ciao_native_process`, at most one `ps` invocation elsewhere).
+pub(crate) async fn foreign_owner_evidence_set(
+    vendor_session_ids: &[String],
+) -> std::collections::HashSet<String> {
+    let targets: Vec<String> = vendor_session_ids
+        .iter()
+        .filter(|id| !id.is_empty())
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(found) = native_foreign_owner_subset(&targets, None).await {
+        return found;
+    }
+    ps_foreign_owner_subset(&targets, None).await
+}
+
+#[cfg(target_os = "macos")]
+async fn native_foreign_owner_subset(
+    targets: &[String],
+    ignoring: Option<u32>,
+) -> Option<std::collections::HashSet<String>> {
+    let processes = crate::process::same_user_arguments(FOREIGN_OWNER_PS_TIMEOUT).await?;
+    let mut matched = std::collections::HashSet::new();
+    for (pid, args) in processes {
+        if Some(pid) == ignoring {
+            continue;
+        }
+        for target in targets {
+            if !matched.contains(target) && arguments_match_foreign_owner(&args, target) {
+                matched.insert(target.clone());
+            }
+        }
+        if matched.len() == targets.len() {
+            break;
+        }
+    }
+    Some(matched)
+}
+
+async fn ps_foreign_owner_subset(
+    targets: &[String],
+    ignoring: Option<u32>,
+) -> std::collections::HashSet<String> {
     let Some(ps) = crate::process::ps_binary() else {
-        return false;
+        return std::collections::HashSet::new();
     };
     let args = [
         std::ffi::OsStr::new("-axww"),
@@ -524,13 +582,27 @@ pub(crate) async fn foreign_owner_evidence(vendor_session_id: &str, ignoring: Op
     )
     .await
     else {
-        return false;
+        return std::collections::HashSet::new();
     };
     if !output.status_success {
-        return false;
+        return std::collections::HashSet::new();
     }
     let listing = String::from_utf8_lossy(&output.stdout);
-    has_foreign_owner(&listing, vendor_session_id, ignoring)
+    targets
+        .iter()
+        .filter(|target| has_foreign_owner(&listing, target, ignoring))
+        .cloned()
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn arguments_match_foreign_owner(arguments: &[String], vendor_session_id: &str) -> bool {
+    !vendor_session_id.is_empty()
+        && arguments.iter().any(|arg| arg.contains("claude"))
+        && !arguments
+            .iter()
+            .any(|arg| arg.contains(MANAGED_PREFIX_MARKER))
+        && arguments.iter().any(|arg| arg.contains(vendor_session_id))
 }
 
 /// The rule, over a process listing rather than over the machine.
@@ -608,6 +680,18 @@ mod tests {
             "Ciao's own worker is never a foreign owner of the conversation it was given"
         );
         assert!(!has_foreign_owner(&listing, "some-other-session", None));
+        assert!(arguments_match_foreign_owner(
+            &["claude".into(), "--resume".into(), session.into()],
+            session
+        ));
+        assert!(!arguments_match_foreign_owner(
+            &[
+                format!("{MANAGED_PREFIX_MARKER}/claude"),
+                "--resume".into(),
+                session.into()
+            ],
+            session
+        ));
     }
 
     #[test]

@@ -36,6 +36,7 @@ const PREVIEW_STRING_CAPS = [2048, 512];
 const MAX_OPAQUE_ID_BYTES = 128;
 const LIVE_EMISSION_INTERVAL_MS = 100;
 const ROUTE_POLL_INTERVAL_MS = 250;
+const MAX_BACKGROUND_BRIDGES = 4;
 const MAX_RECONNECT_DELAY_MS = 5_000;
 /// A daemon that keeps refusing this TUI (an argv it cannot classify, an unsupported host) is
 /// asked again only this often, so a refusal never becomes a log line every five seconds.
@@ -651,10 +652,11 @@ function withTimeout(promise, milliseconds) {
 /// moves to another conversation stops this bridge and starts another; the daemon keeps each
 /// conversation's Ciao identity, so returning to it is the same row on the phone.
 export class SessionBridge {
-	constructor(api, sessionID, socketPath) {
+	constructor(api, sessionID, socketPath, onSettled = undefined) {
 		this.api = api;
 		this.sessionID = sessionID;
 		this.socketPath = socketPath;
+		this.onSettled = onSettled;
 		this.version = typeof api.app?.version === "string" ? api.app.version : "0.0.0";
 		this.compatible = isCompatibleOpencodeVersion(this.version);
 		this.started = false;
@@ -670,6 +672,7 @@ export class SessionBridge {
 		this.reconnectTimer = undefined;
 		this.sent = new Map();
 		this.flushTimer = undefined;
+		this.runPollTimer = undefined;
 		/// The leading messages that can no longer change, and the last one's ID: a list that no
 		/// longer starts the same way (a revert) is re-sent whole.
 		this.settledCount = 0;
@@ -681,6 +684,24 @@ export class SessionBridge {
 		this.blockers = new Set();
 		this.lastTurn = undefined;
 		this.runSerial = 0;
+	}
+
+	isActive() {
+		return !this.stopped && this.openRunID !== undefined;
+	}
+
+	syncRunPoll() {
+		if (this.isActive() && this.registered && this.compatible) {
+			if (!this.runPollTimer) {
+				this.runPollTimer = setInterval(() => this.flush(), ROUTE_POLL_INTERVAL_MS);
+				this.runPollTimer.unref?.();
+			}
+			return;
+		}
+		if (this.runPollTimer) {
+			clearInterval(this.runPollTimer);
+			this.runPollTimer = undefined;
+		}
 	}
 
 	start() {
@@ -728,6 +749,7 @@ export class SessionBridge {
 		this.connectionSerial += 1;
 		clearTimeout(this.reconnectTimer);
 		clearTimeout(this.flushTimer);
+		this.syncRunPoll();
 		this.settleWhereabouts();
 		const socket = this.socket;
 		this.socket = undefined;
@@ -751,6 +773,14 @@ export class SessionBridge {
 		}
 	}
 
+	eventSessionID(data) {
+		if (typeof data.sessionID === "string") return data.sessionID;
+		if (isRecord(data.message) && typeof data.message.sessionID === "string") return data.message.sessionID;
+		if (isRecord(data.info) && typeof data.info.sessionID === "string") return data.info.sessionID;
+		if (isRecord(data.part) && typeof data.part.sessionID === "string") return data.part.sessionID;
+		return undefined;
+	}
+
 	/// Every OpenCode event, already filtered to this TUI's process. The turn moves only on the
 	/// root session's own execution events; a subagent's run is part of its parent's.
 	observe(event) {
@@ -761,6 +791,7 @@ export class SessionBridge {
 				if (data.sessionID !== this.sessionID) break;
 				if (!this.openRunID) this.openRunID = opaqueID("run-", typeof event.id === "string" ? event.id : `${processNonce()}-${++this.runSerial}`);
 				this.blockers.clear();
+				this.syncRunPoll();
 				this.publishTurn();
 				this.deliverWhereabouts();
 				break;
@@ -771,6 +802,7 @@ export class SessionBridge {
 				const runID = this.openRunID;
 				this.openRunID = undefined;
 				this.blockers.clear();
+				this.syncRunPoll();
 				const state = event.type.slice("session.execution.".length);
 				this.restingDelivered = false;
 				this.restingTurn = state === "succeeded"
@@ -780,7 +812,8 @@ export class SessionBridge {
 						: { state: "failed", ...(runID ? { run_id: runID } : {}), category: "agent_error" };
 				this.scheduleFlush(true);
 				this.publishTurn();
-				break;
+				this.onSettled?.(this);
+				return;
 			}
 			case "permission.asked":
 				if (this.belongs(data.sessionID) && typeof data.id === "string") this.blockers.add(`permission:${data.id}`);
@@ -812,7 +845,10 @@ export class SessionBridge {
 			default:
 				break;
 		}
-		if (data.sessionID === this.sessionID) this.scheduleFlush(false);
+		const targetSessionID = this.eventSessionID(data);
+		if (targetSessionID === this.sessionID || (targetSessionID !== undefined && this.belongs(targetSessionID))) {
+			this.scheduleFlush(false);
+		}
 	}
 
 	/// A TUI that opens a conversation mid-run: OpenCode's own store says it is running, which is
@@ -1044,6 +1080,7 @@ export class SessionBridge {
 			if (connected && !this.registered) this.refusals += 1;
 			this.socket = undefined;
 			this.registered = false;
+			this.syncRunPoll();
 			this.settleWhereabouts();
 			this.scheduleReconnect();
 		});
@@ -1094,6 +1131,7 @@ export class SessionBridge {
 			this.whereaboutsAnswered = answers;
 			this.registered = true;
 			this.refusals = 0;
+			this.syncRunPoll();
 			if (this.compatible) void this.sendSnapshot();
 			return;
 		}
@@ -1137,12 +1175,15 @@ export class SessionBridge {
 }
 
 /// Follows the root session this TUI shows. Home and plugin pages keep the conversation the TUI
-/// last showed, the way a terminal keeps showing its last program.
+/// last showed, the way a terminal keeps showing its last program. Conversations that are still
+/// mid-run when the user switches tabs stay bridged in a bounded background set until their run
+/// settles, so live streaming, permission blockers, and completion alerts survive tab switches.
 export class CiaoOpencodeBridge {
 	constructor(api, socketPath = defaultBridgeSocketPath()) {
 		this.api = api;
 		this.socketPath = socketPath;
 		this.bridge = undefined;
+		this.background = new Map();
 		this.disposed = false;
 	}
 
@@ -1157,12 +1198,39 @@ export class CiaoOpencodeBridge {
 		}
 	}
 
+	retireBackground(settled) {
+		if (this.background.get(settled.sessionID) !== settled) return;
+		this.background.delete(settled.sessionID);
+		settled.stop("session_switched");
+	}
+
 	sync() {
 		if (this.disposed) return;
 		const root = this.currentRoot();
 		if (!validOpaqueID(root) || root === this.bridge?.sessionID) return;
-		this.bridge?.stop("session_switched");
-		this.bridge = new SessionBridge(this.api, root, this.socketPath);
+		const previous = this.bridge;
+		this.bridge = undefined;
+		if (previous) {
+			if (previous.isActive()) {
+				this.background.delete(previous.sessionID);
+				this.background.set(previous.sessionID, previous);
+				while (this.background.size > MAX_BACKGROUND_BRIDGES) {
+					const oldestKey = this.background.keys().next().value;
+					const oldest = this.background.get(oldestKey);
+					this.background.delete(oldestKey);
+					oldest?.stop("session_switched");
+				}
+			} else {
+				previous.stop("session_switched");
+			}
+		}
+		const resumed = this.background.get(root);
+		if (resumed) {
+			this.background.delete(root);
+			this.bridge = resumed;
+			return;
+		}
+		this.bridge = new SessionBridge(this.api, root, this.socketPath, (settled) => this.retireBackground(settled));
 		this.bridge.start();
 	}
 
@@ -1170,6 +1238,9 @@ export class CiaoOpencodeBridge {
 		if (this.disposed) return;
 		this.sync();
 		this.bridge?.observe(event);
+		for (const background of [...this.background.values()]) {
+			background.observe(event);
+		}
 	}
 
 	dispose() {
@@ -1177,6 +1248,10 @@ export class CiaoOpencodeBridge {
 		this.disposed = true;
 		this.bridge?.stop("process_exit");
 		this.bridge = undefined;
+		for (const background of this.background.values()) {
+			background.stop("process_exit");
+		}
+		this.background.clear();
 	}
 }
 

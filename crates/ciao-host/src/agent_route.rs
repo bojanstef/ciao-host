@@ -58,20 +58,6 @@ pub(crate) enum RouteCheck {
     Unanswered,
 }
 
-impl RouteCheck {
-    /// tmux and herdr workspace checks report only whether everything matched. A `false`
-    /// inside the deadline is treated as an answer, though a failed `ps` or an empty listing
-    /// also yields it. Those providers can still flap under load; Orca and Herdr Core cannot,
-    /// except where Core's `descends_from` hits the same `ps` failure.
-    const fn answered(current: bool) -> Self {
-        if current {
-            Self::Current
-        } else {
-            Self::Disproved
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentRouteProof {
     Orca(crate::orca::route::Proof),
@@ -345,11 +331,12 @@ impl TerminalRouteResolver {
                     let core = &self.workspace.core;
                     match crate::herdr_core::terminal_answer(core, session_name, tab_id).await {
                         Err(_) => RouteCheck::Unanswered,
-                        Ok(Some(terminal))
-                            if terminal.pid == Some(*terminal_pid)
-                                && process::descends_from(*bridge_pid, *terminal_pid).await =>
-                        {
-                            RouteCheck::Current
+                        Ok(Some(terminal)) if terminal.pid == Some(*terminal_pid) => {
+                            match process::descends_from_answer(*bridge_pid, *terminal_pid).await {
+                                process::ProcessAnswer::Answered(true) => RouteCheck::Current,
+                                process::ProcessAnswer::Answered(false) => RouteCheck::Disproved,
+                                process::ProcessAnswer::Unanswered => RouteCheck::Unanswered,
+                            }
                         }
                         Ok(_) => RouteCheck::Disproved,
                     }
@@ -364,17 +351,38 @@ impl TerminalRouteResolver {
                     pane_tty,
                     // `session_name` is deliberately not compared: see the field's own note.
                     ..
-                } => RouteCheck::answered(
-                    process_tty(*bridge_pid).await.as_deref() == Some(pane_tty)
-                        && process::descends_from(*bridge_pid, *pane_pid).await
-                        && list_tmux_panes(binary).await.iter().any(|pane| {
-                            pane.session_id == *session_id
-                                && pane.window_id == *window_id
-                                && pane.pane_id == *pane_id
-                                && pane.pane_pid == *pane_pid
-                                && pane.pane_tty == *pane_tty
-                        }),
-                ),
+                } => {
+                    match process_tty_answer(*bridge_pid).await {
+                        process::ProcessAnswer::Unanswered => return RouteCheck::Unanswered,
+                        process::ProcessAnswer::Answered(tty)
+                            if tty.as_deref() != Some(pane_tty.as_str()) =>
+                        {
+                            return RouteCheck::Disproved;
+                        }
+                        process::ProcessAnswer::Answered(_) => {}
+                    }
+                    match process::descends_from_answer(*bridge_pid, *pane_pid).await {
+                        process::ProcessAnswer::Unanswered => return RouteCheck::Unanswered,
+                        process::ProcessAnswer::Answered(false) => return RouteCheck::Disproved,
+                        process::ProcessAnswer::Answered(true) => {}
+                    }
+                    match tmux_panes_answer(binary).await {
+                        process::ProcessAnswer::Unanswered => RouteCheck::Unanswered,
+                        process::ProcessAnswer::Answered(panes) => {
+                            if panes.iter().any(|pane| {
+                                pane.session_id == *session_id
+                                    && pane.window_id == *window_id
+                                    && pane.pane_id == *pane_id
+                                    && pane.pane_pid == *pane_pid
+                                    && pane.pane_tty == *pane_tty
+                            }) {
+                                RouteCheck::Current
+                            } else {
+                                RouteCheck::Disproved
+                            }
+                        }
+                    }
+                }
                 AgentRouteProof::HerdrWorkspace {
                     binary,
                     bridge_pid,
@@ -382,10 +390,10 @@ impl TerminalRouteResolver {
                     pane_id,
                     terminal_id,
                     ..
-                } => RouteCheck::answered(
-                    herdr_process_matches(binary, session_name, pane_id, terminal_id, *bridge_pid)
-                        .await,
-                ),
+                } => {
+                    herdr_process_check(binary, session_name, pane_id, terminal_id, *bridge_pid)
+                        .await
+                }
             }
         })
         .await
@@ -581,15 +589,26 @@ struct TmuxPane {
     pane_tty: String,
 }
 
-async fn list_tmux_panes(binary: &Path) -> Vec<TmuxPane> {
+async fn tmux_panes_answer(binary: &Path) -> process::ProcessAnswer<Vec<TmuxPane>> {
     let Ok(output) = run_bounded(binary, &["list-panes", "-a", "-F", TMUX_ROUTE_FORMAT]).await
     else {
-        return Vec::new();
+        return process::ProcessAnswer::Unanswered;
     };
-    if !output.status_success || output.stdout_truncated {
-        return Vec::new();
+    if output.stdout_truncated {
+        return process::ProcessAnswer::Unanswered;
     }
-    parse_tmux_panes(&output.stdout)
+    if !output.status_success {
+        // `tmux list-panes -a` exits non-zero immediately when no server or session remains.
+        return process::ProcessAnswer::Answered(Vec::new());
+    }
+    process::ProcessAnswer::Answered(parse_tmux_panes(&output.stdout))
+}
+
+async fn list_tmux_panes(binary: &Path) -> Vec<TmuxPane> {
+    match tmux_panes_answer(binary).await {
+        process::ProcessAnswer::Answered(panes) => panes,
+        process::ProcessAnswer::Unanswered => Vec::new(),
+    }
 }
 
 fn parse_tmux_panes(stdout: &[u8]) -> Vec<TmuxPane> {
@@ -653,8 +672,20 @@ fn valid_tty(value: &str) -> bool {
 
 /// The controlling terminal of a process, refused unless it has the shape a route proof may
 /// carry. `process::tty` reports what `ps` said; this is where that answer becomes admissible.
+async fn process_tty_answer(pid: u32) -> process::ProcessAnswer<Option<String>> {
+    match process::tty_answer(pid).await {
+        process::ProcessAnswer::Unanswered => process::ProcessAnswer::Unanswered,
+        process::ProcessAnswer::Answered(tty) => {
+            process::ProcessAnswer::Answered(tty.filter(|tty| valid_tty(tty)))
+        }
+    }
+}
+
 async fn process_tty(pid: u32) -> Option<String> {
-    process::tty(pid).await.filter(|tty| valid_tty(tty))
+    match process_tty_answer(pid).await {
+        process::ProcessAnswer::Answered(tty) => tty,
+        process::ProcessAnswer::Unanswered => None,
+    }
 }
 
 /// The process's start time, bounded by the opaque-identifier vocabulary a registration may
@@ -840,18 +871,18 @@ async fn herdr_snapshot(binary: &Path, session_name: &str) -> Option<Value> {
     serde_json::from_slice(&output.stdout).ok()
 }
 
-async fn herdr_process_matches(
+async fn herdr_process_check(
     binary: &Path,
     session_name: &str,
     pane_id: &str,
     terminal_id: &str,
     bridge_pid: u32,
-) -> bool {
+) -> RouteCheck {
     if !valid_session_name(session_name)
         || !valid_provider_id(pane_id)
         || !valid_provider_id(terminal_id)
     {
-        return false;
+        return RouteCheck::Disproved;
     }
     let Ok(output) = run_bounded(
         binary,
@@ -866,28 +897,48 @@ async fn herdr_process_matches(
     )
     .await
     else {
-        return false;
+        return RouteCheck::Unanswered;
     };
-    if !output.status_success || output.stdout_truncated {
-        return false;
+    if output.stdout_truncated {
+        return RouteCheck::Unanswered;
+    }
+    if !output.status_success {
+        return RouteCheck::Disproved;
     }
     let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else {
-        return false;
+        return RouteCheck::Unanswered;
     };
     let Some(info) = value
         .get("result")
         .and_then(|value| value.get("process_info"))
     else {
-        return false;
+        return RouteCheck::Disproved;
     };
     if info.get("pane_id").and_then(Value::as_str) != Some(pane_id) {
-        return false;
+        return RouteCheck::Disproved;
     }
-    info.get("foreground_processes")
+    if info
+        .get("foreground_processes")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .any(|process| process.get("pid").and_then(Value::as_u64) == Some(u64::from(bridge_pid)))
+    {
+        RouteCheck::Current
+    } else {
+        RouteCheck::Disproved
+    }
+}
+
+async fn herdr_process_matches(
+    binary: &Path,
+    session_name: &str,
+    pane_id: &str,
+    terminal_id: &str,
+    bridge_pid: u32,
+) -> bool {
+    herdr_process_check(binary, session_name, pane_id, terminal_id, bridge_pid).await
+        == RouteCheck::Current
 }
 
 #[cfg(test)]
@@ -1134,6 +1185,45 @@ esac
         );
         let gone = u32::try_from(i32::MAX).unwrap();
         assert_eq!(resolver.check(&proof(gone)).await, RouteCheck::Disproved);
+    }
+
+    #[tokio::test]
+    async fn herdr_workspace_check_separates_no_answer_from_disproof() {
+        let temp = tempdir().unwrap();
+        let resolver = TerminalRouteResolver::new(WorkspaceConfig::with_binary_dirs(vec![]));
+        let missing_binary = temp.path().join("missing-herdr");
+        let live_unanswered = AgentRouteProof::HerdrWorkspace {
+            binary: missing_binary,
+            bridge_pid: std::process::id(),
+            session_name: "default".into(),
+            pane_id: "w1:p1".into(),
+            terminal_id: "term1".into(),
+            tab_id: Some("w1:t1".into()),
+        };
+        assert_eq!(
+            resolver.check(&live_unanswered).await,
+            RouteCheck::Unanswered,
+            "a missing/timed-out provider answer must not disprove a live process"
+        );
+        assert!(
+            !resolver.revalidate(&live_unanswered).await,
+            "opening a terminal still requires a fresh Current answer"
+        );
+
+        let closed_herdr = temp.path().join("herdr");
+        executable(
+            &closed_herdr,
+            "#!/bin/sh\nprintf '{\"error\":\"pane_not_found\"}'\nexit 0\n",
+        );
+        let disproved = AgentRouteProof::HerdrWorkspace {
+            binary: closed_herdr,
+            bridge_pid: std::process::id(),
+            session_name: "default".into(),
+            pane_id: "w1:p1".into(),
+            terminal_id: "term1".into(),
+            tab_id: Some("w1:t1".into()),
+        };
+        assert_eq!(resolver.check(&disproved).await, RouteCheck::Disproved);
     }
 
     #[tokio::test]

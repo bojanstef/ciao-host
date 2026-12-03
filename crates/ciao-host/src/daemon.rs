@@ -132,6 +132,7 @@ impl ActiveConnections {
 #[derive(Debug, Default)]
 struct ConnectionAdmissions {
     by_endpoint: HashMap<String, HashSet<u128>>,
+    cancels: HashMap<(String, u128), watch::Sender<bool>>,
     total: usize,
 }
 
@@ -179,27 +180,28 @@ impl ConnectionAdmissions {
         Some((endpoint, token))
     }
 
-    /// Grants a subscription slot, replacing whatever this endpoint already holds.
+    /// Grants a subscription slot, replacing and actively cancelling whatever this endpoint
+    /// already holds.
     ///
     /// The per-endpoint limit of one is right — Spec 005 gives iOS at most one live
     /// subscription — but refusing the *new* request enforces it backwards. iOS has no
     /// background networking (ADR 002), so a backgrounded or force-quit app cannot close its
-    /// stream; the host keeps counting it until the QUIC idle timeout expires. Refusing meant
-    /// the phone in someone's hand was turned away on behalf of a stream nobody was reading,
-    /// and the only cure was waiting it out. Superseding keeps the bound exactly and always
-    /// answers the live request.
-    ///
-    /// ponytail: the superseded stream is untracked, not cancelled — it ends on its own idle
-    /// timeout. Cancelling it needs a handle per subscription; add that if a draining stream
-    /// ever costs more than the bookkeeping does.
+    /// stream; the host keeps counting it until the QUIC idle timeout expires. Superseding keeps
+    /// the bound, answers the live request, and signals displaced subscription loops immediately
+    /// so they release their session holds and broadcast receivers without waiting on idle timeout.
     fn try_add_superseding(
         &mut self,
         endpoint_id: EndpointId,
         global_limit: usize,
-    ) -> Option<(String, u128)> {
+    ) -> Option<(String, u128, watch::Receiver<bool>)> {
         let endpoint = endpoint_id.to_string();
         if let Some(tokens) = self.by_endpoint.remove(&endpoint) {
             self.total = self.total.saturating_sub(tokens.len());
+            for token in tokens {
+                if let Some(cancel) = self.cancels.remove(&(endpoint.clone(), token)) {
+                    let _ = cancel.send(true);
+                }
+            }
         }
         // The global cap still refuses: superseding frees this endpoint's own slots, never
         // another device's.
@@ -207,15 +209,18 @@ impl ConnectionAdmissions {
             return None;
         }
         let token = rand::random::<u128>();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         self.by_endpoint
             .entry(endpoint.clone())
             .or_default()
             .insert(token);
+        self.cancels.insert((endpoint.clone(), token), cancel_tx);
         self.total += 1;
-        Some((endpoint, token))
+        Some((endpoint, token, cancel_rx))
     }
 
     fn remove(&mut self, endpoint: &str, token: u128) {
+        self.cancels.remove(&(endpoint.to_owned(), token));
         let Some(tokens) = self.by_endpoint.get_mut(endpoint) else {
             return;
         };
@@ -237,7 +242,13 @@ impl ConnectionAdmissions {
             return Vec::new();
         };
         self.total = self.total.saturating_sub(tokens.len());
-        tokens.into_iter().collect()
+        let evicted: Vec<u128> = tokens.into_iter().collect();
+        for token in &evicted {
+            if let Some(cancel) = self.cancels.remove(&(endpoint.to_owned(), *token)) {
+                let _ = cancel.send(true);
+            }
+        }
+        evicted
     }
 }
 
@@ -561,19 +572,25 @@ struct AgentSubscriptionLease {
 }
 
 impl AgentSubscriptionLease {
-    fn try_new(state: Arc<RuntimeState>, endpoint_id: EndpointId) -> Option<Self> {
-        let (endpoint, token) = state
+    fn try_new(
+        state: Arc<RuntimeState>,
+        endpoint_id: EndpointId,
+    ) -> Option<(Self, watch::Receiver<bool>)> {
+        let (endpoint, token, superseded) = state
             .active_agent_subscriptions
             .lock()
             .try_add_superseding(
                 endpoint_id,
                 crate::host_protocol::MAX_ACTIVE_AGENT_SUBSCRIPTIONS,
             )?;
-        Some(Self {
-            state,
-            endpoint,
-            token,
-        })
+        Some((
+            Self {
+                state,
+                endpoint,
+                token,
+            },
+            superseded,
+        ))
     }
 }
 
@@ -3251,14 +3268,17 @@ async fn handle_agent_stream(
         .await;
         return Ok(());
     }
-    let _subscription_lease = if open.operation == "agent.session.subscribe" {
-        let Some(lease) = AgentSubscriptionLease::try_new(state.clone(), remote_id) else {
+    let (_subscription_lease, subscription_superseded) = if open.operation
+        == "agent.session.subscribe"
+    {
+        let Some((lease, superseded)) = AgentSubscriptionLease::try_new(state.clone(), remote_id)
+        else {
             send_agent_error(send, "subscription_limit").await;
             return Ok(());
         };
-        Some(lease)
+        (Some(lease), Some(superseded))
     } else {
-        None
+        (None, None)
     };
     write_agent_frame(
         send,
@@ -3274,7 +3294,16 @@ async fn handle_agent_stream(
     // Logged here, where the operation is known, and then settled: the one caller has nothing
     // to add, and a subscription that died on a frame it could not encode used to leave no
     // trace at all. Operation and category only — never content.
-    if let Err(error) = serve_agent_operation(connection, send, recv, remote_id, state, open).await
+    if let Err(error) = serve_agent_operation(
+        connection,
+        send,
+        recv,
+        remote_id,
+        state,
+        open,
+        subscription_superseded,
+    )
+    .await
     {
         tracing::warn!(
             operation = %operation,
@@ -3379,6 +3408,22 @@ fn agent_stream_error_category(error: &anyhow::Error) -> &'static str {
     }
 }
 
+async fn wait_superseded(superseded: &mut Option<watch::Receiver<bool>>) {
+    let Some(receiver) = superseded.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *receiver.borrow() {
+        return;
+    }
+    while receiver.changed().await.is_ok() {
+        if *receiver.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 async fn serve_agent_operation(
     connection: &Connection,
     send: &mut AgentSend<'_>,
@@ -3386,6 +3431,7 @@ async fn serve_agent_operation(
     remote_id: EndpointId,
     state: Arc<RuntimeState>,
     open: AgentStreamOpen,
+    mut subscription_superseded: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
     match open.operation.as_str() {
         "agent.sessions.list" => {
@@ -3981,6 +4027,10 @@ async fn serve_agent_operation(
                                 break;
                             }
                         }
+                    }
+                    _ = wait_superseded(&mut subscription_superseded) => {
+                        let _ = recv.stop(VarInt::from_u32(0));
+                        break;
                     }
                     _ = connection.closed() => break,
                 }
@@ -5835,10 +5885,17 @@ mod tests {
         let mut admissions = ConnectionAdmissions::default();
         let phone = iroh::SecretKey::generate().public();
 
-        let (endpoint, first) = admissions.try_add_superseding(phone, 16).unwrap();
-        let (_, second) = admissions
+        let (endpoint, first, first_superseded) =
+            admissions.try_add_superseding(phone, 16).unwrap();
+        assert!(!*first_superseded.borrow());
+        let (_, second, second_superseded) = admissions
             .try_add_superseding(phone, 16)
             .expect("the live request must be granted, not refused");
+        assert!(
+            *first_superseded.borrow(),
+            "the displaced subscription must be cancelled immediately"
+        );
+        assert!(!*second_superseded.borrow());
         assert_ne!(first, second);
         assert_eq!(admissions.total, 1, "one device must never hold two slots");
 
@@ -5849,7 +5906,9 @@ mod tests {
 
         // A different device is unaffected by the eviction.
         let other = iroh::SecretKey::generate().public();
-        admissions.try_add_superseding(other, 16).unwrap();
+        let (_, _, other_superseded) = admissions.try_add_superseding(other, 16).unwrap();
+        assert!(!*second_superseded.borrow());
+        assert!(!*other_superseded.borrow());
         assert_eq!(admissions.total, 2);
 
         // The global cap still refuses: superseding frees only this endpoint's own slots.
@@ -7873,6 +7932,15 @@ mod tests {
             ),
             "a device re-subscribing must supersede its own stream, not be refused"
         );
+        assert!(matches!(
+            read_agent_server(&mut second_recv).await,
+            AgentServerFrame::SessionSnapshot { .. }
+        ));
+        let displaced_tail = timeout(Duration::from_secs(2), subscription_recv.read_to_end(64))
+            .await
+            .expect("the superseded subscription must finish promptly instead of lingering")
+            .expect("the superseded subscription must finish cleanly with FIN");
+        assert!(displaced_tail.is_empty());
 
         write_agent_frame(
             &mut adapter_bridge,
@@ -7893,7 +7961,7 @@ mod tests {
         .await
         .unwrap();
         let AgentServerFrame::SessionDelta { delta, .. } =
-            read_agent_server(&mut subscription_recv).await
+            read_agent_server(&mut second_recv).await
         else {
             panic!("expected live canonical delta");
         };
@@ -8038,7 +8106,7 @@ mod tests {
         *state.paired_devices.lock() =
             PairedDeviceStore::load(temp.path().join("revoked-agent-devices.json")).unwrap();
         write_agent_frame(
-            &mut subscription_send,
+            &mut second_send,
             &AgentClientFrame::CommandSubmit {
                 command: AgentCommand {
                     v: 1,
@@ -8056,8 +8124,7 @@ mod tests {
         .await
         .unwrap();
         let code = loop {
-            if let AgentServerFrame::Error { code, .. } =
-                read_agent_server(&mut subscription_recv).await
+            if let AgentServerFrame::Error { code, .. } = read_agent_server(&mut second_recv).await
             {
                 break code;
             }

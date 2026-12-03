@@ -228,24 +228,28 @@ async function fakeDaemon() {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-oc-"));
 	const socketPath = path.join(directory, "agent.sock");
 	const frames = [];
+	const peers = [];
 	let peer;
 	const server = net.createServer((socket) => {
 		peer = socket;
+		peers.push(socket);
 		const decoder = new FrameDecoder();
 		socket.on("data", (chunk) => frames.push(...decoder.push(chunk)));
 		socket.on("error", () => {});
 	});
 	await new Promise((resolve) => server.listen(socketPath, resolve));
 	resources.push(async () => {
-		peer?.destroy();
+		for (const socket of peers) socket.destroy();
 		await new Promise((resolve) => server.close(resolve));
 		fs.rmSync(directory, { recursive: true, force: true });
 	});
 	return {
 		socketPath,
 		frames,
+		peers,
 		ofType: (type) => frames.filter((frame) => frame.type === type),
 		send: (value) => peer.write(encodeBridgeFrame(value)),
+		sendTo: (index, value) => peers[index].write(encodeBridgeFrame(value)),
 	};
 }
 
@@ -575,4 +579,99 @@ test("the TUI bridge follows the shown conversation and ends the one it leaves",
 	tui.dispose();
 	await eventually(() => daemon.ofType("shutdown").length === 2);
 	expect(daemon.ofType("shutdown")[1]).toEqual(FIXTURE.other_frames.find((frame) => frame.reason === "process_exit"));
+});
+
+test("switching tabs while a conversation is mid-run keeps it streaming until it settles", async () => {
+	const daemon = await fakeDaemon();
+	const messagesA = [...FIXTURE.messages.native];
+	const { api } = fakeApi("ses_a", messagesA, { type: "session", sessionID: "ses_a" });
+	const tui = new CiaoOpencodeBridge(api, daemon.socketPath);
+	resources.push(() => tui.dispose());
+	tui.sync();
+
+	await eventually(() => daemon.ofType("register").length === 1);
+	daemon.sendTo(0, FIXTURE.registered);
+	await eventually(() => daemon.ofType("snapshot_end").length === 1);
+
+	// Start a run on ses_a, then switch the TUI to ses_b while ses_a is still running.
+	tui.observe({ type: "session.execution.started", id: "evt_bg", data: { sessionID: "ses_a" } });
+	api.route = { type: "session", sessionID: "ses_b" };
+	tui.sync();
+
+	await eventually(() => daemon.ofType("register").length === 2);
+	// ses_a must NOT be shut down on tab switch while its run is still active.
+	expect(daemon.ofType("shutdown")).toEqual([]);
+	daemon.sendTo(1, { ...FIXTURE.registered, session_id: "ciao_ses_b" });
+	await eventually(() => daemon.ofType("snapshot_end").length === 2);
+
+	// Switching back to ses_a while it is still active reclaims the same live bridge with zero reconnect.
+	api.route = { type: "session", sessionID: "ses_a" };
+	tui.sync();
+	await eventually(() => daemon.ofType("shutdown").length === 1); // ses_b was idle, so leaving it ended ses_b
+	expect(daemon.ofType("register")).toHaveLength(2);
+
+	// Switch away to ses_c again; when ses_a finishes in the background, it delivers `completed` and retires cleanly.
+	api.route = { type: "session", sessionID: "ses_c" };
+	tui.sync();
+	await eventually(() => daemon.ofType("register").length === 3);
+	expect(daemon.ofType("shutdown")).toHaveLength(1);
+
+	messagesA.push({
+		id: "msg_bg_reply",
+		type: "assistant",
+		time: { created: 100, completed: 101 },
+		content: [{ type: "text", text: "Background turn finished." }],
+	});
+	tui.observe({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } });
+
+	await eventually(() => daemon.ofType("shutdown").length === 2);
+	expect(daemon.ofType("upsert_entry").some((frame) => frame.entry.body.text === "Background turn finished.")).toBe(true);
+	expect(daemon.ofType("turn").some((frame) => frame.state === "completed")).toBe(true);
+	expect(daemon.ofType("shutdown")[1]).toEqual({ v: 1, type: "shutdown", reason: "session_switched" });
+});
+
+test("an active run streams unsettled store text deltas without waiting for execution to finish", async () => {
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_streaming";
+	const messages = [
+		{ id: "msg_u1", type: "user", text: "Stream something", time: { created: 1 } },
+	];
+	const { api } = fakeApi(sessionID, messages);
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	resources.push(() => bridge.stop("process_exit"));
+	bridge.start();
+
+	await eventually(() => daemon.ofType("register").length === 1);
+	daemon.send(FIXTURE.registered);
+	await eventually(() => daemon.ofType("snapshot_end").length === 1);
+
+	bridge.observe({ type: "session.execution.started", id: "evt_stream", data: { sessionID } });
+	// Mutate the Solid-proxied message list in place without emitting an explicit sessionID event,
+	// mirroring how OpenCode's reactive store appends streaming assistant chunks mid-run.
+	messages.push({
+		id: "msg_a1",
+		type: "assistant",
+		time: { created: 2 },
+		content: [{ type: "text", text: "First chunk..." }],
+	});
+	await eventually(() => daemon.ofType("upsert_entry").length >= 1);
+	expect(daemon.ofType("upsert_entry").at(-1).entry).toMatchObject({
+		kind: "assistant_message",
+		state: "streaming",
+		body: { type: "text", text: "First chunk..." },
+	});
+
+	messages[1] = {
+		id: "msg_a1",
+		type: "assistant",
+		time: { created: 2, completed: 3 },
+		content: [{ type: "text", text: "First chunk... complete!" }],
+	};
+	bridge.observe({ type: "session.execution.succeeded", data: { sessionID } });
+	await eventually(() => daemon.ofType("turn").at(-1)?.state === "completed");
+	expect(daemon.ofType("upsert_entry").at(-1).entry).toMatchObject({
+		kind: "assistant_message",
+		state: "complete",
+		body: { type: "text", text: "First chunk... complete!" },
+	});
 });
