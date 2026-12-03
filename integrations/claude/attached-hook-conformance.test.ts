@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 // Runtime grounding moves independently of the adapter's backwards-compatible install floor.
-const TESTED_CLAUDE_VERSION = "2.1.314";
+const TESTED_CLAUDE_VERSION = "2.1.335";
 const runGrounded = process.env.CIAO_TEST_CLAUDE_CLI === "1";
 const groundedTest = runGrounded ? test : test.skip;
 const temporaryRoots: string[] = [];

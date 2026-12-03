@@ -8,6 +8,10 @@ therefore needs an independent, kernel-authenticated terminal identity.
 This interface requires the accompanying Codex TUI patch; stock Codex 0.169.0 does not
 implement it. It does not change the public Ciao protocol or authorize vendor commands.
 
+**2026-12-03:** the host pin moved to 0.173.0. The candidate lane admits only a candidate whose
+versions equal the pin, so one built from `codex-0.169.0.patch` is refused until the patch is
+rebased onto `rust-v0.173.0` and requalified.
+
 ## Transport and ownership
 
 The native TUI serves `$CODEX_HOME/tui-status/<pid>.sock` (default home `~/.codex`). The

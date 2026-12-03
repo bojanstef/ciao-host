@@ -288,11 +288,11 @@ mod tests {
         let target = extensions.join(EXTENSION_FILE_NAME);
         let previous = EXTENSION_SOURCE
             .replace(
-                "Ciao attached Agent Session bridge for Pi 1.4.0.",
+                "Ciao attached Agent Session bridge for Pi 1.8.0.",
                 "Ciao attached Agent Session bridge for Pi 0.81.1.",
             )
             .replace(
-                "const TESTED_PI_VERSION = \"1.4.0\";",
+                "const TESTED_PI_VERSION = \"1.8.0\";",
                 "const TESTED_PI_VERSION = \"0.81.1\";",
             );
         assert_ne!(previous, EXTENSION_SOURCE);

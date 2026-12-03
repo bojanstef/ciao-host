@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const PINNED_CODEX_VERSION = "0.169.0";
+const PINNED_CODEX_VERSION = "0.173.0";
 const runGrounded = process.env.CIAO_TEST_CODEX_CLI === "1";
 const groundedTest = runGrounded ? test : test.skip;
 const pins = JSON.parse(
@@ -111,9 +111,12 @@ test("the pins record the protocol the adapter was built against", () => {
 	// 106→109 / 85→86 at 0.166.0→0.169.0: account/securitySetup/read, modelProvider/config/write,
 	// modelProvider/list and thread/section/changed added; no removed methods or server-request
 	// changes. Both official binaries diffed on 2026-11-14; the consumed read-set is unchanged.
+	// 109→110 / 86→87 at 0.169.0→0.173.0: modelProvider/default/set and thread/search/partial
+	// added; no removed methods or server-request changes. Both official binaries diffed on
+	// 2026-12-03; the consumed read-set is unchanged (0.172.0 carries it too).
 	// This literal is the tripwire that makes someone look — if it fails, diff both binaries'
 	// generate-json-schema output before editing the number.
-	expect(pins.counts).toEqual({ clientMethods: 109, serverNotifications: 86 });
+	expect(pins.counts).toEqual({ clientMethods: 110, serverNotifications: 87 });
 	// Without these two the adapter has no join key and no history; their absence is
 	// categorical rather than a degradation.
 	expect(pins.requiredClientMethods).toContain("thread/read");

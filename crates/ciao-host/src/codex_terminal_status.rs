@@ -739,12 +739,15 @@ mod tests {
     #[test]
     fn idle_native_lane_requires_both_exact_grounded_versions() {
         let pin = crate::codex_adapter::PINNED_CODEX_VERSION;
+        // Moved to 0.173.0 on 2026-12-03 without a rebuilt candidate: the terminal-status patch
+        // is still based on rust-v0.169.0, so a 0.169.0 candidate is refused here (fail closed)
+        // until the patch is rebased onto rust-v0.173.0 and requalified.
         assert_eq!(
-            pin, "0.169.0",
+            pin, "0.173.0",
             "candidate lane requires explicit requalification"
         );
         for other in [
-            "", "unknown", "0.166.0", "0.168.9", "0.169.1", "0.170.0", "1.0.0",
+            "", "unknown", "0.169.0", "0.172.9", "0.173.1", "0.174.0", "1.0.0",
         ] {
             assert!(!grounded_image_pair(pin, other));
             assert!(grounded_image_pair(pin, pin));

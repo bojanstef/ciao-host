@@ -664,7 +664,8 @@ fn contracts() -> [ParityContract; 5] {
         ParityContract {
             id: "pi",
             configuration_source: ConfigurationSource::ExistingProcess,
-            // Pi 1.4.0: native ui_prompt_start/end are observe-only; agent_settled.aborted,
+            // Pi 1.8.0 (re-grounded 2026-12-03 from 1.4.0; the bridge loaded and registered live):
+            // native ui_prompt_start/end are observe-only; agent_settled.aborted,
             // finalized assistant outcomes and failed recovery compaction close runs truthfully.
             // Rich turn states are negotiated separately from frame/whereabouts grants.
             family: "Pi",
@@ -702,7 +703,7 @@ fn contracts() -> [ParityContract; 5] {
             // GAP(parity): no separate Notification or AppendText frame. Turn edges carry
             // Needs input and successful completion alerts; interrupted/failed are silent.
             // UI waits have no interaction capability or inferred permission semantics.
-            // StopReason membership is grounded on Pi AI 1.4.0: stop/length/toolUse/deferred,
+            // StopReason membership is grounded on Pi AI 1.8.0 (unchanged since 1.4.0): stop/length/toolUse/deferred,
             // error, aborted; pending remains unknown. Future names are tallied categorically
             // (future_shaped_input_pi_outcome_is_accounted), never copied as field values.
             speaks: &[

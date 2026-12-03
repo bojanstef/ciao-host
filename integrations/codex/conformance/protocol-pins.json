@@ -1,9 +1,9 @@
 {
-	"pin": "0.169.0",
+	"pin": "0.173.0",
 	"generatedBy": "integrations/codex/generate-conformance.mjs",
 	"counts": {
-		"clientMethods": 109,
-		"serverNotifications": 86
+		"clientMethods": 110,
+		"serverNotifications": 87
 	},
 	"requiredClientMethods": [
 		"thread/read",
@@ -131,5 +131,5 @@
 		"waitingOnApproval",
 		"waitingOnUserInput"
 	],
-	"schemaDigest": "d9c00cf0faab52835f00f278ee5e77b93638f45edc9edfc1aaab338ac20fa367"
+	"schemaDigest": "72d90921a69ececd7fde0ed16affe1ad92e5e77fb0f2000a1ea4384b3b2a5c1f"
 }
