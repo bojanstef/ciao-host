@@ -355,6 +355,23 @@ pub(crate) struct PendingAgentTerminal {
     fence: SessionFence,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PassiveRouteTarget {
+    TmuxPane {
+        binary: PathBuf,
+        pane_id: String,
+    },
+    Orca {
+        workspace: String,
+        pane: String,
+        proof: crate::orca::route::Proof,
+    },
+    HerdrCore {
+        session: String,
+        tab: String,
+    },
+}
+
 /// Captured before I/O, checked at commit. Binding equality alone misses same-binding
 /// reconnects; a route ID alone misses renewed authentication of an unchanged route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2824,6 +2841,66 @@ impl AgentSessionSupervisor {
             async move { routes.terminal_plan(&proof).await }
         })
         .await
+    }
+
+    /// Revalidates `route_id` without selecting or focusing any window, tab, or pane,
+    /// returning a passive capture target for `terminal.preview.v1`.
+    pub(crate) async fn preview_target_for_route(
+        &self,
+        route_id: &str,
+    ) -> Option<PassiveRouteTarget> {
+        if valid_opaque_id(route_id).is_err() {
+            return None;
+        }
+        let (record, fence) = {
+            let inner = self.inner.lock();
+            let record = inner.routes.get(route_id)?.clone();
+            let fence = SessionFence::capture(inner.sessions.get(&record.session_id)?);
+            (record, fence)
+        };
+        if !self.route_record_is_current(route_id, &record)
+            || !self.revalidate_terminal_binding(&record.session_id).await
+            || !self.route_record_is_current(route_id, &record)
+        {
+            return None;
+        }
+        if self.routes.check(&record.proof).await != RouteCheck::Current {
+            return None;
+        }
+        if !self.revalidate_terminal_binding(&record.session_id).await
+            || !self.route_record_is_current(route_id, &record)
+            || !self
+                .inner
+                .lock()
+                .sessions
+                .get(&record.session_id)
+                .is_some_and(|s| fence.matches(s))
+        {
+            return None;
+        }
+        match record.proof {
+            AgentRouteProof::Tmux {
+                binary, pane_id, ..
+            } => (pane_id.len() > 1
+                && pane_id.len() <= 11
+                && pane_id.starts_with('%')
+                && pane_id[1..].bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(PassiveRouteTarget::TmuxPane { binary, pane_id }),
+            AgentRouteProof::Orca(proof) => Some(PassiveRouteTarget::Orca {
+                workspace: proof.workspace().to_owned(),
+                pane: proof.pane().to_owned(),
+                proof,
+            }),
+            AgentRouteProof::HerdrCore {
+                session_name,
+                tab_id,
+                ..
+            } => Some(PassiveRouteTarget::HerdrCore {
+                session: session_name,
+                tab: tab_id,
+            }),
+            AgentRouteProof::HerdrWorkspace { .. } => None,
+        }
     }
 
     async fn terminal_plan_with<P, Fut>(

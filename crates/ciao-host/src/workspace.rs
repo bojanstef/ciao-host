@@ -539,10 +539,7 @@ pub(crate) fn parse_tmux_window_list(
 /// The exact shape of a tmux window id: `@` then digits. Enforced both when parsing listings
 /// and again on the pre-focus argv path, the way `target_command` re-validates session names.
 pub(crate) fn tmux_window_id(id: &str) -> bool {
-    id.len() > 1
-        && id.len() <= 11
-        && id.starts_with('@')
-        && id[1..].bytes().all(|byte| byte.is_ascii_digit())
+    crate::host_protocol::valid_tmux_window_id(id)
 }
 
 /// Spec 021 §4.3: display text ends here. Control characters are stripped, the result is

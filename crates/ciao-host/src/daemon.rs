@@ -2105,6 +2105,17 @@ async fn hello_phase_rpc(
             let _ = recv.stop(VarInt::from_u32(crate::host_protocol::STREAM_CANCELLED));
             Ok(HelloPhaseOutcome::KeepWaiting)
         }
+        Ok(RpcRequest::TerminalPreview(request)) => {
+            send_rpc_error_code(
+                send,
+                Some(request.request_id),
+                "not_ready",
+                "The Ciao host connection is not ready for this request.",
+            )
+            .await;
+            let _ = recv.stop(VarInt::from_u32(crate::host_protocol::STREAM_CANCELLED));
+            Ok(HelloPhaseOutcome::KeepWaiting)
+        }
         Ok(RpcRequest::LiveActivityRegister(request)) => {
             send_rpc_error_code(
                 send,
@@ -2542,6 +2553,38 @@ async fn ready_phase_rpc(
                 }
             }
         }
+        Ok(RpcRequest::TerminalPreview(request)) => {
+            if require_finished_request(send, recv, Some(request.request_id.clone()))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            if !state.paired_devices.lock().contains(remote_id) {
+                send_rpc_error_code(
+                    send,
+                    Some(request.request_id),
+                    "authorization_denied",
+                    "This installation is no longer authorized.",
+                )
+                .await;
+                return Ok(());
+            }
+            let orca_pairing = state.paths.orca_pairing_file();
+            let result = crate::terminal_preview::capture(
+                crate::terminal_preview::PreviewContext {
+                    workspace: &state.workspace,
+                    orca_pairing: &orca_pairing,
+                    agent_sessions: Some(&state.agent_sessions),
+                },
+                &request.params,
+            )
+            .await;
+            let response =
+                crate::host_protocol::TerminalPreviewResponse::new(request.request_id, result);
+            let _ = write_rpc(send, &response).await;
+            finish_rpc_send(send).await;
+        }
         Ok(RpcRequest::NotificationsRegister(request)) => {
             if require_finished_request(send, recv, Some(request.request_id.clone()))
                 .await
@@ -2791,6 +2834,10 @@ async fn send_host_rpc_error(
         HostProtocolError::UnsupportedMethod => (
             "unsupported_method",
             "This Ciao host method is not supported.",
+        ),
+        HostProtocolError::InvalidParams => (
+            "invalid_params",
+            "The Ciao host request parameters are invalid.",
         ),
         _ => ("malformed_request", "The Ciao host request was malformed."),
     };

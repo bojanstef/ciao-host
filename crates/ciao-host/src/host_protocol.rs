@@ -207,6 +207,14 @@ pub fn valid_tab_id(id: &str) -> bool {
         })
 }
 
+/// The exact shape of a tmux window id: `@` followed by ASCII digits (`@0`..`@9999999999`).
+pub fn valid_tmux_window_id(id: &str) -> bool {
+    id.len() > 1
+        && id.len() <= 11
+        && id.starts_with('@')
+        && id[1..].bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Core resets its terminal counter when its state is wiped. Bind the address to the
 /// persistent core identity so a saved route can never open the replacement `t1`.
 pub fn valid_herdr_core_tab_id(id: &str) -> bool {
@@ -429,6 +437,8 @@ pub enum HostProtocolError {
     InvalidRequestId,
     #[error("host RPC method is unsupported")]
     UnsupportedMethod,
+    #[error("host RPC request parameters are invalid")]
+    InvalidParams,
     #[error("terminal dimensions are invalid")]
     InvalidDimensions,
     #[error("terminal target is unsupported")]
@@ -980,6 +990,309 @@ pub fn validate_slash_commands(commands: &[SlashCommand]) -> Result<(), HostProt
         }
     }
     Ok(())
+}
+
+pub const METHOD_TERMINAL_PREVIEW: &str = "terminal.preview.v1";
+pub const MAX_PREVIEW_ID_BYTES: usize = 64;
+pub const MIN_PREVIEW_COLS: u16 = 20;
+pub const MAX_PREVIEW_COLS: u16 = 500;
+pub const MIN_PREVIEW_ROWS: u16 = 5;
+pub const MAX_PREVIEW_ROWS: u16 = 200;
+pub const MAX_PREVIEW_SCREEN_BYTES: usize = 10_240;
+
+pub fn valid_preview_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=MAX_PREVIEW_ID_BYTES).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum TerminalPreviewTarget {
+    #[serde(rename = "tmux.attach")]
+    TmuxAttach {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+    },
+    #[serde(rename = "herdr.attach")]
+    HerdrAttach {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+    },
+    #[serde(rename = "herdr_core.attach")]
+    HerdrCoreAttach { session: String, tab: String },
+    #[serde(rename = "orca.attach")]
+    OrcaAttach { workspace: String, pane: String },
+    #[serde(rename = "agent_route")]
+    AgentRoute { route_id: String },
+}
+
+impl TerminalPreviewTarget {
+    pub fn validate(&self) -> Result<(), HostProtocolError> {
+        let valid = match self {
+            Self::TmuxAttach { session, tab } => {
+                valid_session_name(session) && tab.as_deref().is_none_or(valid_tmux_window_id)
+            }
+            Self::HerdrAttach { session, tab } => {
+                valid_session_name(session) && tab.as_deref().is_none_or(valid_tab_id)
+            }
+            Self::HerdrCoreAttach { session, tab } => {
+                valid_session_name(session) && valid_herdr_core_tab_id(tab)
+            }
+            Self::OrcaAttach { workspace, pane } => {
+                valid_session_name(workspace)
+                    && orca_protocol::valid_workspace_id(workspace)
+                    && orca_protocol::valid_pane(pane)
+            }
+            Self::AgentRoute { route_id } => valid_session_name(route_id),
+        };
+        valid.then_some(()).ok_or(HostProtocolError::InvalidParams)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPreviewParams {
+    pub id: String,
+    pub target: TerminalPreviewTarget,
+}
+
+impl TerminalPreviewParams {
+    pub fn validate(&self) -> Result<(), HostProtocolError> {
+        if !valid_preview_id(&self.id) {
+            return Err(HostProtocolError::InvalidParams);
+        }
+        self.target.validate()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPreviewRequest {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub method: String,
+    pub params: TerminalPreviewParams,
+}
+
+impl TerminalPreviewRequest {
+    pub fn new(request_id: String, id: String, target: TerminalPreviewTarget) -> Self {
+        Self {
+            v: HOST_PROTOCOL_VERSION,
+            message_type: "request".into(),
+            request_id,
+            method: METHOD_TERMINAL_PREVIEW.into(),
+            params: TerminalPreviewParams { id, target },
+        }
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self, HostProtocolError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            v: u8,
+            #[serde(rename = "type")]
+            message_type: String,
+            request_id: String,
+            method: String,
+            params: Value,
+        }
+
+        validate_body_size(body, MAX_RPC_BODY)?;
+        let envelope: Envelope =
+            serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
+        if envelope.v != HOST_PROTOCOL_VERSION {
+            return Err(HostProtocolError::UnsupportedVersion);
+        }
+        if envelope.message_type != "request" {
+            return Err(HostProtocolError::UnexpectedOrder);
+        }
+        validate_request_id(&envelope.request_id)?;
+        if envelope.method != METHOD_TERMINAL_PREVIEW {
+            return Err(HostProtocolError::UnsupportedMethod);
+        }
+        let params: TerminalPreviewParams = serde_json::from_value(envelope.params)
+            .map_err(|_| HostProtocolError::InvalidParams)?;
+        params.validate()?;
+        Ok(Self {
+            v: envelope.v,
+            message_type: envelope.message_type,
+            request_id: envelope.request_id,
+            method: envelope.method,
+            params,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), HostProtocolError> {
+        if self.v != HOST_PROTOCOL_VERSION {
+            return Err(HostProtocolError::UnsupportedVersion);
+        }
+        if self.message_type != "request" {
+            return Err(HostProtocolError::UnexpectedOrder);
+        }
+        validate_request_id(&self.request_id)?;
+        if self.method != METHOD_TERMINAL_PREVIEW {
+            return Err(HostProtocolError::UnsupportedMethod);
+        }
+        self.params.validate()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalPreviewState {
+    Live,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPreviewResult {
+    pub id: String,
+    pub state: TerminalPreviewState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_b64: Option<String>,
+}
+
+impl TerminalPreviewResult {
+    pub fn live(id: String, cols: u16, rows: u16, screen_bytes: &[u8]) -> Self {
+        let cols = cols.clamp(MIN_PREVIEW_COLS, MAX_PREVIEW_COLS);
+        let rows = rows.clamp(MIN_PREVIEW_ROWS, MAX_PREVIEW_ROWS);
+        let screen_b64 =
+            (!screen_bytes.is_empty()).then(|| crate::protocol::base64url(screen_bytes));
+        Self {
+            id,
+            state: TerminalPreviewState::Live,
+            cols: Some(cols),
+            rows: Some(rows),
+            screen_b64,
+        }
+    }
+
+    pub fn unavailable(id: String) -> Self {
+        Self {
+            id,
+            state: TerminalPreviewState::Unavailable,
+            cols: None,
+            rows: None,
+            screen_b64: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), HostProtocolError> {
+        if !valid_preview_id(&self.id) {
+            return Err(HostProtocolError::InvalidControlValue);
+        }
+        match self.state {
+            TerminalPreviewState::Live => {
+                let Some(cols) = self.cols else {
+                    return Err(HostProtocolError::InvalidDimensions);
+                };
+                let Some(rows) = self.rows else {
+                    return Err(HostProtocolError::InvalidDimensions);
+                };
+                if !(MIN_PREVIEW_COLS..=MAX_PREVIEW_COLS).contains(&cols)
+                    || !(MIN_PREVIEW_ROWS..=MAX_PREVIEW_ROWS).contains(&rows)
+                {
+                    return Err(HostProtocolError::InvalidDimensions);
+                }
+                if let Some(screen_b64) = &self.screen_b64 {
+                    if screen_b64.contains('=') {
+                        return Err(HostProtocolError::InvalidControlValue);
+                    }
+                    let decoded = URL_SAFE_NO_PAD
+                        .decode(screen_b64)
+                        .map_err(|_| HostProtocolError::InvalidControlValue)?;
+                    if decoded.is_empty()
+                        || decoded.len() > MAX_PREVIEW_SCREEN_BYTES
+                        || crate::protocol::base64url(&decoded) != *screen_b64
+                    {
+                        return Err(HostProtocolError::InvalidControlValue);
+                    }
+                }
+                Ok(())
+            }
+            TerminalPreviewState::Unavailable => {
+                if self.cols.is_some() || self.rows.is_some() || self.screen_b64.is_some() {
+                    return Err(HostProtocolError::InvalidControlValue);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPreviewResponse {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub result: TerminalPreviewResult,
+}
+
+impl TerminalPreviewResponse {
+    pub fn new(request_id: String, result: TerminalPreviewResult) -> Self {
+        Self {
+            v: HOST_PROTOCOL_VERSION,
+            message_type: "response".into(),
+            request_id,
+            result,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), HostProtocolError> {
+        if self.v != HOST_PROTOCOL_VERSION || self.message_type != "response" {
+            return Err(HostProtocolError::InvalidControlValue);
+        }
+        validate_request_id(&self.request_id)?;
+        self.result.validate()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalPreviewRpcResponse {
+    Preview(TerminalPreviewResponse),
+    Error(RpcErrorResponse),
+}
+
+pub fn decode_terminal_preview_response(
+    body: &[u8],
+) -> Result<TerminalPreviewRpcResponse, HostProtocolError> {
+    validate_body_size(body, MAX_RPC_BODY)?;
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
+    let message_type = value
+        .as_object()
+        .and_then(|object| object.get("type"))
+        .and_then(Value::as_str)
+        .ok_or(HostProtocolError::MalformedJson)?;
+    match message_type {
+        "response" => {
+            let response: TerminalPreviewResponse =
+                serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
+            response.validate()?;
+            Ok(TerminalPreviewRpcResponse::Preview(response))
+        }
+        "error" => {
+            let response: RpcErrorResponse =
+                serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
+            response.validate()?;
+            Ok(TerminalPreviewRpcResponse::Error(response))
+        }
+        _ => Err(HostProtocolError::UnexpectedOrder),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1847,6 +2160,7 @@ pub enum RpcRequest {
     NotificationsRegister(NotificationsRegisterRequest),
     LiveActivityRegister(LiveActivityRegisterRequest),
     TerminalCommands(TerminalCommandsRequest),
+    TerminalPreview(TerminalPreviewRequest),
     TerminalTabCreate(TerminalTabCreateRequest),
     HerdrManagement(herdr_management::Request),
     OrcaManagement(orca_protocol::Request),
@@ -2617,6 +2931,9 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
                 serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
             request.validate()?;
             Ok(RpcRequest::TerminalCommands(request))
+        }
+        METHOD_TERMINAL_PREVIEW => {
+            TerminalPreviewRequest::decode(body).map(RpcRequest::TerminalPreview)
         }
         _ => Err(HostProtocolError::UnsupportedMethod),
     }
@@ -5577,5 +5894,84 @@ mod tests {
             decode_rpc_request(no_method),
             Err(HostProtocolError::MalformedJson)
         ));
+    }
+
+    #[test]
+    fn terminal_preview_v1_shared_fixture_roundtrip_and_bounds() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase9/terminal-preview-v1.json"
+        ))
+        .unwrap();
+
+        for key in [
+            "tmux_request",
+            "agent_route_request",
+            "orca_request",
+            "core_request",
+        ] {
+            let raw = &fixture[key];
+            let bytes = serde_json::to_vec(raw).unwrap();
+            let RpcRequest::TerminalPreview(decoded) = decode_rpc_request(&bytes).unwrap() else {
+                panic!("expected TerminalPreview for {key}");
+            };
+            decoded.validate().unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), *raw, "{key}");
+        }
+
+        for key in [
+            "live_response",
+            "empty_live_response",
+            "unavailable_response",
+        ] {
+            let raw = &fixture[key];
+            let bytes = serde_json::to_vec(raw).unwrap();
+            let TerminalPreviewRpcResponse::Preview(decoded) =
+                decode_terminal_preview_response(&bytes).unwrap()
+            else {
+                panic!("expected Preview response for {key}");
+            };
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), *raw, "{key}");
+            let framed = encode_rpc(&decoded).unwrap();
+            assert!(framed.len() <= MAX_RPC_BODY + 4);
+        }
+
+        for invalid in fixture["invalid_params"].as_array().unwrap() {
+            let envelope = serde_json::json!({
+                "v": 1,
+                "type": "request",
+                "request_id": REQUEST_ID,
+                "method": METHOD_TERMINAL_PREVIEW,
+                "params": invalid,
+            });
+            let bytes = serde_json::to_vec(&envelope).unwrap();
+            assert!(
+                matches!(
+                    decode_rpc_request(&bytes),
+                    Err(HostProtocolError::InvalidParams)
+                ),
+                "expected InvalidParams for {invalid}"
+            );
+        }
+
+        // Worst-case live response (max 64-byte id + 10_240-byte screen) strictly fits MAX_RPC_BODY.
+        let max_result = TerminalPreviewResult::live(
+            "p".repeat(MAX_PREVIEW_ID_BYTES),
+            MAX_PREVIEW_COLS,
+            MAX_PREVIEW_ROWS,
+            &vec![b'X'; MAX_PREVIEW_SCREEN_BYTES],
+        );
+        let max_response = TerminalPreviewResponse::new(REQUEST_ID.into(), max_result);
+        max_response.validate().unwrap();
+        let encoded = encode_rpc(&max_response).unwrap();
+        assert!(encoded.len() <= MAX_RPC_BODY + 4);
+
+        // 10_241 bytes is rejected by result validation.
+        let mut over = max_response;
+        over.result.screen_b64 = Some(crate::protocol::base64url(&vec![
+            b'X';
+            MAX_PREVIEW_SCREEN_BYTES
+                + 1
+        ]));
+        assert!(over.validate().is_err());
     }
 }

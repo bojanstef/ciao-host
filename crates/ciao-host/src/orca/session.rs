@@ -327,6 +327,119 @@ impl Viewer {
         ))
     }
 }
+
+fn json_dim(value: &Value, key: &str) -> Option<u16> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0)
+}
+
+async fn subscribe_passive<C: ViewerChannel>(
+    channel: &mut C,
+    handle: &str,
+    default_cols: u16,
+    default_rows: u16,
+) -> Option<(u16, u16, String)> {
+    use crate::host_protocol::{
+        MAX_PREVIEW_COLS, MAX_PREVIEW_ROWS, MAX_PREVIEW_SCREEN_BYTES, MIN_PREVIEW_COLS,
+        MIN_PREVIEW_ROWS,
+    };
+
+    let client = json!({
+        "id": crate::protocol::base64url(&rand::random::<[u8; 16]>()),
+        "type": "desktop",
+    });
+    let subscription = channel
+        .request(
+            "terminal.subscribe",
+            json!({
+                "terminal": handle,
+                "client": client,
+                "capabilities": {},
+                "snapshotByteBudget": MAX_PREVIEW_SCREEN_BYTES,
+            }),
+        )
+        .await
+        .ok()?;
+    let frame = channel.next().await.ok()?;
+    let unsubscribe = json!({
+        "requestId": subscription,
+        "subscriptionId": format!(
+            "{}:{}",
+            handle,
+            client["id"].as_str().unwrap_or_default()
+        ),
+        "client": client,
+    });
+    let _ = timeout(
+        Duration::from_millis(400),
+        channel.request("terminal.unsubscribe", unsubscribe),
+    )
+    .await;
+    if frame["id"] != subscription || frame["ok"] != true || frame["result"]["type"] != "scrollback"
+    {
+        return None;
+    }
+    let result = &frame["result"];
+    let cols = json_dim(result, "cols")
+        .or_else(|| json_dim(&result["viewport"], "cols"))
+        .unwrap_or(default_cols)
+        .clamp(MIN_PREVIEW_COLS, MAX_PREVIEW_COLS);
+    let rows = json_dim(result, "rows")
+        .or_else(|| json_dim(&result["viewport"], "rows"))
+        .unwrap_or(default_rows)
+        .clamp(MIN_PREVIEW_ROWS, MAX_PREVIEW_ROWS);
+    let serialized = result["serialized"].as_str()?.to_owned();
+    Some((cols, rows, serialized))
+}
+
+pub(crate) async fn preview(
+    config: &OrcaConfig,
+    credentials: &Path,
+    workspace: &str,
+    pane: &str,
+    proof: Option<&super::route::Proof>,
+) -> Option<(u16, u16, String)> {
+    let bytes = crate::orca::read_private_file(credentials).await?;
+    let pairing: Pairing = serde_json::from_slice(&bytes).ok()?;
+    let runtimes = match proof {
+        Some(proof) => Runtime::discover_id(config, proof.runtime())
+            .await
+            .into_iter()
+            .collect(),
+        None => Runtime::candidates(config).await,
+    };
+    for rt in runtimes {
+        let attempt = async {
+            let t = resolve(&rt, workspace, pane).await?;
+            if proof.is_some_and(|p| !p.matches(&rt, &t)) {
+                return None;
+            }
+            let cols = json_dim(&t, "cols")
+                .or_else(|| json_dim(&t["viewport"], "cols"))
+                .unwrap_or(80);
+            let rows = json_dim(&t, "rows")
+                .or_else(|| json_dim(&t["viewport"], "rows"))
+                .unwrap_or(24);
+            let mut channel = Channel::connect(&rt, pairing.clone()).await.ok()?;
+            let current = resolve(&rt, workspace, pane).await?;
+            if current["handle"] != t["handle"]
+                || current["ptyId"] != t["ptyId"]
+                || current["incarnationId"] != t["incarnationId"]
+            {
+                return None;
+            }
+            let handle = t["handle"].as_str()?;
+            subscribe_passive(&mut channel, handle, cols, rows).await
+        };
+        if let Ok(Some(captured)) = timeout(super::CANDIDATE_TIMEOUT, attempt).await {
+            return Some(captured);
+        }
+    }
+    None
+}
 impl<C: ViewerChannel> Viewer<C> {
     async fn forward(
         bytes: &str,
@@ -612,10 +725,22 @@ pub(crate) mod scripted {
         pub(crate) params: Value,
     }
 
-    struct ScriptedChannel {
+    pub(super) struct ScriptedChannel {
         requests: UnboundedSender<Request>,
         frames: UnboundedReceiver<Value>,
         sent: u64,
+    }
+    impl ScriptedChannel {
+        pub(super) fn for_test(
+            requests: UnboundedSender<Request>,
+            frames: UnboundedReceiver<Value>,
+        ) -> Self {
+            Self {
+                requests,
+                frames,
+                sent: 0,
+            }
+        }
     }
     impl ViewerChannel for ScriptedChannel {
         async fn request(&mut self, method: &str, params: Value) -> Result<String, ChannelError> {
@@ -855,6 +980,51 @@ mod tests {
         let (session, _orca) = OrcaSession::scripted(size());
         session.send_input(vec![0xff]).await.unwrap();
         assert_eq!(verdict(&session).await, Err(PtyError::InputClosed));
+    }
+
+    #[tokio::test]
+    async fn passive_preview_never_claims_viewport_and_unsubscribes_within_budget() {
+        let (requests, mut requested) = tokio::sync::mpsc::unbounded_channel();
+        let (frames, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let mut channel = scripted::ScriptedChannel::for_test(requests, incoming);
+
+        let driver = tokio::spawn(async move {
+            let sub = requested.recv().await.expect("subscribe request");
+            assert_eq!(sub.method, "terminal.subscribe");
+            assert_eq!(sub.params["capabilities"], json!({}));
+            assert!(sub.params.get("viewport").is_none());
+            assert!(
+                sub.params["capabilities"]
+                    .get("desktopViewportClaims")
+                    .is_none()
+            );
+            assert_eq!(
+                sub.params["snapshotByteBudget"],
+                crate::host_protocol::MAX_PREVIEW_SCREEN_BYTES
+            );
+            frames
+                .send(json!({
+                    "id": sub.id,
+                    "ok": true,
+                    "result": {
+                        "type": "scrollback",
+                        "cols": 96,
+                        "rows": 30,
+                        "serialized": "\x1b[32morca preview\x1b[0m",
+                    }
+                }))
+                .unwrap();
+            let unsub = requested.recv().await.expect("unsubscribe request");
+            assert_eq!(unsub.method, "terminal.unsubscribe");
+            assert_eq!(unsub.params["requestId"], sub.id);
+        });
+
+        let (cols, rows, serialized) = subscribe_passive(&mut channel, "term_1", 80, 24)
+            .await
+            .expect("passive preview");
+        driver.await.unwrap();
+        assert_eq!((cols, rows), (96, 30));
+        assert_eq!(serialized, "\x1b[32morca preview\x1b[0m");
     }
 
     /// The phone sends one frame per scrolled line. Before the byte-bounded queue, the fifth

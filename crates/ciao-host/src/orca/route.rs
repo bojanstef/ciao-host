@@ -109,6 +109,14 @@ impl Proof {
         self.process
     }
 
+    pub(crate) fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
+    pub(crate) fn pane(&self) -> &str {
+        &self.pane
+    }
+
     pub(super) fn runtime(&self) -> &str {
         &self.runtime
     }

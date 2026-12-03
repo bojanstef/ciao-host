@@ -1,0 +1,127 @@
+{
+  "tmux_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "method": "terminal.preview.v1",
+    "params": {
+      "id": "prev-1",
+      "target": {
+        "kind": "tmux.attach",
+        "session": "work",
+        "tab": "@2"
+      }
+    }
+  },
+  "agent_route_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AQIDBAUGBwgJCgsMDQ4PEA",
+    "method": "terminal.preview.v1",
+    "params": {
+      "id": "next-1",
+      "target": {
+        "kind": "agent_route",
+        "route_id": "route_claude_work_1"
+      }
+    }
+  },
+  "orca_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AgMEBQYHCAkKCwwNDg8QEQ",
+    "method": "terminal.preview.v1",
+    "params": {
+      "id": "orca-1",
+      "target": {
+        "kind": "orca.attach",
+        "workspace": "00000000-0000-4000-8000-000000000002",
+        "pane": "00000000-0000-4000-8000-000000000003:00000000-0000-4000-8000-000000000004"
+      }
+    }
+  },
+  "core_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AwQFBgcICQoLDA0ODxAREg",
+    "method": "terminal.preview.v1",
+    "params": {
+      "id": "core-1",
+      "target": {
+        "kind": "herdr_core.attach",
+        "session": "default",
+        "tab": "0123456789abcdef0123456789abcdef:t1"
+      }
+    }
+  },
+  "live_response": {
+    "v": 1,
+    "type": "response",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "result": {
+      "id": "prev-1",
+      "state": "live",
+      "cols": 80,
+      "rows": 24,
+      "screen_b64": "G1szMm1DbGF1ZGUgQ29kZRtbMG0NCj4gcmVmYWN0b3JpbmcgaG9zdA"
+    }
+  },
+  "empty_live_response": {
+    "v": 1,
+    "type": "response",
+    "request_id": "AQIDBAUGBwgJCgsMDQ4PEA",
+    "result": {
+      "id": "next-1",
+      "state": "live",
+      "cols": 100,
+      "rows": 32
+    }
+  },
+  "unavailable_response": {
+    "v": 1,
+    "type": "response",
+    "request_id": "AgMEBQYHCAkKCwwNDg8QEQ",
+    "result": {
+      "id": "orca-1",
+      "state": "unavailable"
+    }
+  },
+  "invalid_params": [
+    {
+      "id": "",
+      "target": {"kind": "tmux.attach", "session": "work"}
+    },
+    {
+      "id": "bad id",
+      "target": {"kind": "tmux.attach", "session": "work"}
+    },
+    {
+      "id": "shell-1",
+      "target": {"kind": "shell"}
+    },
+    {
+      "id": "create-1",
+      "target": {"kind": "tmux.create", "session": "work"}
+    },
+    {
+      "id": "herdr-create-1",
+      "target": {"kind": "herdr.create", "session": "default"}
+    },
+    {
+      "id": "bad-session",
+      "target": {"kind": "tmux.attach", "session": "../work"}
+    },
+    {
+      "id": "missing-core-tab",
+      "target": {"kind": "herdr_core.attach", "session": "default"}
+    },
+    {
+      "id": "bad-core-tab",
+      "target": {"kind": "herdr_core.attach", "session": "default", "tab": "t1"}
+    },
+    {
+      "id": "bad-orca",
+      "target": {"kind": "orca.attach", "workspace": "ws_ciao", "pane": "pane_1"}
+    }
+  ]
+}

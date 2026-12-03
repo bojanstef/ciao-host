@@ -1145,6 +1145,202 @@ async fn write_frame(
     write.write_all(bytes).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CorePreviewPayload {
+    RawVt(Vec<u8>),
+    PlainLines(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CorePreview {
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) payload: CorePreviewPayload,
+}
+
+async fn framed_rpc_call(
+    stream: &mut BufReader<UnixStream>,
+    id: u32,
+    method: &str,
+    params: Value,
+) -> Result<Value, CoreError> {
+    let request = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }))
+    .map_err(|_| CoreError::Invalid)?;
+    write_frame(stream.get_mut(), 0, DATA, &request)
+        .await
+        .map_err(|_| CoreError::Unavailable)?;
+    loop {
+        let (channel, kind, len) = read_header(stream).await.map_err(|_| CoreError::Invalid)?;
+        if channel == 0 && kind == DATA {
+            if len > RPC_BYTES {
+                return Err(CoreError::Invalid);
+            }
+            let mut reply = vec![0; len];
+            stream
+                .read_exact(&mut reply)
+                .await
+                .map_err(|_| CoreError::Invalid)?;
+            return rpc_result(&reply, id);
+        }
+        let mut discard = vec![0; len];
+        stream
+            .read_exact(&mut discard)
+            .await
+            .map_err(|_| CoreError::Invalid)?;
+    }
+}
+
+/// Passive Core preview: verifies Core identity on the held socket, reads live `(cols, rows)`
+/// via `terminal.get`, and reads initial screen bytes via non-resizing `terminal.attach`
+/// (`observe: true, history: 0`) with a `terminal.read` (`lines: 0`) fallback.
+pub(crate) async fn preview_terminal(
+    config: &CoreConfig,
+    session: &str,
+    tab: &str,
+) -> Option<CorePreview> {
+    use crate::host_protocol::{
+        MAX_PREVIEW_COLS, MAX_PREVIEW_ROWS, MAX_PREVIEW_SCREEN_BYTES, MIN_PREVIEW_COLS,
+        MIN_PREVIEW_ROWS,
+    };
+
+    if !valid_session_name(session) || !valid_herdr_core_tab_id(tab) {
+        return None;
+    }
+    let (wanted_core, address) = tab.split_once(':')?;
+    let stream = config.connect(session).await.ok()?;
+    let mut stream = BufReader::new(stream);
+    let hello = plain_call(
+        &mut stream,
+        1,
+        "hello",
+        json!({"generation":1,"framed":true}),
+    )
+    .await
+    .ok()?;
+    let (identity, _version) = parse_hello(&hello).ok()?;
+    if identity != wanted_core {
+        return None;
+    }
+    let framed = hello.get("framed").and_then(Value::as_bool) == Some(true);
+    let selected = if framed {
+        framed_rpc_call(&mut stream, 2, "terminal.get", json!({"terminal":address}))
+            .await
+            .ok()?
+    } else {
+        plain_call(&mut stream, 2, "terminal.get", json!({"terminal":address}))
+            .await
+            .ok()?
+    };
+    if selected.get("state").and_then(Value::as_str) != Some("live")
+        || selected.get("address").and_then(Value::as_str) != Some(address)
+    {
+        return None;
+    }
+    let cols = selected
+        .get("cols")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .map_or(80, |v| v.clamp(MIN_PREVIEW_COLS, MAX_PREVIEW_COLS));
+    let rows = selected
+        .get("rows")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .map_or(24, |v| v.clamp(MIN_PREVIEW_ROWS, MAX_PREVIEW_ROWS));
+
+    if framed {
+        if let Ok(attach_res) = framed_rpc_call(
+            &mut stream,
+            3,
+            "terminal.attach",
+            json!({
+                "terminal": address,
+                "cols": cols,
+                "rows": rows,
+                "observe": true,
+                "history": 0,
+            }),
+        )
+        .await
+        {
+            if attach_res["terminal"]["state"] != "live"
+                || attach_res["terminal"]["address"] != address
+            {
+                return None;
+            }
+            let attach_ch = attach_res
+                .get("channel")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&c| c != 0)?;
+            let paint_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+            let mut raw = Vec::new();
+            while let Ok(Ok((incoming, kind, len))) =
+                tokio::time::timeout_at(paint_deadline, read_header(&mut stream)).await
+            {
+                let mut payload = vec![0_u8; len];
+                let Ok(Ok(_)) =
+                    tokio::time::timeout_at(paint_deadline, stream.read_exact(&mut payload)).await
+                else {
+                    break;
+                };
+                if incoming == attach_ch {
+                    if kind == DATA {
+                        let cap = (MAX_PREVIEW_SCREEN_BYTES + 64).saturating_sub(raw.len());
+                        raw.extend_from_slice(&payload[..payload.len().min(cap)]);
+                        if raw.len() > MAX_PREVIEW_SCREEN_BYTES {
+                            break;
+                        }
+                    } else if kind == CLOSE {
+                        break;
+                    }
+                }
+            }
+            return Some(CorePreview {
+                cols,
+                rows,
+                payload: CorePreviewPayload::RawVt(raw),
+            });
+        }
+
+        let read_res = framed_rpc_call(
+            &mut stream,
+            4,
+            "terminal.read",
+            json!({"terminal": address, "lines": 0}),
+        )
+        .await
+        .ok()?;
+        let text = read_res.get("text").and_then(Value::as_str)?.to_owned();
+        return Some(CorePreview {
+            cols,
+            rows,
+            payload: CorePreviewPayload::PlainLines(text),
+        });
+    }
+
+    let read_res = plain_call(
+        &mut stream,
+        3,
+        "terminal.read",
+        json!({"terminal": address, "lines": 0}),
+    )
+    .await
+    .ok()?;
+    let text = read_res.get("text").and_then(Value::as_str)?.to_owned();
+    Some(CorePreview {
+        cols,
+        rows,
+        payload: CorePreviewPayload::PlainLines(text),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
