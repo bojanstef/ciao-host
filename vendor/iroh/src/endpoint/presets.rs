@@ -50,7 +50,7 @@ impl Preset for Empty {
 /// with the `tls-ring` or `tls-aws-lc-rs` feature flag.
 ///
 /// It uses either [ring] or [aws-lc-rs], depending on which feature is enabled
-/// on iroh (preferring ring if both are enabled).
+/// on iroh (preferring aws-lc-rs if both are enabled; see the Ciao patch below).
 ///
 /// [ring]: rustls::crypto::ring::default_provider
 /// [aws-lc-rs]: rustls::crypto::aws_lc_rs::default_provider
@@ -63,15 +63,18 @@ impl Preset for Minimal {
     fn apply(self, mut builder: Builder) -> Builder {
         use std::sync::Arc;
 
-        #[cfg(feature = "tls-ring")]
-        {
-            builder = builder.crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
-        }
-
-        #[cfg(all(feature = "tls-aws-lc-rs", not(feature = "tls-ring")))]
+        // Ciao patch 3 (ADR 016): upstream prefers ring when both providers are enabled. Ring has
+        // no ML-KEM, so that choice negotiates classical X25519. The iOS binding cannot turn
+        // tls-ring off (irpc-iroh 0.17.0 takes iroh with default features), so aws-lc-rs wins.
+        #[cfg(feature = "tls-aws-lc-rs")]
         {
             builder =
                 builder.crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        }
+
+        #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc-rs")))]
+        {
+            builder = builder.crypto_provider(Arc::new(rustls::crypto::ring::default_provider()));
         }
 
         builder
@@ -84,7 +87,7 @@ impl Preset for Minimal {
 /// - the DNS Address Lookup service.
 /// - the default relay servers provided by Number 0.
 /// - setting the [`rustls::crypto::CryptoProvider`] to [ring] or [aws-lc-rs], depending
-///   on which feature is enabled in iroh (preferring ring if both are enabled).
+///   on which feature is enabled in iroh (preferring aws-lc-rs if both are enabled).
 ///
 /// Due to the last point, this preset is only available with the `tls-ring` or
 /// `tls-aws-lc-rs` feature enabled.
@@ -146,7 +149,7 @@ impl Preset for N0 {
 /// - the DNS Address Lookup service, that publishes IP addresses rather than
 ///   relay urls.
 /// - setting the [`rustls::crypto::CryptoProvider`] to [ring] or [aws-lc-rs], depending
-///   on which feature is enabled in iroh (preferring ring if both are enabled).
+///   on which feature is enabled in iroh (preferring aws-lc-rs if both are enabled).
 ///
 /// Due to the last point, this preset is only available with the `tls-ring` or
 /// `tls-aws-lc-rs` feature enabled.

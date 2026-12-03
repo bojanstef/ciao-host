@@ -1,7 +1,7 @@
-# iroh 1.0.2, vendored with two narrow patches
+# iroh 1.0.2, vendored with three narrow patches
 
 This is the `iroh` crate exactly as published at 1.0.2 (examples, tests, benches, and docs
-dropped; nothing else touched) plus two changes.
+dropped; nothing else touched) plus three changes.
 
 ## 1. Per-path close and idle timeout
 
@@ -36,14 +36,33 @@ passed with the change (2026-10-28).
 
 The phone runs the same transport through `iroh-ffi`, which this backport does not reach.
 
+## 3. AWS-LC wins over ring in the presets (ADR 016)
+
+`Minimal::apply` in `src/endpoint/presets.rs`, which `N0` and `N0DisableRelay` call, picks
+aws-lc-rs whenever `tls-aws-lc-rs` is on and ring only when it is off. Upstream picks ring
+whenever `tls-ring` is on. The three doc lines that say which provider wins now match.
+
+Why: ring has no ML-KEM, so an endpoint on ring can only negotiate classical X25519, while
+aws-lc-rs with rustls `prefer-post-quantum` negotiates X25519MLKEM768. The host turns `tls-ring`
+off, so nothing changes there. The phone's binding is built against this directory too, and it
+cannot turn `tls-ring` off: `irpc-iroh` 0.17.0, through `iroh-services` 1.0.0, takes iroh with
+default features.
+
+Proof (2026-12-03, Linux): with `tls-ring` added to the workspace's iroh features,
+`tests/key_exchange.rs` negotiated X25519 without this change and X25519MLKEM768 with it.
+`iroh_relay::tls::default_provider()` still prefers ring; iroh calls it only in tests, and an
+endpoint hands its own provider to its relay and HTTPS clients.
+
 ## Pin and removal
 
 The pin stays `=1.0.2` (`[patch.crates-io]` in the workspace `Cargo.toml`); iroh-base,
 iroh-relay, iroh-tickets, and noq are unpatched registry crates. Patch 2 retires when the pin
-reaches 1.1.0 or later. Delete this directory and the patch entry when a release also carries
-patch 1.
+reaches 1.1.0 or later. Patch 3 retires when upstream presets prefer aws-lc-rs, or when nothing
+in the phone's graph turns `tls-ring` on. Delete this directory and the patch entry when a release also carries
+patch 1 and patch 3 is retired.
 
 Reproduce: `cp -R ~/.cargo/registry/src/*/iroh-1.0.2 vendor/iroh`, delete `examples tests
 docs benches`, strip the `[[example]]` tables from `Cargo.toml`, apply the `Path` impl
 addition, apply the `poll_recv` change and its test from `iroh-1.1.0/src/socket/transports/relay.rs`,
+swap the two provider `cfg` blocks in `Minimal::apply` (and the three "preferring" doc lines),
 keep this file.

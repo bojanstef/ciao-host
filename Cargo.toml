@@ -13,8 +13,9 @@ base64 = "0.22.1"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.5.53", features = ["derive"] }
 # tls-aws-lc-rs instead of the default tls-ring: ring has no ML-KEM, so a ring build can only
-# negotiate classical key exchange, and iroh's presets pick ring whenever tls-ring is on. The
-# other defaults are listed again. tests/key_exchange.rs fails unless X25519MLKEM768 is negotiated.
+# negotiate classical key exchange. vendor/iroh's presets prefer aws-lc-rs even if tls-ring comes
+# back (patch 3); leaving it off keeps ring out of the binary. The other defaults are listed
+# again. tests/key_exchange.rs fails unless X25519MLKEM768 is negotiated.
 iroh = { version = "=1.0.2", default-features = false, features = [
     "fast-apple-datapath",
     "metrics",
