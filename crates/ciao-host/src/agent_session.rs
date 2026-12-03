@@ -43,6 +43,7 @@ use crate::{
     host_protocol::AgentTabIndex,
     process::exists as process_exists,
     storage::{atomic_write_private, validate_private_file},
+    terminal_preview::PassiveRouteTarget,
     whereabouts::{Announced, Whereabouts},
     workspace::WorkspaceConfig,
 };
@@ -353,23 +354,6 @@ pub(crate) struct PendingAgentTerminal {
     route_id: String,
     record: RouteRecord,
     fence: SessionFence,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PassiveRouteTarget {
-    TmuxPane {
-        binary: PathBuf,
-        pane_id: String,
-    },
-    Orca {
-        workspace: String,
-        pane: String,
-        proof: crate::orca::route::Proof,
-    },
-    HerdrCore {
-        session: String,
-        tab: String,
-    },
 }
 
 /// Captured before I/O, checked at commit. Binding equality alone misses same-binding
@@ -5214,6 +5198,15 @@ fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
         output[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(output)
+}
+
+impl crate::terminal_preview::AgentRoutePreviewer for AgentSessionSupervisor {
+    fn passive_target<'a>(
+        &'a self,
+        route_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Option<PassiveRouteTarget>> {
+        Box::pin(self.preview_target_for_route(route_id))
+    }
 }
 
 #[cfg(test)]

@@ -1,17 +1,12 @@
 //! On-demand, read-only quota probes. Only the normalized result enters the cache or RPC.
 use std::{
-    env,
-    ffi::OsString,
-    fs,
     future::Future,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -20,8 +15,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     time::{Instant, timeout, timeout_at},
 };
 
@@ -31,7 +25,7 @@ use crate::{
     claude_history::rfc3339_seconds,
     claude_integration,
     codex_adapter::PINNED_CODEX_VERSION,
-    codex_app_server, codex_hook, codex_integration,
+    codex_app_server, codex_hook,
     host_protocol::{
         ACCOUNT_FINGERPRINT_HEX_BYTES, AgentProviderUsage, AgentUsageReadResult,
         HOST_PROTOCOL_VERSION, MAX_USAGE_GROUPS, MAX_USAGE_LABEL_BYTES, MAX_USAGE_WINDOW_MINUTES,
@@ -40,7 +34,8 @@ use crate::{
     },
     process::{MAX_VERSION_PROBE_BYTES, VERSION_PROBE_TIMEOUT},
     storage::CiaoPaths,
-    workspace::{PROVIDER_BINARY_DIRS, sanitize_label},
+    vendor_cli::{ProbeBinary, command_output, resolve_binary},
+    workspace::sanitize_label,
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -156,70 +151,6 @@ pub(crate) fn account_fingerprint(provider: &str, raw_identity: &str) -> Option<
     Some(format!("{digest:x}")[..ACCOUNT_FINGERPRINT_HEX_BYTES].to_owned())
 }
 
-fn trusted_executable(path: &Path) -> bool {
-    path.is_absolute()
-        && fs::metadata(path).is_ok_and(|m| {
-            m.is_file()
-                && m.mode() & 0o111 != 0
-                && (m.uid() == 0 || m.uid() == nix::unistd::Uid::effective().as_raw())
-        })
-}
-
-fn find_binary(
-    provider: &UsageProvider,
-    preferred: Option<PathBuf>,
-    directories: impl IntoIterator<Item = PathBuf>,
-) -> Option<PathBuf> {
-    preferred
-        .into_iter()
-        .chain(
-            directories
-                .into_iter()
-                .map(|dir| dir.join(provider.as_str())),
-        )
-        .find(|p| trusted_executable(p))
-}
-
-/// A package-manager CLI can be an env shebang that also needs a standard runtime PATH.
-pub(crate) struct ProbeBinary {
-    pub(crate) path: PathBuf,
-    pub(crate) search_path: Option<OsString>,
-}
-
-impl ProbeBinary {
-    pub(crate) fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.path);
-        if let Some(path) = &self.search_path {
-            cmd.env("PATH", path);
-        }
-        cmd
-    }
-}
-
-pub(crate) fn resolve_binary(paths: &CiaoPaths, provider: UsageProvider) -> Option<ProbeBinary> {
-    let preferred = match provider {
-        UsageProvider::Claude => claude_integration::claude_binary(paths),
-        UsageProvider::Codex => codex_integration::codex_binary(paths),
-        UsageProvider::Agy => agy_integration::agy_binary(paths),
-        UsageProvider::Other(_) => return None,
-    };
-    let inherited = env::var_os("PATH").unwrap_or_default();
-    let fallback: Vec<_> = PROVIDER_BINARY_DIRS
-        .iter()
-        .map(PathBuf::from)
-        .chain(env::split_paths(&inherited))
-        .filter(|dir| dir.is_absolute())
-        .collect();
-    let path = find_binary(&provider, preferred, fallback)?;
-    let search_path = env::join_paths(
-        env::split_paths(&inherited)
-            .filter(|dir| dir.is_absolute())
-            .chain(PROVIDER_BINARY_DIRS.iter().map(PathBuf::from)),
-    )
-    .ok();
-    Some(ProbeBinary { path, search_path })
-}
-
 pub(crate) async fn probe(paths: &CiaoPaths) -> AgentUsageReadResult {
     probe_with(|provider| {
         let paths = paths.clone();
@@ -304,42 +235,6 @@ fn usage_version_supported(provider: &UsageProvider, version: &str) -> bool {
         }
         UsageProvider::Other(_) => false,
     }
-}
-
-async fn capped_output(pipe: impl AsyncRead + Unpin, cap: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    pipe.take(cap as u64 + 1).read_to_end(&mut bytes).await?;
-    if bytes.len() > cap {
-        bail!("usage probe exceeded its output limit");
-    }
-    Ok(bytes)
-}
-
-pub(crate) async fn command_output(
-    binary: &ProbeBinary,
-    args: &[&str],
-    cap: usize,
-) -> Result<Output> {
-    let mut child = binary
-        .command()
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let (stdout, stderr, status) = tokio::try_join!(
-        capped_output(stdout, cap),
-        capped_output(stderr, cap),
-        async { Ok(child.wait().await?) }
-    )?;
-    Ok(Output {
-        stdout,
-        stderr,
-        status,
-    })
 }
 
 fn label(raw: &str) -> Option<String> {
@@ -814,14 +709,18 @@ fn usage_id(raw: &Value, fallback: &str, index: usize) -> String {
 mod tests {
     use super::*;
     use std::{
+        fs,
         future::ready,
         os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+        path::Path,
         process::ExitStatus,
         sync::atomic::{AtomicUsize, Ordering},
         task::Poll,
     };
     use tempfile::tempdir;
     use tokio::sync::Semaphore;
+
+    use crate::vendor_cli::find_binary;
 
     fn fixture_binary(dir: &Path, name: &str, script: &str) -> ProbeBinary {
         let path = dir.join(name);

@@ -12,11 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 use crate::{
-    agent_session::{AgentSessionSupervisor, PassiveRouteTarget},
     herdr_core::CorePreviewPayload,
     host_protocol::{
         MAX_PREVIEW_COLS, MAX_PREVIEW_ROWS, MAX_PREVIEW_SCREEN_BYTES, MIN_PREVIEW_COLS,
@@ -35,10 +35,35 @@ const HERDR_JSON_MAX_DEPTH: usize = 8;
 /// How long one tmux binary's capture verdict is trusted before `tmux -V` is asked again.
 const TMUX_CAPTURE_VERDICT_TTL: Duration = Duration::from_secs(60);
 
+/// The provider pane an agent route resolves to, for a capture that never selects it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PassiveRouteTarget {
+    TmuxPane {
+        binary: PathBuf,
+        pane_id: String,
+    },
+    Orca {
+        workspace: String,
+        pane: String,
+        proof: crate::orca::route::Proof,
+    },
+    HerdrCore {
+        session: String,
+        tab: String,
+    },
+}
+
+/// Resolves an agent route to its pane without selecting or focusing anything. The session
+/// supervisor implements this, so terminal capture never calls into it directly.
+pub(crate) trait AgentRoutePreviewer: Sync {
+    fn passive_target<'a>(&'a self, route_id: &'a str)
+    -> BoxFuture<'a, Option<PassiveRouteTarget>>;
+}
+
 pub(crate) struct PreviewContext<'a> {
     pub(crate) workspace: &'a WorkspaceConfig,
     pub(crate) orca_pairing: &'a Path,
-    pub(crate) agent_sessions: Option<&'a AgentSessionSupervisor>,
+    pub(crate) agent_sessions: Option<&'a dyn AgentRoutePreviewer>,
 }
 
 struct CapturedScreen {
@@ -103,8 +128,8 @@ async fn capture_inner(
             .await
         }
         TerminalPreviewTarget::AgentRoute { route_id } => {
-            let supervisor = context.agent_sessions?;
-            match supervisor.preview_target_for_route(route_id).await? {
+            let routes = context.agent_sessions?;
+            match routes.passive_target(route_id).await? {
                 PassiveRouteTarget::TmuxPane { binary, pane_id } => {
                     capture_tmux_target(&binary, &pane_id).await
                 }
@@ -671,7 +696,7 @@ mod tests {
         agent_protocol::{
             AgentCapabilities, CommandCapabilities, InteractionCapabilities, Observation, TurnState,
         },
-        agent_session::NormalizedRegistration,
+        agent_session::{AgentSessionSupervisor, NormalizedRegistration},
         herdr_core::CoreConfig,
         host_protocol::{
             HostProtocolError, METHOD_TERMINAL_PREVIEW, RpcRequest, TerminalPreviewResponse,

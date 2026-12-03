@@ -34,11 +34,11 @@ pub(crate) use crate::host_protocol::{
     MAX_COMMAND_NAME_BYTES, MAX_SLASH_COMMANDS,
 };
 use crate::{
-    agent_usage::{ProbeBinary, command_output, resolve_binary},
     claude_integration::{claude_version_supported, parse_claude_version_output},
     host_protocol::UsageProvider,
     process::{MAX_VERSION_PROBE_BYTES, VERSION_PROBE_TIMEOUT},
     storage::CiaoPaths,
+    vendor_cli::{ProbeBinary, command_output, resolve_binary},
 };
 
 /// The provider's word for a pane running Claude Code. Matched exactly: a dialect this build

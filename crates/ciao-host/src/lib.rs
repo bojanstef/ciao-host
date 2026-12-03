@@ -70,6 +70,7 @@ pub(crate) mod terminal_preview;
 pub(crate) mod terminal_session;
 pub(crate) mod terminal_tabs;
 pub(crate) mod uploads;
+pub(crate) mod vendor_cli;
 pub(crate) mod whereabouts;
 pub(crate) mod workspace;
 pub(crate) mod workspace_scan;
