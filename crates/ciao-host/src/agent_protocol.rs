@@ -592,8 +592,8 @@ pub(crate) fn bounded_title(raw: &str) -> Option<String> {
             }
         })
         .collect();
-    let cut = crate::agent_session::truncate_on_char_boundary(cleaned.trim(), MAX_TITLE_BYTES);
-    let cut = cut.trim_end();
+    let cleaned = cleaned.trim();
+    let cut = cleaned[..cleaned.floor_char_boundary(MAX_TITLE_BYTES)].trim_end();
     (!cut.is_empty()).then(|| cut.to_owned())
 }
 

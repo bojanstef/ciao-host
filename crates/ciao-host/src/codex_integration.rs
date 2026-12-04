@@ -240,12 +240,9 @@ fn codex_hooks_path(paths: &CiaoPaths) -> PathBuf {
     codex_home(paths).join(HOOKS_FILE_NAME)
 }
 
-pub(crate) fn codex_home(paths: &CiaoPaths) -> PathBuf {
-    match env::var_os("CODEX_HOME") {
-        Some(value) if !value.is_empty() && Path::new(&value).is_absolute() => PathBuf::from(value),
-        _ => paths.home.join(".codex"),
-    }
-}
+// The CODEX_HOME rule has one owner, the runtime-layer reader of Codex's thread names, so that
+// reader needs nothing from this vendor layer.
+pub(crate) use crate::codex_session_index::codex_home;
 
 /// `'<binary>' __codex-hook`, quoted because Codex tokenizes the command string and a home
 /// directory may contain spaces. A path containing a single quote is refused rather than

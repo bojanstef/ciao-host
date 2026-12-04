@@ -5,10 +5,13 @@
 //! named or renamed, so the newest line for an ID is its name. The rollout itself does not carry
 //! it. Vendor-internal and release-unstable: read leniently, and a line of another shape is
 //! tallied for Spec 017 by name and skipped. Read-only; nothing here is persisted.
+//!
+//! This module also owns where Codex keeps its home (`codex_home`). It sits in the runtime layer
+//! beside `claude_transcript`, and the Codex integration re-exports it.
 
 use std::{
     collections::HashMap,
-    fs,
+    env, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -16,6 +19,8 @@ use std::{
 
 use parking_lot::Mutex;
 use serde_json::Value;
+
+use crate::storage::CiaoPaths;
 
 const INDEX_FILE_NAME: &str = "session_index.jsonl";
 /// A naming is about 120 bytes, so a megabyte holds thousands of them. Past it only the newest
@@ -39,11 +44,16 @@ static PARSED: LazyLock<Mutex<Option<ParsedIndex>>> = LazyLock::new(|| Mutex::ne
 /// Codex's name for `thread_id`, cleaned by `agent_protocol::bounded_title`. `None` when Codex
 /// has not named it, or keeps no index.
 pub(crate) fn thread_name(thread_id: &str) -> Option<String> {
-    let paths = crate::storage::CiaoPaths::discover().ok()?;
-    thread_name_in(
-        &crate::codex_integration::codex_home(&paths).join(INDEX_FILE_NAME),
-        thread_id,
-    )
+    let paths = CiaoPaths::discover().ok()?;
+    thread_name_in(&codex_home(&paths).join(INDEX_FILE_NAME), thread_id)
+}
+
+/// Codex's home directory: `CODEX_HOME` when it is set to an absolute path, else `~/.codex`.
+pub(crate) fn codex_home(paths: &CiaoPaths) -> PathBuf {
+    match env::var_os("CODEX_HOME") {
+        Some(value) if !value.is_empty() && Path::new(&value).is_absolute() => PathBuf::from(value),
+        _ => paths.home.join(".codex"),
+    }
 }
 
 fn thread_name_in(index: &Path, thread_id: &str) -> Option<String> {
