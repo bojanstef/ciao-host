@@ -1,13 +1,15 @@
 # Linked computers
 
 Ciao can explicitly introduce two computers so an agent on one can start Claude or native Codex
-in a granted workspace on the other. It uses the daemons' existing Iroh identities and encrypted
+in a granted workspace on the other. With full access it can also run any command there, the way
+SSH does. It uses the daemons' existing Iroh identities and encrypted
 transport. There is no account, public roster, SSH setup or shared private key.
 
 On the phone, hold any host card and choose **Linked Computers**. Every other computer has a
 row in each direction: who can start agents on this host, and where this host can start
-agents. Tap a row and choose **Selected projects** or **All projects**, then **Allow**. All
-projects includes projects added to the destination later. Both computers must be paired with
+agents. Tap a row and choose **Start agents** or **Full access** (see below). For Start agents,
+choose **Selected projects** or **All projects**, then **Allow**. All projects includes projects
+added to the destination later. Both computers must be paired with
 that phone and reachable while linking. Afterwards the phone can be offline, and changing the
 projects only needs the destination.
 
@@ -96,6 +98,64 @@ Revocation is `ciao peers revoke <exact-source-endpoint-id>` on the destination.
 `ciao peers forget <exact-destination-endpoint-id>` on the source drops only its local link and
 does not revoke the destination's grant.
 
+## Run commands with full access
+
+A grant is **Start agents** unless you choose **Full access** for it. Full access lets the source
+computer run any command on the destination as the destination's user, the way SSH does. Give it
+only to a computer you trust as much as the destination: it can read every file that user can,
+including Ciao's own identity, and so act as the destination toward your phone and your other
+computers.
+
+Set it in the app (choosing Full access asks first), or on the destination:
+
+```sh
+ciao peers grant --endpoint <source-id> --name <source-name> --all --access full
+ciao peers update --endpoint <source-id> --all --access full     # or --access agents
+```
+
+`ciao peers list` shows each incoming grant's `access`. Leaving `--access` out keeps the current
+level, and a new grant starts as `agents`. Both computers need this version: an older destination
+reports `unsupported_destination`, and a CLI newer than its own daemon reports `update_daemon`.
+
+Then, on the source:
+
+```sh
+ciao peers exec --host 'Build Computer' -- git -C ~/src/app status --short
+ciao peers exec --host 'Build Computer' --cwd /srv/app -- make test
+printf 'hello' | ciao peers exec --host 'Build Computer' -- cat
+ciao peers exec -n --host 'Build Computer' -- ./check.sh    # no stdin, like ssh -n
+ciao peers shell --host 'Build Computer'                    # an interactive login shell
+ciao peers shell --host 'Build Computer' -- htop            # one program in a terminal
+```
+
+Unlike the other `ciao peers` commands, these print the program's own output, not JSON:
+
+- `exec` copies stdin to the program, and its stdout and stderr back, byte for byte, with no
+  terminal. Pass `-n` when your stdin never closes; an agent's tool call often holds one open.
+- `shell` needs a terminal. It switches yours to raw mode, follows window size changes, and
+  restores it on exit.
+- The exit status is the program's, or 128 + n for a signal. When Ciao itself fails, the status is
+  255 and stderr gets one JSON line such as `{"error":"access_denied"}`.
+- Ctrl-C sends `INT` to the program, and a second Ctrl-C hangs up (130). A reader that goes away,
+  as with `| head`, hangs up (141).
+
+The program runs the way `$SHELL -l -c` runs it, so its `PATH` is what your login files
+(`.zprofile`, `.profile`, `.bash_profile`) set, not what `.zshrc` or `.bashrc` add. If a tool,
+such as one from a version manager, is on `PATH` only in an interactive shell, run it through one
+(`-- zsh -lic 'codex --version'`) or move that setup to your login file. The environment is a clean
+login's, and nothing from the source is passed along. Without `--cwd` the program starts in the
+home directory.
+
+Closing the connection hangs up: the program gets `SIGHUP`, as with SSH, and nothing more. To leave
+something running, start it so it survives a hangup, with `nohup`, `setsid` or `tmux new -d`. A
+source can run 8 programs at once on one destination, and a destination runs 32 in total. While one
+runs, updating Ciao on the destination refuses, as it does for an open terminal. Removing access,
+narrowing it to Start agents, or unpairing the phone that introduced the computers hangs up that
+source's programs at once.
+
+The destination's log records when each program starts and ends, with the source, grant, kind,
+duration and status. It never records the command, its directory, or its input and output.
+
 ## Authority and limits
 
 A grant authorizes the source computer's OS user, not a sandboxed individual agent. The
@@ -104,10 +164,11 @@ settings. Codex loads the destination user's own Codex configuration and login.
 Source-host settings and credentials are never copied. A selected project chooses its working directory; it does not contain filesystem
 or network access. Use an appropriate provider/OS sandbox when you need containment.
 
-The peer protocol permits selected-workspace discovery, native Codex creation, and
+A Start agents grant permits selected-workspace discovery, native Codex creation, and
 snapshot/prompt/interrupt/stop for sessions created under that exact grant. It exposes no
 terminal, arbitrary command/argv/environment API, other-session history, tool approval,
-permission-mode change, file transfer, port forward, or peer-administration operation.
+permission-mode change, file transfer, port forward, or peer-administration operation. A
+full-access grant adds the commands above: anything the destination's user can do.
 Grants are directional. New hosts, reverse links and further destinations require explicit
 grants. No credentials or authority propagate through introductions. An agent's tool access
 can still exercise other access its OS user already holds.
@@ -129,7 +190,9 @@ host. File/context transfer and Git coordination are explicit. Destination vendo
 still apply.
 
 Peer grants and start reservations live in the destination-owned private `peers.json`.
-Native Codex outcomes use the adjacent private `peer-codex-receipts.json`. Older daemons
+Native Codex outcomes use the adjacent private `peer-codex-receipts.json`, and full access the
+adjacent private `peer-access.json`. An older daemon never reads that file, so rolling back leaves
+every grant at Start agents. Older daemons
 can still read the grants and replay an explicit refusal for a Codex reservation.
 The files store public identities, scope, session IDs and lifecycle receipts. Prompt and timeline
 bodies stay out of both files. The destination checks the peer's authenticated endpoint ID
