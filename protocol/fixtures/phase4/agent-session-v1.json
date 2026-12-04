@@ -87,6 +87,7 @@
      "route_id": "route-a"
     },
     "recent_prompt": "Fixture prompt naming the conversation",
+    "title": "Fixture title the agent gave the conversation",
     "revision": 10,
     "updated_at": 1700000010
    }

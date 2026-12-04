@@ -38,6 +38,9 @@ pub const MAX_TOKEN_BYTES: usize = 64;
 pub const MAX_OPAQUE_ID_BYTES: usize = 64;
 pub const MAX_WORKSPACE_DISPLAY_BYTES: usize = 256;
 pub const MAX_RECENT_PROMPT_BYTES: usize = 200;
+/// A conversation's own name is a short label, not a sentence: Claude Code's titles run about
+/// 50 bytes and Codex's thread names stop at 36 characters.
+pub const MAX_TITLE_BYTES: usize = 120;
 /// The model catalogue an adapter may publish, bounded so a vendor list cannot grow the snapshot
 /// without a decision here. A catalogue is a menu, not a database: sixteen rows is more than any
 /// pinned vendor offers today, and a longer one is refused rather than truncated so nobody is
@@ -573,6 +576,27 @@ impl DirectoryPreview {
     }
 }
 
+/// The one rule for a vendor's conversation name, applied by every reader and by `validate`: its
+/// first non-blank line, other control characters as spaces, trimmed and cut to
+/// `MAX_TITLE_BYTES` on a character boundary. A vendor name that leaves nothing is no name.
+/// Readers clean rather than reject because one malformed descriptor fails the whole list.
+pub(crate) fn bounded_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let cleaned: String = line
+        .chars()
+        .map(|c| {
+            if DirectoryPreview::invalid_text_character(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cut = crate::agent_session::truncate_on_char_boundary(cleaned.trim(), MAX_TITLE_BYTES);
+    let cut = cut.trim_end();
+    (!cut.is_empty()).then(|| cut.to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSessionDescriptor {
@@ -594,6 +618,12 @@ pub struct AgentSessionDescriptor {
     /// Absent when the session has no user message yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_prompt: Option<String>,
+    /// The agent's own name for this conversation: the title Claude Code keeps for a session
+    /// (the one `/rename` gave it, else the one Claude wrote), or Codex's thread name. One line,
+    /// bounded by `MAX_TITLE_BYTES`. Absent until the vendor names it, for vendors that keep no
+    /// name, and from older hosts; the phone then names the row by its workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_preview: Option<DirectoryPreview>,
     /// Present only while this row's vendor runs ahead of the host's grounding (Spec 017 §4.5).
@@ -621,6 +651,11 @@ impl AgentSessionDescriptor {
         }
         if let Some(prompt) = &self.recent_prompt
             && (prompt.is_empty() || prompt.len() > MAX_RECENT_PROMPT_BYTES)
+        {
+            return Err(AgentProtocolError::InvalidValue);
+        }
+        if let Some(title) = &self.title
+            && bounded_title(title).as_deref() != Some(title.as_str())
         {
             return Err(AgentProtocolError::InvalidValue);
         }
@@ -3430,6 +3465,7 @@ mod tests {
             ("adapter_token_bytes", MAX_TOKEN_BYTES),
             ("route_id_bytes", MAX_OPAQUE_ID_BYTES),
             ("recent_prompt_bytes", MAX_RECENT_PROMPT_BYTES),
+            ("title_bytes", MAX_TITLE_BYTES),
             ("model_catalogue_entries", MAX_MODEL_CATALOGUE_ENTRIES),
             ("model_id_bytes", MAX_MODEL_ID_BYTES),
             ("model_display_name_bytes", MAX_MODEL_DISPLAY_NAME_BYTES),

@@ -2150,12 +2150,13 @@ impl AgentSessionSupervisor {
     }
 
     pub(crate) fn list(&self) -> AgentSessionList {
-        self.list_with_prompt_reader(read_transcript_prompt)
+        self.list_with_readers(read_transcript_prompt, read_vendor_title)
     }
 
-    fn list_with_prompt_reader(
+    fn list_with_readers(
         &self,
         read_prompt: impl Fn(&str) -> Option<String>,
+        read_title: impl Fn(&TitleSource) -> Option<String>,
     ) -> AgentSessionList {
         // Capture each descriptor and the identity that supplied it together. Transcript I/O
         // enriches only this returned list; a later registration cannot be changed by the read.
@@ -2168,8 +2169,9 @@ impl AgentSessionSupervisor {
             .collect();
         let descriptors = rows
             .into_iter()
-            .map(|(mut descriptor, prompt)| {
+            .map(|(mut descriptor, prompt, title)| {
                 descriptor.recent_prompt = prompt.resolve(&read_prompt);
+                descriptor.title = title.as_ref().and_then(&read_title);
                 descriptor
             })
             .collect();
@@ -4500,7 +4502,9 @@ fn drift_note_for(registration: &NormalizedRegistration) -> Option<DriftNote> {
 
 mod directory_preview;
 
-fn descriptor_for(session: &LiveSession) -> (AgentSessionDescriptor, RecentPrompt) {
+fn descriptor_for(
+    session: &LiveSession,
+) -> (AgentSessionDescriptor, RecentPrompt, Option<TitleSource>) {
     let turn = session.visible_turn();
     let context_preview = directory_preview::for_session(session, &turn);
     let descriptor = AgentSessionDescriptor {
@@ -4519,6 +4523,7 @@ fn descriptor_for(session: &LiveSession) -> (AgentSessionDescriptor, RecentPromp
         terminal_fallback: session.snapshot.terminal_fallback.clone(),
         recent_prompt: None,
         // Filled in by the caller, which is the only place that can see both directories.
+        title: None,
         drift: session.snapshot.drift.clone(),
         revision: session.snapshot.revision,
         updated_at: session.updated_at,
@@ -4526,7 +4531,35 @@ fn descriptor_for(session: &LiveSession) -> (AgentSessionDescriptor, RecentPromp
     let prompt = recent_prompt_for(session, |text| {
         directory_preview::incoming(&session.snapshot.adapter.family, text).is_none()
     });
-    (descriptor, prompt)
+    (descriptor, prompt, TitleSource::for_session(session))
+}
+
+/// Where a conversation's own name is kept: by the vendor, on disk, under its own ID for the
+/// session. Read once the supervisor lock is released, like the transcript prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TitleSource {
+    ClaudeTranscript(String),
+    CodexSessionIndex(String),
+}
+
+impl TitleSource {
+    /// Only the vendors that name conversations; another adapter's upstream identity names
+    /// nothing in either store, and looking it up is wasted I/O.
+    fn for_session(session: &LiveSession) -> Option<Self> {
+        let id = session.upstream_identity.clone();
+        match session.snapshot.adapter.family.as_str() {
+            "Claude" => Some(Self::ClaudeTranscript(id)),
+            "Codex" => Some(Self::CodexSessionIndex(id)),
+            _ => None,
+        }
+    }
+}
+
+fn read_vendor_title(source: &TitleSource) -> Option<String> {
+    match source {
+        TitleSource::ClaudeTranscript(id) => crate::claude_transcript::session_title(id),
+        TitleSource::CodexSessionIndex(id) => crate::codex_session_index::thread_name(id),
+    }
 }
 
 /// Undoes `note_bridge_attention` once the conversation actually moves again.
@@ -5230,20 +5263,33 @@ mod tests {
         registration.adapter_family = "Claude".into();
         let original_turn = registration.turn.clone();
         let registered = supervisor.register_new(registration, None).unwrap();
-        let listed = supervisor.list_with_prompt_reader(|upstream| {
-            assert_eq!(upstream, "fixture-upstream-a");
-            assert!(
-                supervisor.inner.try_lock().is_some(),
-                "transcript I/O blocks other sessions"
-            );
-            supervisor
-                .note_bridge_turn(
-                    &registered.session_id,
-                    TurnState::Completed { run_id: None },
-                )
-                .unwrap();
-            Some("Recovered topic".into())
-        });
+        let listed = supervisor.list_with_readers(
+            |upstream| {
+                assert_eq!(upstream, "fixture-upstream-a");
+                assert!(
+                    supervisor.inner.try_lock().is_some(),
+                    "transcript I/O blocks other sessions"
+                );
+                supervisor
+                    .note_bridge_turn(
+                        &registered.session_id,
+                        TurnState::Completed { run_id: None },
+                    )
+                    .unwrap();
+                Some("Recovered topic".into())
+            },
+            |source| {
+                assert_eq!(
+                    source,
+                    &TitleSource::ClaudeTranscript("fixture-upstream-a".into())
+                );
+                assert!(
+                    supervisor.inner.try_lock().is_some(),
+                    "title I/O blocks other sessions"
+                );
+                Some("Recovered title".into())
+            },
+        );
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.sessions[0].session_id, registered.session_id);
         assert_eq!(listed.sessions[0].turn, original_turn);
@@ -5254,6 +5300,57 @@ mod tests {
         assert_eq!(
             listed.sessions[0].recent_prompt.as_deref(),
             Some("Recovered topic")
+        );
+        assert_eq!(listed.sessions[0].title.as_deref(), Some("Recovered title"));
+        listed.sessions[0].validate().unwrap();
+    }
+
+    /// Claude and Codex rows ask their own vendor's store under the vendor's ID; every other
+    /// adapter keeps no name, so it is never looked up and its row carries none.
+    #[test]
+    fn a_title_is_looked_up_only_where_the_vendor_keeps_one() {
+        let tmp = tempdir().unwrap();
+        let supervisor = supervisor(&tmp.path().join("metadata.json"));
+        // One live session per process: each row needs its own (fake, never-swept) pid.
+        for (nonce, upstream, family, pid) in [
+            ("title-claude", "upstream-claude", "Claude", 4_000_000_001),
+            ("title-codex", "upstream-codex", "Codex", 4_000_000_002),
+            ("title-pi", "upstream-pi", "Pi", 4_000_000_003),
+        ] {
+            let mut registration = registration_with(nonce, upstream, pid);
+            registration.adapter_family = family.into();
+            supervisor.register_new(registration, None).unwrap();
+        }
+        let asked = Mutex::new(Vec::new());
+        let listed = supervisor.list_with_readers(
+            |_| None,
+            |source| {
+                asked.lock().push(source.clone());
+                Some(format!("{source:?}"))
+            },
+        );
+        let mut asked = asked.into_inner();
+        asked.sort_by_key(|source| format!("{source:?}"));
+        assert_eq!(
+            asked,
+            vec![
+                TitleSource::ClaudeTranscript("upstream-claude".into()),
+                TitleSource::CodexSessionIndex("upstream-codex".into()),
+            ]
+        );
+        let pi = listed
+            .sessions
+            .iter()
+            .find(|row| row.adapter_family == "Pi")
+            .unwrap();
+        assert_eq!(pi.title, None);
+        assert_eq!(
+            listed
+                .sessions
+                .iter()
+                .filter(|row| row.title.is_some())
+                .count(),
+            2
         );
     }
 

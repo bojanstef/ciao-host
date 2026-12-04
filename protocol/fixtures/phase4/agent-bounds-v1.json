@@ -19,6 +19,7 @@
   "adapter_token_bytes": 64,
   "route_id_bytes": 64,
   "recent_prompt_bytes": 200,
+  "title_bytes": 120,
   "model_catalogue_entries": 16,
   "model_id_bytes": 64,
   "model_display_name_bytes": 48,
