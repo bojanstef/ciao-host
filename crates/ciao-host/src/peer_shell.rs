@@ -751,10 +751,28 @@ mod tests {
         destination: Arc<RuntimeState>,
         client: Endpoint,
         host: Endpoint,
+        /// The source's grant on the destination, as first given.
+        grant: Incoming,
+        /// The source daemon's socket, where `ciao` run with `HOME` = `cli_home` looks for it.
         socket: PathBuf,
+        cli_home: PathBuf,
+    }
+
+    /// Where the CLI looks for its daemon under `home`, with no XDG variables set.
+    fn cli_paths(home: &Path) -> crate::storage::CiaoPaths {
+        #[cfg(target_os = "linux")]
+        return crate::storage::CiaoPaths::for_linux_home(home, None, None, None);
+        #[cfg(not(target_os = "linux"))]
+        crate::storage::CiaoPaths::for_home(home)
     }
 
     async fn lab(alpns: Vec<Vec<u8>>, access: PeerAccess) -> Lab {
+        lab_within(alpns, access, None).await
+    }
+
+    /// With `idle`, the destination serves peer-shell connections with that idle limit
+    /// instead of [`peers::INBOUND_IDLE`].
+    async fn lab_within(alpns: Vec<Vec<u8>>, access: PeerAccess, idle: Option<Duration>) -> Lab {
         let lookup = MemoryLookup::new();
         let host = endpoint(alpns, &lookup).await;
         let client = endpoint(Vec::new(), &lookup).await;
@@ -762,23 +780,25 @@ mod tests {
         let homes = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
+            // macOS caps a socket path at 104 bytes, and the default temporary directory is long.
+            tempfile::Builder::new().tempdir_in("/tmp").unwrap(),
         );
         let destination =
             super::super::tests::test_state(host.id(), &homes.0.path().join("paired.json"));
-        let grant = "grant-laptop".to_owned();
+        let incoming = Incoming {
+            peer: Descriptor {
+                endpoint_id: client.id().to_string(),
+                name: "Laptop".into(),
+            },
+            grant_id: "grant-laptop".into(),
+            issuer: host.id().to_string(),
+            scope: GrantScope::All,
+        };
+        let grant = incoming.grant_id.clone();
         destination
             .peers
             .change(|s| {
-                s.incoming.push(Incoming {
-                    peer: Descriptor {
-                        endpoint_id: client.id().to_string(),
-                        name: "Laptop".into(),
-                    },
-                    grant_id: grant.clone(),
-                    issuer: host.id().to_string(),
-                    scope: GrantScope::All,
-                });
+                s.incoming.push(incoming.clone());
                 if access == PeerAccess::Full {
                     s.full.insert(grant.clone());
                 }
@@ -804,16 +824,26 @@ mod tests {
             let (host, destination) = (host.clone(), destination.clone());
             async move {
                 while let Some(incoming) = host.accept().await {
-                    if let Ok(connection) = incoming.await {
-                        tokio::spawn(super::super::handle_authenticated_connection(
-                            connection,
-                            destination.clone(),
-                        ));
+                    let Ok(connection) = incoming.await else {
+                        continue;
+                    };
+                    match idle {
+                        Some(idle) if connection.alpn() == wire::ALPN => {
+                            tokio::spawn(serve_within(connection, destination.clone(), idle));
+                        }
+                        _ => {
+                            tokio::spawn(super::super::handle_authenticated_connection(
+                                connection,
+                                destination.clone(),
+                            ));
+                        }
                     }
                 }
             }
         });
-        let socket = homes.2.path().join("ciao.sock");
+        let cli_home = homes.2.path().to_owned();
+        let socket = cli_paths(&cli_home).socket_file;
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let listener = super::super::bind_local_socket(&socket).await.unwrap();
         tokio::spawn(super::super::serve_ipc(listener, client.clone(), source));
         Lab {
@@ -821,17 +851,23 @@ mod tests {
             destination,
             client,
             host,
+            grant: incoming,
             socket,
+            cli_home,
+        }
+    }
+
+    fn program(kind: Kind, argv: &[&str]) -> wire::Request {
+        wire::Request {
+            kind,
+            argv: Some(argv.iter().map(|a| (*a).to_owned()).collect()),
+            cwd: None,
+            pty: (kind == Kind::Shell).then_some(wire::PtySize { cols: 80, rows: 24 }),
         }
     }
 
     fn exec(argv: &[&str]) -> wire::Request {
-        wire::Request {
-            kind: Kind::Exec,
-            argv: Some(argv.iter().map(|a| (*a).to_owned()).collect()),
-            cwd: None,
-            pty: None,
-        }
+        program(Kind::Exec, argv)
     }
 
     /// Run to the end with `input` (or `-n`), collecting stdout and stderr.
@@ -1035,73 +1071,187 @@ mod tests {
     #[tokio::test]
     async fn peer_hangup_is_sighup_only_and_nohup_survives_it() {
         let lab = lab(daemon_alpns(), PeerAccess::Full).await;
-        let mut program = start(
-            &lab.socket,
-            exec(&[
-                "sh",
-                "-c",
-                // Reported only once nohup has made the hangup ignored and become `sleep`.
-                "nohup sleep 60 >/dev/null 2>&1 & pid=$!; \
-                 until ps -o comm= -p $pid | grep -q sleep; do :; done; \
-                 echo $$ $pid; while :; do sleep 1; done",
-            ]),
-        );
-        let pids: Vec<i32> = program
-            .line()
-            .await
-            .split(' ')
-            .map(|pid| pid.parse().unwrap())
-            .collect();
-        let (shell, survivor) = (pids[0], pids[1]);
-        assert_eq!(lab.destination.peers.shells.running().len(), 1);
-        program.controls.send(Control::HangUp(130)).await.unwrap();
-        assert_eq!(program.outcome().await, Outcome::Status(130));
-        until(|| !alive(shell)).await;
-        until(|| lab.destination.peers.shells.running().is_empty()).await;
-        // D2: nothing follows the hangup, so what ignores it keeps running.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(alive(survivor), "nohup did not survive the hangup");
-        let _ = kill(Pid::from_raw(survivor), Sig::SIGKILL);
+        // A pipe-backed program is hung up by the daemon, a terminal by closing it: both paths.
+        for kind in [Kind::Exec, Kind::Shell] {
+            let mut program = start(
+                &lab.socket,
+                program(
+                    kind,
+                    &[
+                        "sh",
+                        "-c",
+                        // Reported only once nohup has made the hangup ignored and become `sleep`.
+                        "nohup sleep 60 >/dev/null 2>&1 & pid=$!; \
+                         until ps -o comm= -p $pid | grep -q sleep; do :; done; \
+                         echo $$ $pid; while :; do sleep 1; done",
+                    ],
+                ),
+            );
+            let pids: Vec<i32> = program
+                .line()
+                .await
+                .split(' ')
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+            let (shell, survivor) = (pids[0], pids[1]);
+            assert_eq!(lab.destination.peers.shells.running().len(), 1);
+            program.controls.send(Control::HangUp(130)).await.unwrap();
+            assert_eq!(program.outcome().await, Outcome::Status(130));
+            until(|| !alive(shell)).await;
+            until(|| lab.destination.peers.shells.running().is_empty()).await;
+            // D2: nothing follows the hangup, so what ignores it keeps running.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                alive(survivor),
+                "{kind:?}: nohup did not survive the hangup"
+            );
+            let _ = kill(Pid::from_raw(survivor), Sig::SIGKILL);
+        }
         lab.client.close().await;
         lab.host.close().await;
     }
 
     #[tokio::test]
     async fn peer_revocation_and_narrowing_hang_up_at_once_and_refuse_later_opens() {
-        for narrow in [false, true] {
-            let lab = lab(daemon_alpns(), PeerAccess::Full).await;
-            let mut program = start(&lab.socket, exec(&["sh", "-c", "echo $$; exec sleep 60"]));
-            let pid: i32 = program.line().await.parse().unwrap();
-            let source = lab.client.id().to_string();
-            {
-                let _effects = lab.destination.peers.effects.lock().await;
-                if narrow {
-                    lab.destination
-                        .peers
-                        .change(|s| {
-                            s.full.clear();
-                            Ok(())
-                        })
-                        .unwrap();
-                } else {
-                    lab.destination.peers.revoke(&source).unwrap();
+        for kind in [Kind::Exec, Kind::Shell] {
+            for narrow in [false, true] {
+                let case = format!("{kind:?} narrow={narrow}");
+                let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+                let mut running = start(
+                    &lab.socket,
+                    program(kind, &["sh", "-c", "echo $$; exec sleep 60"]),
+                );
+                let pid: i32 = running.line().await.parse().unwrap();
+                let source = lab.client.id().to_string();
+                {
+                    let _effects = lab.destination.peers.effects.lock().await;
+                    if narrow {
+                        lab.destination
+                            .peers
+                            .change(|s| {
+                                s.full.clear();
+                                Ok(())
+                            })
+                            .unwrap();
+                    } else {
+                        lab.destination.peers.revoke(&source).unwrap();
+                    }
                 }
+                assert_eq!(
+                    running.outcome().await,
+                    Outcome::Failed("connection_lost".into()),
+                    "{case}"
+                );
+                until(|| !alive(pid)).await;
+                until(|| lab.destination.peers.shells.running().is_empty()).await;
+                let (outcome, _, _) = run(&lab.socket, exec(&["true"]), None).await;
+                assert_eq!(outcome, Outcome::Failed("access_denied".into()), "{case}");
+                // Given back, it works on the first try: no closed connection is reused.
+                lab.destination
+                    .peers
+                    .change(|s| {
+                        if s.incoming.is_empty() {
+                            s.incoming.push(lab.grant.clone());
+                        }
+                        s.full.insert(lab.grant.grant_id.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                let (outcome, out, _) = run(&lab.socket, exec(&["echo", "back"]), None).await;
+                assert_eq!(
+                    (outcome, out),
+                    (Outcome::Status(0), b"back\n".to_vec()),
+                    "{case}"
+                );
+                lab.client.close().await;
+                lab.host.close().await;
             }
-            assert_eq!(
-                program.outcome().await,
-                Outcome::Failed("connection_lost".into())
-            );
-            until(|| !alive(pid)).await;
-            until(|| lab.destination.peers.shells.running().is_empty()).await;
-            let (outcome, _, _) = run(&lab.socket, exec(&["true"]), None).await;
-            assert_eq!(
-                outcome,
-                Outcome::Failed("access_denied".into()),
-                "narrow={narrow}"
-            );
-            lab.client.close().await;
-            lab.host.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn peer_programs_outlive_every_idle_clock_while_they_run() {
+        // The destination's idle limit is one second here; QUIC's is 15 s and the source stops
+        // reusing an idle connection after 20 s. A silent program outlasts all three.
+        let lab = lab_within(
+            daemon_alpns(),
+            PeerAccess::Full,
+            Some(Duration::from_secs(1)),
+        )
+        .await;
+        let silent = Duration::from_secs(22);
+        assert!(silent > peers::OUTBOUND_IDLE + Duration::from_secs(1));
+        let mut quiet = start(
+            &lab.socket,
+            exec(&["sh", "-c", "echo up; sleep 22; echo still-here; exit 4"]),
+        );
+        assert_eq!(quiet.line().await, "up");
+        tokio::time::sleep(peers::OUTBOUND_IDLE + Duration::from_secs(1)).await;
+        // Another program meanwhile shares the connection and leaves the first one alone.
+        let (outcome, out, _) = run(&lab.socket, exec(&["echo", "beside"]), None).await;
+        assert_eq!((outcome, out), (Outcome::Status(0), b"beside\n".to_vec()));
+        assert_eq!(quiet.line().await, "still-here");
+        assert_eq!(quiet.outcome().await, Outcome::Status(4));
+        lab.client.close().await;
+        lab.host.close().await;
+    }
+
+    #[tokio::test]
+    async fn peer_shell_connection_with_nothing_running_closes_when_idle() {
+        let lab = lab_within(
+            daemon_alpns(),
+            PeerAccess::Full,
+            Some(Duration::from_secs(1)),
+        )
+        .await;
+        let connection = lab.client.connect(lab.host.id(), wire::ALPN).await.unwrap();
+        let reason = timeout(Duration::from_secs(10), connection.closed())
+            .await
+            .expect("an idle connection closes");
+        assert!(
+            matches!(&reason, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                if close.error_code == VarInt::from_u32(0)),
+            "{reason:?}"
+        );
+        lab.client.close().await;
+        lab.host.close().await;
+    }
+
+    #[tokio::test]
+    async fn peer_shell_resizes_and_runs_the_account_shell_without_argv() {
+        let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+        let mut sized = start(
+            &lab.socket,
+            program(
+                Kind::Shell,
+                &[
+                    "sh",
+                    "-c",
+                    "trap 'stty size' WINCH; echo ready; while :; do sleep 0.1; done",
+                ],
+            ),
+        );
+        assert_eq!(sized.line().await, "ready");
+        sized
+            .controls
+            .send(Control::Resize(crate::host_protocol::Dimensions {
+                cols: 100,
+                rows: 30,
+                pixel_width: 0,
+                pixel_height: 0,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sized.line().await, "30 100");
+        sized.controls.send(Control::HangUp(130)).await.unwrap();
+        assert_eq!(sized.outcome().await, Outcome::Status(130));
+        // No argv: the account's own interactive login shell, typed into.
+        let mut default = program(Kind::Shell, &[]);
+        default.argv = None;
+        let (outcome, _, _) = run(&lab.socket, default, Some(b"exit 3\n".to_vec())).await;
+        assert_eq!(outcome, Outcome::Status(3));
+        lab.client.close().await;
+        lab.host.close().await;
     }
 
     #[tokio::test]
@@ -1240,5 +1390,215 @@ mod tests {
         });
         let (outcome, _, _) = run(&socket, exec(&["true"]), None).await;
         assert_eq!(outcome, Outcome::Failed("update_daemon".into()));
+    }
+
+    /// `target/debug/ciao`, beside this test binary's `deps` directory.
+    fn ciao_binary() -> PathBuf {
+        let test = std::env::current_exe().unwrap();
+        test.parent().unwrap().parent().unwrap().join("ciao")
+    }
+
+    #[tokio::test]
+    #[ignore = "runs target/debug/ciao, which `cargo test -p ciao-host` (not --lib) builds first"]
+    async fn peer_cli_binary_exits_and_signals_as_ssh_does() {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt as _;
+        let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+        let ciao = |args: &[&str]| {
+            let mut command = tokio::process::Command::new(ciao_binary());
+            command
+                .arg("peers")
+                .args(args)
+                .env("HOME", &lab.cli_home)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            command
+        };
+        let wait = |child: tokio::process::Child| async move {
+            timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("the CLI exits within ten seconds")
+                .unwrap()
+        };
+
+        // Everything printed arrives before the status, which is the program's own.
+        let out = wait(
+            ciao(&[
+                "exec",
+                "--host",
+                "Build",
+                "--",
+                "sh",
+                "-c",
+                "head -c 3000000 /dev/zero; echo oops >&2; exit 6",
+            ])
+            .spawn()
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(6));
+        assert_eq!(out.stdout.len(), 3_000_000);
+        assert_eq!(out.stderr, b"oops\n");
+
+        // Standard input reaches the program and ends it; with -n there is none to wait for.
+        let mut child = ciao(&["exec", "--host", "Build", "--", "cat"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"typed").await.unwrap();
+        drop(stdin);
+        let out = wait(child).await;
+        assert_eq!(
+            (out.status.code(), out.stdout),
+            (Some(0), b"typed".to_vec())
+        );
+        let mut child = ciao(&["exec", "-n", "--host", "Build", "--", "cat"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let held = child.stdin.take();
+        assert_eq!(wait(child).await.status.code(), Some(0));
+        drop(held);
+
+        // Ciao's own failure: 255 and one JSON line, whatever the program would have said.
+        let out = wait(
+            ciao(&["exec", "--host", "Nowhere", "--", "true"])
+                .spawn()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(255));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(error["error"].is_string(), "{error}");
+        let out = wait(ciao(&["shell", "--host", "Build"]).spawn().unwrap()).await;
+        assert_eq!(out.status.code(), Some(255));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "not_a_terminal");
+
+        // A reader that leaves is SIGPIPE's 141, and the program is hung up with it.
+        let mut child = ciao(&["exec", "--host", "Build", "--", "yes"])
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut some = [0_u8; 4096];
+        stdout.read_exact(&mut some).await.unwrap();
+        drop(stdout);
+        assert_eq!(wait(child).await.status.code(), Some(141));
+        until(|| lab.destination.peers.shells.running().is_empty()).await;
+
+        // Ctrl-C is the program's; a second one hangs up. SIGTERM hangs up at once.
+        for (signals, status) in [
+            (vec![Sig::SIGINT, Sig::SIGINT], 130),
+            (vec![Sig::SIGTERM], 143),
+        ] {
+            let mut child = ciao(&[
+                "exec",
+                "--host",
+                "Build",
+                "--",
+                "sh",
+                "-c",
+                "trap 'echo got-int' INT; echo ready; while :; do sleep 1; done",
+            ])
+            .spawn()
+            .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut next = async || {
+                timeout(Duration::from_secs(10), lines.next_line())
+                    .await
+                    .expect("a line within ten seconds")
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(next().await, "ready");
+            let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+            for (index, signal) in signals.iter().enumerate() {
+                kill(pid, *signal).unwrap();
+                if index + 1 < signals.len() {
+                    assert_eq!(next().await, "got-int");
+                }
+            }
+            let status_of = timeout(Duration::from_secs(10), child.wait())
+                .await
+                .expect("the CLI exits within ten seconds")
+                .unwrap();
+            assert_eq!(status_of.code(), Some(status), "{signals:?}");
+            until(|| lab.destination.peers.shells.running().is_empty()).await;
+        }
+
+        // A terminal: its size goes along, and a resize follows. Raw mode passes Ctrl-C through.
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(portable_pty::PtySize {
+                rows: 33,
+                cols: 101,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new(ciao_binary());
+        command.args([
+            "peers",
+            "shell",
+            "--host",
+            "Build",
+            "--",
+            "sh",
+            "-c",
+            "stty size; trap 'echo got-int' INT; trap 'stty size; exit 5' WINCH; \
+             echo ready; while :; do sleep 0.1; done",
+        ]);
+        command.env("HOME", &lab.cli_home);
+        command.env_remove("XDG_CONFIG_HOME");
+        command.env_remove("XDG_STATE_HOME");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+        let (seen, mut screen) = mpsc::unbounded_channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            while let Ok(count @ 1..) = std::io::Read::read(&mut reader, &mut buffer) {
+                if seen.send(buffer[..count].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut text = String::new();
+        let mut expect = async |needle: &str| {
+            timeout(Duration::from_secs(10), async {
+                while !text.contains(needle) {
+                    let bytes = screen.recv().await.expect("the terminal stays open");
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{needle:?} never appeared in {text:?}"));
+        };
+        expect("33 101").await;
+        expect("ready").await;
+        std::io::Write::write_all(&mut writer, &[0x03]).unwrap();
+        expect("got-int").await;
+        pair.master
+            .resize(portable_pty::PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        expect("40 120").await;
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.exit_code(), 5);
+        lab.client.close().await;
+        lab.host.close().await;
     }
 }
