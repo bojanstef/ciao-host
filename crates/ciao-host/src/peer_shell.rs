@@ -1392,10 +1392,137 @@ mod tests {
         assert_eq!(outcome, Outcome::Failed("update_daemon".into()));
     }
 
+    /// Endless zeros, counting what was taken.
+    struct Endless(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tokio::io::AsyncRead for Endless {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let count = buf.remaining();
+            buf.put_slice(&vec![0; count]);
+            self.0
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_exec_waits_for_whichever_side_stops_reading() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt as _;
+        const OUTPUT: usize = 64 * 1024 * 1024;
+        // Far above every buffer on the way, and far below what an unbounded queue would take.
+        const CEILING: usize = 16 * 1024 * 1024;
+        let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("marker");
+        let marker_arg = marker.to_str().unwrap();
+
+        // Output: with nobody reading here, a program writing 64 MiB waits instead of finishing.
+        let script = format!("echo ready; head -c {OUTPUT} /dev/zero; : > \"$1\"");
+        let mut running = start(&lab.socket, exec(&["sh", "-c", &script, "sh", marker_arg]));
+        assert_eq!(running.line().await, "ready");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "the program wrote 64 MiB with no reader");
+        let mut rest = Vec::new();
+        timeout(
+            Duration::from_secs(60),
+            running.lines.read_to_end(&mut rest),
+        )
+        .await
+        .expect("the rest within a minute")
+        .unwrap();
+        assert_eq!(rest.len(), OUTPUT);
+        assert!(marker.exists());
+        assert_eq!(running.outcome().await, Outcome::Status(0));
+
+        // Input: a program that reads none of it holds the source at a bounded amount, and its
+        // exit still ends the command while input is left.
+        std::fs::remove_file(&marker).unwrap();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let (_controls, receiver) = mpsc::channel(1);
+        let (out, lines) = tokio::io::duplex(64 * 1024);
+        let mut lines = BufReader::new(lines);
+        let request = exec(&[
+            "sh",
+            "-c",
+            "echo ready; while [ ! -e \"$1\" ]; do sleep 0.1; done; exit 7",
+            "sh",
+            marker_arg,
+        ]);
+        let outcome = tokio::spawn({
+            let (socket, taken) = (lab.socket.clone(), taken.clone());
+            async move {
+                crate::peer_shell_cli::run(
+                    &socket,
+                    "Build",
+                    request,
+                    Some(Endless(taken)),
+                    out,
+                    tokio::io::sink(),
+                    receiver,
+                )
+                .await
+            }
+        });
+        let mut line = String::new();
+        timeout(Duration::from_secs(10), lines.read_line(&mut line))
+            .await
+            .expect("a line within ten seconds")
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        let settled = timeout(Duration::from_secs(10), async {
+            let mut last = usize::MAX;
+            loop {
+                let now = taken.load(Ordering::Relaxed);
+                assert!(
+                    now < CEILING,
+                    "{now} bytes taken for a program that reads none"
+                );
+                if now == last {
+                    return now;
+                }
+                last = now;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("input stops being taken");
+        assert!(settled > wire::MAX_BUFFERED_INPUT, "{settled}");
+        std::fs::write(&marker, b"").unwrap();
+        let outcome = timeout(Duration::from_secs(10), outcome)
+            .await
+            .expect("an outcome within ten seconds")
+            .unwrap();
+        assert_eq!(outcome, Outcome::Status(7));
+        lab.client.close().await;
+        lab.host.close().await;
+    }
+
     /// `target/debug/ciao`, beside this test binary's `deps` directory.
     fn ciao_binary() -> PathBuf {
         let test = std::env::current_exe().unwrap();
         test.parent().unwrap().parent().unwrap().join("ciao")
+    }
+
+    /// `ciao peers <args>` from the real binary, run as the user whose home is `home`.
+    fn cli(home: &Path, args: &[&str]) -> tokio::process::Command {
+        use std::process::Stdio;
+        let mut command = tokio::process::Command::new(ciao_binary());
+        command
+            .arg("peers")
+            .args(args)
+            .env("HOME", home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
     }
 
     #[tokio::test]
@@ -1404,20 +1531,7 @@ mod tests {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt as _;
         let lab = lab(daemon_alpns(), PeerAccess::Full).await;
-        let ciao = |args: &[&str]| {
-            let mut command = tokio::process::Command::new(ciao_binary());
-            command
-                .arg("peers")
-                .args(args)
-                .env("HOME", &lab.cli_home)
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_STATE_HOME")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            command
-        };
+        let ciao = |args: &[&str]| cli(&lab.cli_home, args);
         let wait = |child: tokio::process::Child| async move {
             timeout(Duration::from_secs(10), child.wait_with_output())
                 .await
@@ -1598,6 +1712,110 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 5);
+        lab.client.close().await;
+        lab.host.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "runs target/debug/ciao, which `cargo test -p ciao-host` (not --lib) builds first"]
+    async fn peer_cli_binary_sets_keeps_and_narrows_access() {
+        let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+        // The destination's own CLI, through the destination daemon's socket.
+        let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let socket = cli_paths(home.path()).socket_file;
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = super::super::bind_local_socket(&socket).await.unwrap();
+        tokio::spawn(super::super::serve_ipc(
+            listener,
+            lab.host.clone(),
+            lab.destination.clone(),
+        ));
+        let run = async |home: &Path, args: &[&str]| {
+            timeout(Duration::from_secs(10), cli(home, args).output())
+                .await
+                .expect("the CLI exits within ten seconds")
+                .unwrap()
+        };
+        let admin = async |args: &[&str]| {
+            let out = run(home.path(), args).await;
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let access = async |endpoint: &str| {
+            let out = run(home.path(), &["list"]).await;
+            assert!(out.status.success());
+            let listing: Value = serde_json::from_slice(&out.stdout).unwrap();
+            listing["incoming"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no incoming grants in {listing}"))
+                .iter()
+                .find(|grant| grant["peer"]["endpoint_id"] == endpoint)
+                .unwrap_or_else(|| panic!("no grant for {endpoint} in {listing}"))["access"]
+                .clone()
+        };
+
+        // A new grant is Start agents unless it says otherwise; leaving --access out keeps it.
+        let other = iroh::SecretKey::generate().public().to_string();
+        let third = iroh::SecretKey::generate().public().to_string();
+        admin(&[
+            "grant",
+            "--endpoint",
+            &other,
+            "--name",
+            "Other",
+            "--all",
+            "--access",
+            "full",
+        ])
+        .await;
+        assert_eq!(access(&other).await, "full");
+        admin(&["update", "--endpoint", &other, "--all"]).await;
+        assert_eq!(access(&other).await, "full");
+        admin(&[
+            "update",
+            "--endpoint",
+            &other,
+            "--all",
+            "--access",
+            "agents",
+        ])
+        .await;
+        assert_eq!(access(&other).await, "agents");
+        admin(&["update", "--endpoint", &other, "--all"]).await;
+        assert_eq!(access(&other).await, "agents");
+        admin(&["grant", "--endpoint", &third, "--name", "Third", "--all"]).await;
+        assert_eq!(access(&third).await, "agents");
+
+        // A level the CLI does not know changes nothing.
+        let source = lab.client.id().to_string();
+        let out = run(
+            home.path(),
+            &["update", "--endpoint", &source, "--all", "--access", "root"],
+        )
+        .await;
+        assert!(!out.status.success());
+        assert_eq!(access(&source).await, "full");
+
+        // What the destination's CLI sets is what the source meets.
+        let exec = async || run(&lab.cli_home, &["exec", "--host", "Build", "--", "true"]).await;
+        admin(&[
+            "update",
+            "--endpoint",
+            &source,
+            "--all",
+            "--access",
+            "agents",
+        ])
+        .await;
+        let out = exec().await;
+        assert_eq!(out.status.code(), Some(255));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"], "access_denied");
+        admin(&["update", "--endpoint", &source, "--all", "--access", "full"]).await;
+        assert_eq!(exec().await.status.code(), Some(0));
         lab.client.close().await;
         lab.host.close().await;
     }
