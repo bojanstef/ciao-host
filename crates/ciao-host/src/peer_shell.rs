@@ -703,9 +703,13 @@ fn lost(connection: &Connection) -> &'static str {
 /// Copy bytes both ways, unread: the destination checks every frame. The CLI leaving hangs up at
 /// once, not finished in order behind unread input. The destination ending its stream does too.
 async fn splice(stream: UnixStream, mut send: SendStream, mut recv: RecvStream) {
+    let Ok((stream, watch)) = watched(stream) else {
+        tear_down(&mut send, &mut recv);
+        return;
+    };
     let (mut local_read, mut local_write) = stream.into_split();
     tokio::select! {
-        () = forward_input(&mut local_read, &mut send) => {}
+        () = forward_input(&mut local_read, &mut send, &watch) => {}
         () = async {
             let _ = tokio::io::copy(&mut recv, &mut local_write).await;
             let _ = local_write.shutdown().await;
@@ -718,7 +722,7 @@ async fn splice(stream: UnixStream, mut send: SendStream, mut recv: RecvStream) 
 /// ended stops reading them; that ends only this direction, so the rest of the program's output,
 /// and then its exit, still reach the CLI. A program that reads no input holds a write here for
 /// as long as it runs, and the CLI leaving still hangs it up.
-async fn forward_input(local: &mut OwnedReadHalf, send: &mut SendStream) {
+async fn forward_input(local: &mut OwnedReadHalf, send: &mut SendStream, watch: &UnixStream) {
     let mut buffer = vec![0_u8; MAX_DATA_PAYLOAD];
     loop {
         let count = match local.read(&mut buffer).await {
@@ -728,23 +732,32 @@ async fn forward_input(local: &mut OwnedReadHalf, send: &mut SendStream) {
         tokio::select! {
             written = send.write_all(&buffer[..count]) => {
                 if written.is_err() {
-                    return left(local).await;
+                    return left(watch).await;
                 }
             }
-            () = left(local) => return,
+            () = left(watch) => return,
         }
     }
 }
 
+/// The socket, and a second registration of it that only watches for the CLI leaving. Waiting
+/// there consumes the watch's own readiness, never the reader's, so input left in the socket is
+/// still read once the destination takes it again.
+fn watched(stream: UnixStream) -> std::io::Result<(UnixStream, UnixStream)> {
+    let stream = stream.into_std()?;
+    let watch = stream.try_clone()?;
+    Ok((UnixStream::from_std(stream)?, UnixStream::from_std(watch)?))
+}
+
 /// Resolves once the CLI has closed its end of the socket, even with input of its still queued
 /// in front of the close, which nothing reads while the destination is not taking it.
-async fn left(local: &OwnedReadHalf) {
+async fn left(watch: &UnixStream) {
     loop {
-        match local.as_ref().ready(Interest::READABLE).await {
+        match watch.ready(Interest::READABLE).await {
             Ok(ready) if !ready.is_read_closed() => {
                 // Input already waiting is no news: wait for the next change. A close is never
                 // cleared, so one that lands meanwhile is seen on the next turn.
-                let _ = local.as_ref().try_io(Interest::READABLE, || {
+                let _ = watch.try_io(Interest::READABLE, || {
                     Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
                 });
             }
@@ -1534,6 +1547,41 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         let outcome = running.outcome().await;
         assert_eq!(outcome, Outcome::Status(7));
+        lab.client.close().await;
+        lab.host.close().await;
+    }
+
+    #[tokio::test]
+    async fn peer_exec_input_resumes_after_the_program_held_it_up() {
+        let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("marker");
+        let marker_arg = marker.to_str().unwrap();
+        // Straight through, then held up until the source stopped taking it, then read.
+        for (held, size) in [(false, 4 * 1024 * 1024_u64), (true, 32 * 1024 * 1024)] {
+            let script = if held {
+                "echo ready; while [ ! -e \"$1\" ]; do sleep 0.1; done; wc -c"
+            } else {
+                "echo ready; wc -c"
+            };
+            let taken = Arc::new(AtomicUsize::new(0));
+            let mut running = launch(
+                &lab.socket,
+                exec(&["sh", "-c", script, "sh", marker_arg]),
+                Some(Endless(taken.clone()).take(size)),
+            );
+            assert_eq!(running.line().await, "ready");
+            if held {
+                settled(&taken).await;
+                std::fs::write(&marker, b"").unwrap();
+            }
+            assert_eq!(
+                running.line().await.trim(),
+                size.to_string(),
+                "held: {held}"
+            );
+            assert_eq!(running.outcome().await, Outcome::Status(0));
+        }
         lab.client.close().await;
         lab.host.close().await;
     }
