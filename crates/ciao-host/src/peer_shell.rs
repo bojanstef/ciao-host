@@ -700,18 +700,34 @@ fn lost(connection: &Connection) -> &'static str {
     access_code(super::peer::close_error(connection.close_reason()).unwrap_or("connection_lost"))
 }
 
-/// Copy bytes both ways, unread: the destination checks every frame. When either side ends, the
-/// other is hung up at once, not finished in order behind unread input.
+/// Copy bytes both ways, unread: the destination checks every frame. The CLI leaving hangs up at
+/// once, not finished in order behind unread input. The destination ending its stream does too.
 async fn splice(stream: UnixStream, mut send: SendStream, mut recv: RecvStream) {
     let (mut local_read, mut local_write) = stream.into_split();
     tokio::select! {
-        _ = tokio::io::copy(&mut local_read, &mut send) => {}
+        () = forward_input(&mut local_read, &mut send) => {}
         () = async {
             let _ = tokio::io::copy(&mut recv, &mut local_write).await;
             let _ = local_write.shutdown().await;
         } => {}
     }
     tear_down(&mut send, &mut recv);
+}
+
+/// The CLI's frames to the destination, until the CLI leaves. A destination whose program has
+/// ended stops reading them; that ends only this direction, so the rest of the program's output,
+/// and then its exit, still reach the CLI.
+async fn forward_input(local: &mut tokio::net::unix::OwnedReadHalf, send: &mut SendStream) {
+    let mut buffer = vec![0_u8; MAX_DATA_PAYLOAD];
+    loop {
+        let count = match local.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        if send.write_all(&buffer[..count]).await.is_err() {
+            return std::future::pending().await;
+        }
+    }
 }
 
 #[cfg(test)]
