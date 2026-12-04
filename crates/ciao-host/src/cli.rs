@@ -1529,6 +1529,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peers_start_asks_for_codex_unless_told_otherwise() {
+        let agent = |extra: &[&str]| {
+            let mut args = vec![
+                "ciao",
+                "peers",
+                "start",
+                "--host",
+                "h",
+                "--workspace",
+                "w",
+                "--request-id",
+                "r",
+            ];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Command::Peers {
+                    action: crate::peer_cli::Command::Start { agent, .. },
+                }) => agent,
+                other => panic!("not a peers start: {other:?}"),
+            }
+        };
+        assert_eq!(agent(&[]), crate::peers::PeerAgent::Codex);
+        assert_eq!(
+            agent(&["--agent", "claude"]),
+            crate::peers::PeerAgent::Claude
+        );
+    }
+
+    #[test]
     fn agent_usage_formats_the_shared_result_and_accepts_the_json_flag() {
         for (args, json) in [
             (vec!["ciao", "agent", "usage"], false),

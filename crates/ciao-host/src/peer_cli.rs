@@ -236,7 +236,9 @@ pub(crate) enum Command {
     },
     /// Start an agent in a workspace on a linked destination; reuse request-id to reconcile a lost reply
     Start {
-        #[arg(long, value_enum, default_value = "claude")]
+        /// Codex unless told otherwise. Current destinations refuse `claude`: managed Claude
+        /// was retired.
+        #[arg(long, value_enum, default_value = "codex")]
         agent: PeerAgent,
         #[arg(long)]
         host: String,

@@ -38,9 +38,9 @@ ciao peers interrupt --host 'Build Computer' <session-id> --request-id <another-
 ciao peers stop --host 'Build Computer' <session-id> --request-id <another-id>
 ```
 
-Any agent with shell access on the source can use these commands. Pass `--agent codex`.
-A destination no longer runs managed Claude, so `--agent claude` (also what an omitted
-`--agent` asks for) is refused with `managed_runtime_unavailable`. Both hosts need the new
+Any agent with shell access on the source can use these commands. `start` asks for Codex
+unless `--agent` says otherwise. A destination no longer runs managed Claude, so
+`--agent claude` is refused with `managed_runtime_unavailable`. Both hosts need the new
 CLI/daemon for Codex. A destination that supports it includes `codex` in the `agents` array
 returned by `workspaces`. Using `--agent codex` against an older destination returns
 `unsupported_peer_agent`.
