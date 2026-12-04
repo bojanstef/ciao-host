@@ -114,7 +114,11 @@ async fn admin(
             let store = state.peers.snapshot();
             description_result(state, store, projects.ok_or("internal_error")?)
         }
-        Admin::Grant { peer, scope } => {
+        Admin::Grant {
+            peer,
+            scope,
+            access,
+        } => {
             peer.validate().map_err(|_| "invalid_peer")?;
             if peer.endpoint_id == state.host_endpoint_id.to_string() {
                 return Err("self_link");
@@ -145,13 +149,20 @@ async fn admin(
                     return Err("peer_limit");
                 }
                 s.incoming.push(grant.clone());
+                if access == Some(peers::PeerAccess::Full) {
+                    s.full.insert(grant.grant_id.clone());
+                }
                 Ok(())
             })?;
             Ok(
                 json!({"peer": Descriptor { endpoint_id: state.host_endpoint_id.to_string(), name: state.host_info.display_name.clone() }, "grant_id": grant.grant_id}),
             )
         }
-        Admin::Update { endpoint_id, scope } => {
+        Admin::Update {
+            endpoint_id,
+            scope,
+            access,
+        } => {
             endpoint_id
                 .parse::<EndpointId>()
                 .map_err(|_| "invalid_peer")?;
@@ -175,6 +186,17 @@ async fn admin(
                     return Err("unknown_workspace");
                 }
                 grant.scope = scope;
+                let grant_id = grant.grant_id.clone();
+                // Narrowing closes this source's shell connections (`Peers::change`).
+                match access {
+                    Some(peers::PeerAccess::Full) => {
+                        s.full.insert(grant_id);
+                    }
+                    Some(peers::PeerAccess::Agents) => {
+                        s.full.remove(&grant_id);
+                    }
+                    None => {}
+                }
                 Ok(())
             })?;
             Ok(json!({"state":"updated"}))
@@ -240,7 +262,7 @@ fn description_result(
     loop {
         let result = json!({
             "peer": Descriptor { endpoint_id: state.host_endpoint_id.to_string(), name: state.host_info.display_name.clone() },
-            "incoming": &store.incoming, "outgoing": &store.outgoing,
+            "incoming": store.grant_views(), "outgoing": &store.outgoing,
             "workspaces": &workspaces, "scan_incomplete": incomplete,
             "admin_revision": peers::ADMIN_REVISION,
         });
@@ -1089,25 +1111,30 @@ async fn call(
 
 /// Send one request to a linked destination and say which protocol carried it. `action` may
 /// depend on that protocol; both forms are validated before anything is sent.
+/// The one outgoing link `host` names: its exact display name, or a prefix of its endpoint ID.
+pub(super) fn link(host: &str, state: &RuntimeState) -> Result<Outgoing, &'static str> {
+    if host.is_empty() || host.len() > 128 {
+        return Err("invalid_peer");
+    }
+    let mut matches = state
+        .peers
+        .snapshot()
+        .outgoing
+        .into_iter()
+        .filter(|l| l.peer.name == host || l.peer.endpoint_id.starts_with(host));
+    match (matches.next(), matches.next()) {
+        (Some(link), None) => Ok(link),
+        _ => Err("unknown_or_ambiguous_peer"),
+    }
+}
+
 async fn call_negotiated(
     host: &str,
     endpoint: &Endpoint,
     state: &Arc<RuntimeState>,
     action: impl Fn(PeerProtocol) -> Action,
 ) -> Result<(PeerProtocol, Value), &'static str> {
-    if host.is_empty() || host.len() > 128 {
-        return Err("invalid_peer");
-    }
-    let matches: Vec<Outgoing> = state
-        .peers
-        .snapshot()
-        .outgoing
-        .into_iter()
-        .filter(|l| l.peer.name == host || l.peer.endpoint_id.starts_with(host))
-        .collect();
-    let [link] = matches.as_slice() else {
-        return Err("unknown_or_ambiguous_peer");
-    };
+    let link = &link(host, state)?;
     let id: EndpointId = link.peer.endpoint_id.parse().map_err(|_| "invalid_peer")?;
     let request = |protocol| Request {
         v: 1,
@@ -1214,7 +1241,7 @@ async fn ask(connection: &Connection, request: &Request) -> Sent {
     )
 }
 
-fn connect_error(error: iroh::endpoint::ConnectError) -> &'static str {
+pub(super) fn connect_error(error: iroh::endpoint::ConnectError) -> &'static str {
     match error {
         iroh::endpoint::ConnectError::Connection { source, .. }
         | iroh::endpoint::ConnectError::Connecting {
@@ -1225,7 +1252,7 @@ fn connect_error(error: iroh::endpoint::ConnectError) -> &'static str {
     }
 }
 
-fn close_error(error: Option<ConnectionError>) -> Option<&'static str> {
+pub(super) fn close_error(error: Option<ConnectionError>) -> Option<&'static str> {
     match error {
         Some(ConnectionError::ApplicationClosed(close))
             if close.error_code == VarInt::from_u32(CONNECTION_AUTHORIZATION_DENIED) =>
@@ -2478,6 +2505,7 @@ mod tests {
                     name: "Source".into(),
                 },
                 scope: GrantScope::Selected(ids.clone()),
+                access: None,
             },
             None,
             &state,
@@ -3062,6 +3090,7 @@ for line in sys.stdin:
         Admin::Update {
             endpoint_id: source.to_string(),
             scope,
+            access: None,
         }
     }
 
@@ -3193,6 +3222,57 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn peer_admin_revision_3_sets_keeps_and_narrows_full_access() {
+        let (_temp, state, source, ids, _grant) = fixture().await;
+        let described = admin(Admin::Describe {}, None, &state).await.unwrap();
+        assert_eq!(described["admin_revision"], 3);
+        assert_eq!(described["incoming"][0]["access"], "agents");
+        let with = |access| Admin::Update {
+            endpoint_id: source.to_string(),
+            scope: GrantScope::Selected(ids.clone()),
+            access,
+        };
+        admin(with(Some(peers::PeerAccess::Full)), None, &state)
+            .await
+            .unwrap();
+        assert!(state.peers.full_access(source).is_some());
+        let described = admin(Admin::Describe {}, None, &state).await.unwrap();
+        assert_eq!(described["incoming"][0]["access"], "full");
+        // An older app's scope edit says nothing about the level, and keeps it.
+        admin(update(source, GrantScope::All), None, &state)
+            .await
+            .unwrap();
+        assert!(state.peers.full_access(source).is_some());
+        admin(with(Some(peers::PeerAccess::Agents)), None, &state)
+            .await
+            .unwrap();
+        assert!(state.peers.full_access(source).is_none());
+        // A grant can be full from the start, and an absent level is Start agents.
+        for (name, access) in [("Full", Some(peers::PeerAccess::Full)), ("Plain", None)] {
+            let other = iroh::SecretKey::generate().public();
+            admin(
+                Admin::Grant {
+                    peer: Descriptor {
+                        endpoint_id: other.to_string(),
+                        name: name.into(),
+                    },
+                    scope: GrantScope::All,
+                    access,
+                },
+                None,
+                &state,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                state.peers.full_access(other).is_some(),
+                access.is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn peer_all_projects_covers_every_resolvable_workspace_including_later_ones() {
         let (temp, state, source, ids, grant) = fixture().await;
         admin(update(source, GrantScope::All), None, &state)
@@ -3226,7 +3306,8 @@ for line in sys.stdin:
         assert!(!ids.iter().any(|id| id == peers::ALL_WORKSPACES));
         let description = admin(Admin::Describe {}, None, &state).await.unwrap();
         assert_eq!(description["incoming"][0]["workspace_ids"], json!(["all"]));
-        assert_eq!(description["admin_revision"], 2);
+        assert_eq!(description["incoming"][0]["access"], "agents");
+        assert_eq!(description["admin_revision"], 3);
 
         // A new grant can be all-projects from the start.
         let other = iroh::SecretKey::generate().public();
@@ -3237,6 +3318,7 @@ for line in sys.stdin:
                     name: "Other".into(),
                 },
                 scope: GrantScope::All,
+                access: None,
             },
             None,
             &state,
@@ -3364,6 +3446,7 @@ for line in sys.stdin:
                     name: "Source".into(),
                 },
                 scope: GrantScope::Selected(ids),
+                access: None,
             },
             None,
             &state,
@@ -3462,7 +3545,8 @@ for line in sys.stdin:
                         endpoint_id: source.to_string(),
                         name: "Source".into()
                     },
-                    scope: GrantScope::Selected(ids)
+                    scope: GrantScope::Selected(ids),
+                    access: None,
                 },
                 Some(phone),
                 &state
@@ -3987,6 +4071,7 @@ for line in sys.stdin:
                     name: "Other".into(),
                 },
                 scope: GrantScope::Selected(vec![ids[0].clone()]),
+                access: None,
             },
             None,
             &state,

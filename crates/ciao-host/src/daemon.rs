@@ -1,5 +1,7 @@
 #[path = "peer_daemon.rs"]
 mod peer;
+#[path = "peer_shell.rs"]
+mod peer_shell;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -321,10 +323,16 @@ impl RuntimeState {
         // Both terminal figures come from one guard. A second `self.active_ptys.lock()` further
         // down the struct literal deadlocks against this one: a temporary in a field initializer
         // lives until the whole expression ends, so the first guard is still held.
-        let (active_terminals, active_terminal_devices) = {
+        let (active_terminals, mut active_terminal_devices) = {
             let ptys = self.active_ptys.lock();
             (ptys.total, ptys.lease_devices())
         };
+        // Spec 035 §5.3: a full-access peer's program ends with this daemon, as a plain login
+        // shell does, so it counts as one, under the peer's short endpoint ID.
+        let peer_programs = self.peers.shells.running();
+        let active_terminals = active_terminals + peer_programs.len();
+        active_terminal_devices.extend(peer_programs.iter().map(|id| short_endpoint_text(id)));
+        active_terminal_devices.sort();
         DaemonStatus {
             v: PROTOCOL_VERSION,
             daemon: "running".into(),
@@ -633,6 +641,7 @@ fn endpoint_alpns() -> Vec<Vec<u8>> {
     [PAIRING_ALPN, HOST_ALPN]
         .into_iter()
         .chain(crate::peers::PeerProtocol::ACCEPTED.map(crate::peers::PeerProtocol::alpn))
+        .chain([crate::peer_shell_protocol::ALPN])
         .map(<[u8]>::to_vec)
         .collect()
 }
@@ -1238,8 +1247,7 @@ async fn serve_ipc(
                 let endpoint = endpoint.clone();
                 let state = state.clone();
                 tasks.spawn(async move {
-                    let _permit = permit;
-                    if let Err(error) = handle_ipc(stream, endpoint, state).await {
+                    if let Err(error) = handle_ipc(stream, endpoint, state, permit).await {
                         tracing::warn!("local IPC request failed: {error}");
                     }
                 });
@@ -1330,6 +1338,8 @@ async fn handle_ipc(
     mut stream: UnixStream,
     endpoint: Endpoint,
     state: Arc<RuntimeState>,
+    // Held until the reply is written; a peer program's socket gives it up (`peer_shell::local`).
+    slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let line = match read_ipc_request_line(&mut stream, IPC_IO_TIMEOUT).await? {
         Ok(line) => line,
@@ -1349,11 +1359,20 @@ async fn handle_ipc(
         }
     };
 
-    let response = match process_ipc_operation(request.operation, &endpoint, &state).await {
+    let operation = match request.operation {
+        // Spec 035 §6: the socket carries the program's frames from here on.
+        IpcOperation::Peers { body } if peer_shell::is_local_shell(&body) => {
+            return peer_shell::local(stream, &request.request_id, body, &endpoint, &state, slot)
+                .await;
+        }
+        operation => operation,
+    };
+    let response = match process_ipc_operation(operation, &endpoint, &state).await {
         Ok(result) => success_response(&request.request_id, result),
         Err((code, message)) => error_response(&request.request_id, code, &message),
     };
     write_ipc_response(&mut stream, &response, IPC_IO_TIMEOUT).await?;
+    drop(slot);
     Ok(())
 }
 
@@ -1569,6 +1588,7 @@ async fn handle_authenticated_connection(connection: Connection, state: Arc<Runt
         alpn if crate::peers::PeerProtocol::negotiated(alpn).is_some() => {
             peer::serve(connection, state).await;
         }
+        crate::peer_shell_protocol::ALPN => peer_shell::serve(connection, state).await,
         _ => connection.close(
             VarInt::from_u32(CONNECTION_PROTOCOL_VIOLATION),
             b"host protocol violation",

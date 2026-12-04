@@ -309,11 +309,7 @@ async fn send_request_within(
         .map_err(|_| IpcError::Timeout)?
 }
 
-async fn send_request_inner(
-    path: &Path,
-    mut operation: Value,
-    expected_pid: Option<i32>,
-) -> Result<Value, IpcError> {
+fn encode_request(mut operation: Value) -> Result<(String, Vec<u8>), IpcError> {
     let request_id = format!("{:032x}", rand::random::<u128>());
     let object = operation
         .as_object_mut()
@@ -326,26 +322,17 @@ async fn send_request_inner(
         return Err(IpcError::Oversized);
     }
     encoded.push(b'\n');
+    Ok((request_id, encoded))
+}
 
-    let mut stream = UnixStream::connect(path).await?;
-    if let Some(pid) = expected_pid {
-        let peer = stream.peer_cred()?;
-        if peer.pid() != Some(pid) || peer.uid() != nix::unistd::Uid::effective().as_raw() {
-            return Err(IpcError::Io(io::Error::other(
-                "the answering socket belongs to a different process than the installed service",
-            )));
-        }
-    }
-    stream.write_all(&encoded).await?;
-    let mut reader = BufReader::new(stream);
-    let response_bytes = read_bounded_line(&mut reader).await?;
-    let response: Value = serde_json::from_slice(&response_bytes)
+fn decode_response(response_bytes: &[u8], request_id: &str) -> Result<Value, IpcError> {
+    let response: Value = serde_json::from_slice(response_bytes)
         .map_err(|error| IpcError::Malformed(error.to_string()))?;
     let object = response
         .as_object()
         .ok_or_else(|| IpcError::Malformed("response must be an object".into()))?;
     if object.get("v").and_then(Value::as_u64) != Some(u64::from(PROTOCOL_VERSION))
-        || object.get("request_id").and_then(Value::as_str) != Some(request_id.as_str())
+        || object.get("request_id").and_then(Value::as_str) != Some(request_id)
     {
         return Err(IpcError::Malformed(
             "response version or request_id mismatch".into(),
@@ -371,6 +358,53 @@ async fn send_request_inner(
         }
         None => Err(IpcError::Malformed("response has invalid ok field".into())),
     }
+}
+
+async fn send_request_inner(
+    path: &Path,
+    operation: Value,
+    expected_pid: Option<i32>,
+) -> Result<Value, IpcError> {
+    let (request_id, encoded) = encode_request(operation)?;
+    let mut stream = UnixStream::connect(path).await?;
+    if let Some(pid) = expected_pid {
+        let peer = stream.peer_cred()?;
+        if peer.pid() != Some(pid) || peer.uid() != nix::unistd::Uid::effective().as_raw() {
+            return Err(IpcError::Io(io::Error::other(
+                "the answering socket belongs to a different process than the installed service",
+            )));
+        }
+    }
+    stream.write_all(&encoded).await?;
+    let mut reader = BufReader::new(stream);
+    let response_bytes = read_bounded_line(&mut reader).await?;
+    decode_response(&response_bytes, &request_id)
+}
+
+/// How long the daemon may take to reach a destination and start a program there.
+const PEER_SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The local socket once the daemon has started `ciao peers exec|shell`'s program (Spec 035
+/// §6). Frames pass both ways from here on, and `reader` keeps any that arrived behind the reply.
+pub(crate) struct PeerShellSocket {
+    pub reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    pub writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+/// Ask the daemon to run a program on a linked computer. Nothing is written after the request
+/// until the reply has come: the daemon reads the request line through a buffer it then drops.
+pub(crate) async fn open_peer_shell(path: &Path, body: Value) -> Result<PeerShellSocket, IpcError> {
+    timeout(PEER_SHELL_OPEN_TIMEOUT, async {
+        let (request_id, encoded) = encode_request(json!({"op":"peers", "body":body}))?;
+        let (read, mut writer) = UnixStream::connect(path).await?.into_split();
+        writer.write_all(&encoded).await?;
+        let mut reader = BufReader::new(read);
+        let line = read_bounded_line(&mut reader).await?;
+        decode_response(&line, &request_id)?;
+        Ok(PeerShellSocket { reader, writer })
+    })
+    .await
+    .map_err(|_| IpcError::Timeout)?
 }
 
 /// Revokes one paired device. `false` means it was already gone.

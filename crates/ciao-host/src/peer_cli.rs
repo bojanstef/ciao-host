@@ -11,7 +11,8 @@ use crate::{
     agent_protocol::MAX_PROMPT_BYTES,
     ipc,
     peers::{
-        Action, Admin, Descriptor, FollowMode, GrantScope, Outgoing, PeerAgent, SnapshotVersion,
+        Action, Admin, Descriptor, FollowMode, GrantScope, Outgoing, PeerAccess, PeerAgent,
+        SnapshotVersion,
     },
 };
 
@@ -212,6 +213,10 @@ pub(crate) enum Command {
         name: String,
         #[command(flatten)]
         scope: ScopeArgs,
+        /// `full` also lets that host run any program here as you (`peers exec`, `peers shell`),
+        /// read any file you can, and act as this host. Default: `agents`
+        #[arg(long, value_enum)]
+        access: Option<PeerAccess>,
     },
     /// Change which workspaces an existing incoming grant covers; its link stays valid
     Update {
@@ -219,6 +224,10 @@ pub(crate) enum Command {
         endpoint: String,
         #[command(flatten)]
         scope: ScopeArgs,
+        /// `full` or `agents`; left out, the grant keeps its level. Narrowing to `agents` hangs
+        /// up every program that host is running here
+        #[arg(long, value_enum)]
+        access: Option<PeerAccess>,
     },
     /// Remember the destination link JSON returned by `peers grant` (or introduced by the phone)
     Remember {
@@ -280,6 +289,34 @@ pub(crate) enum Command {
         #[arg(long)]
         request_id: String,
     },
+    /// Run a program on a linked computer, like `ssh HOST PROGRAM`; that computer must give this
+    /// one full access. Prints the program's output and exits with its status, or exits 255 with
+    /// a JSON line on stderr when Ciao could not run it
+    Exec {
+        #[arg(long)]
+        host: String,
+        /// An absolute directory there; the account's home when left out
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Send end of input at once, like `ssh -n`, for a caller whose stdin never closes
+        #[arg(short = 'n')]
+        no_stdin: bool,
+        /// The program and its arguments, after `--`
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Open a terminal on a linked computer, like `ssh -t HOST [PROGRAM]`; that computer must
+    /// give this one full access. Needs a terminal here
+    Shell {
+        #[arg(long)]
+        host: String,
+        /// An absolute directory there; the account's home when left out
+        #[arg(long)]
+        cwd: Option<String>,
+        /// A program to run instead of the login shell, after `--`
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
     /// Stop a worker created under this link; the conversation remains on the destination
     Stop {
         #[arg(long)]
@@ -291,17 +328,39 @@ pub(crate) enum Command {
 }
 
 pub(crate) async fn run(command: Command, socket: &Path) -> Result<()> {
+    // These print the program's own output and exit with its status. Exiting here, without
+    // unwinding, also leaves behind a stdin read that would otherwise keep the runtime alive.
+    let command = match command {
+        Command::Exec {
+            host,
+            cwd,
+            no_stdin,
+            argv,
+        } => {
+            std::process::exit(crate::peer_shell_cli::exec(socket, host, cwd, no_stdin, argv).await)
+        }
+        Command::Shell { host, cwd, argv } => {
+            std::process::exit(crate::peer_shell_cli::shell(socket, host, cwd, argv).await)
+        }
+        command => command,
+    };
     let body = match command {
+        Command::Exec { .. } | Command::Shell { .. } => unreachable!("exec and shell exit above"),
         Command::List => json!({"op":"admin", "action":Admin::Describe {}}),
         Command::Grant {
             endpoint,
             name,
             scope,
+            access,
         } => {
-            json!({"op":"admin", "action":Admin::Grant { peer:Descriptor {endpoint_id:endpoint, name}, scope:scope.into() }})
+            json!({"op":"admin", "action":Admin::Grant { peer:Descriptor {endpoint_id:endpoint, name}, scope:scope.into(), access }})
         }
-        Command::Update { endpoint, scope } => {
-            json!({"op":"admin", "action":Admin::Update { endpoint_id:endpoint, scope:scope.into() }})
+        Command::Update {
+            endpoint,
+            scope,
+            access,
+        } => {
+            json!({"op":"admin", "action":Admin::Update { endpoint_id:endpoint, scope:scope.into(), access }})
         }
         Command::Remember { file } => {
             let link: Outgoing = serde_json::from_slice(&read_bounded(&file, 4096)?)?;

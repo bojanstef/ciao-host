@@ -1,6 +1,6 @@
 //! Destination-owned delegation policy. Peers never enter the phone/shell allowlist.
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -39,6 +39,10 @@ pub(crate) const MAX_STARTS: usize = 256;
 pub(crate) const MAX_LIVE: usize = 2;
 pub(crate) const MAX_REPLY_BYTES: usize = crate::agent_protocol::MAX_AGENT_FRAME_BYTES + 1024;
 const MAX_STORE_BYTES: u64 = 512 * 1024;
+/// Programs one full-access source may run on this host at once (Spec 035 §3.1, D4).
+pub(crate) const MAX_SHELL_STREAMS_PER_SOURCE: usize = 8;
+/// Programs all full-access sources together may run on this host at once.
+pub(crate) const MAX_SHELL_STREAMS: usize = 32;
 
 /// The peer protocol a connection negotiated by ALPN. The TLS server picks, in the order of
 /// [`PeerProtocol::ACCEPTED`]; a source offers both in one handshake.
@@ -176,6 +180,123 @@ type KeptMap = std::sync::Arc<Mutex<std::collections::HashMap<EndpointId, Kept>>
 #[derive(Debug, Default)]
 pub(crate) struct OutboundConnections {
     kept: KeptMap,
+}
+
+type LaneMap = std::collections::HashMap<EndpointId, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+fn lane(lanes: &mut LaneMap, id: EndpointId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    if let Some(lane) = lanes.get(&id).and_then(std::sync::Weak::upgrade) {
+        return lane;
+    }
+    lanes.retain(|_, lane| lane.strong_count() > 0);
+    let lane = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    lanes.insert(id, std::sync::Arc::downgrade(&lane));
+    lane
+}
+
+/// The `ciao/peer-shell/1` connections this host admitted as a destination, and the programs
+/// running on them (Spec 035 §3.1).
+#[derive(Debug, Default)]
+pub(crate) struct ShellConnections {
+    inner: std::sync::Arc<Mutex<ShellState>>,
+}
+
+#[derive(Debug, Default)]
+struct ShellState {
+    connections: std::collections::HashMap<String, Vec<iroh::endpoint::Connection>>,
+    streams: std::collections::HashMap<String, usize>,
+}
+
+/// One running program's place within the limits. Dropping it frees the place.
+#[derive(Debug)]
+pub(crate) struct ShellStream {
+    inner: std::sync::Arc<Mutex<ShellState>>,
+    endpoint: String,
+}
+
+impl Drop for ShellStream {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        if let Some(count) = state.streams.get_mut(&self.endpoint) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.streams.remove(&self.endpoint);
+            }
+        }
+    }
+}
+
+impl ShellConnections {
+    /// Track a connection from `endpoint`. The caller holds the effects gate and has checked
+    /// full access. A source may hold no more connections than it may run programs.
+    pub fn admit(&self, endpoint: &str, connection: &iroh::endpoint::Connection) -> bool {
+        let mut state = self.inner.lock();
+        for held in state.connections.values_mut() {
+            held.retain(|c| c.close_reason().is_none());
+        }
+        state.connections.retain(|_, held| !held.is_empty());
+        let total: usize = state.connections.values().map(Vec::len).sum();
+        let held = state.connections.get(endpoint).map_or(0, Vec::len);
+        if held >= MAX_SHELL_STREAMS_PER_SOURCE || total >= MAX_SHELL_STREAMS {
+            return false;
+        }
+        state
+            .connections
+            .entry(endpoint.into())
+            .or_default()
+            .push(connection.clone());
+        true
+    }
+
+    /// Forget `connection` once it is done, unless a removal already did.
+    pub fn release(&self, endpoint: &str, connection: &iroh::endpoint::Connection) {
+        let mut state = self.inner.lock();
+        if let Some(held) = state.connections.get_mut(endpoint) {
+            held.retain(|c| c.stable_id() != connection.stable_id());
+            if held.is_empty() {
+                state.connections.remove(endpoint);
+            }
+        }
+    }
+
+    /// Close every connection from `endpoint`, whose full access was removed. Each program on
+    /// them is hung up by its stream.
+    pub fn close(&self, endpoint: &str) {
+        let held = self.inner.lock().connections.remove(endpoint);
+        for connection in held.unwrap_or_default() {
+            connection.close(
+                iroh::endpoint::VarInt::from_u32(
+                    crate::host_protocol::CONNECTION_AUTHORIZATION_DENIED,
+                ),
+                b"peer access revoked",
+            );
+        }
+    }
+
+    /// A place for one more program from `endpoint`, within both limits.
+    pub fn open_stream(&self, endpoint: &str) -> Option<ShellStream> {
+        let mut state = self.inner.lock();
+        let total: usize = state.streams.values().sum();
+        let held = state.streams.get(endpoint).copied().unwrap_or(0);
+        if held >= MAX_SHELL_STREAMS_PER_SOURCE || total >= MAX_SHELL_STREAMS {
+            return None;
+        }
+        *state.streams.entry(endpoint.into()).or_default() += 1;
+        Some(ShellStream {
+            inner: self.inner.clone(),
+            endpoint: endpoint.into(),
+        })
+    }
+
+    /// The source endpoint of each running program, once per program.
+    pub fn running(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .streams
+            .iter()
+            .flat_map(|(endpoint, count)| std::iter::repeat_n(endpoint.clone(), *count))
+            .collect()
+    }
 }
 
 /// One request's use of a kept connection. Dropping it ends the use.
@@ -367,6 +488,26 @@ pub(crate) struct Incoming {
     pub scope: GrantScope,
 }
 
+/// What an incoming grant allows (ADR 017, Spec 035 §2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeerAccess {
+    /// Spec 026's agent operations, in the grant's workspaces. Every grant starts here.
+    #[default]
+    Agents,
+    /// Start agents, plus running any program as this host's user over `ciao/peer-shell/1`.
+    Full,
+}
+
+/// An incoming grant as `describe` reports it from admin revision 3: the stored grant and its
+/// access level, which is stored apart from it.
+#[derive(Debug, Serialize)]
+pub(crate) struct GrantView<'a> {
+    #[serde(flatten)]
+    pub grant: &'a Incoming,
+    pub access: PeerAccess,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Outgoing {
@@ -442,11 +583,51 @@ pub(crate) struct Store {
     pub incoming: Vec<Incoming>,
     pub outgoing: Vec<Outgoing>,
     pub starts: Vec<StartRecord>,
+    /// The incoming grant IDs with full access. Kept in `peer-access.json`, never in
+    /// `peers.json`: that file denies unknown fields, and a daemon that cannot load it does not
+    /// start, so a rolled-back daemon must find nothing new there (Spec 035 §2).
+    #[serde(skip)]
+    pub full: BTreeSet<String>,
 }
 
 impl Store {
+    pub fn access(&self, grant: &Incoming) -> PeerAccess {
+        if self.full.contains(&grant.grant_id) {
+            PeerAccess::Full
+        } else {
+            PeerAccess::Agents
+        }
+    }
+
+    pub fn grant_views(&self) -> Vec<GrantView<'_>> {
+        self.incoming
+            .iter()
+            .map(|grant| GrantView {
+                grant,
+                access: self.access(grant),
+            })
+            .collect()
+    }
+
+    /// Full access survives only on a grant that still exists. A new grant has a new ID, so it
+    /// never inherits an entry left by an older one.
+    fn prune_access(&mut self) {
+        let live: HashSet<&str> = self.incoming.iter().map(|g| g.grant_id.as_str()).collect();
+        self.full.retain(|id| live.contains(id.as_str()));
+    }
+
+    /// Endpoints whose grant had full access here and has none in `next`.
+    fn lost_full_access(&self, next: &Self) -> Vec<String> {
+        self.incoming
+            .iter()
+            .filter(|g| self.full.contains(&g.grant_id) && !next.full.contains(&g.grant_id))
+            .map(|g| g.peer.endpoint_id.clone())
+            .collect()
+    }
+
     fn disk_records(&self) -> (Self, Vec<StartRecord>) {
         let mut authority = self.clone();
+        authority.full.clear();
         let mut codex_receipts = Vec::new();
         for record in &mut authority.starts {
             if record.agent == PeerAgent::Codex {
@@ -535,7 +716,7 @@ pub(crate) struct Peers {
     /// Persisted `StartRecord { outcome: None }` entries from an earlier daemon crash still fence
     /// replay (`outcome_unknown`) without permanently consuming `MAX_LIVE` slots after restart.
     in_flight_starts: Mutex<HashSet<(String, String)>>,
-    lanes: Mutex<std::collections::HashMap<EndpointId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    lanes: Mutex<LaneMap>,
     /// Per-source budgets kept alive while any admitted connection or in-flight request still
     /// holds a permit, so supersede-then-close-reconnect cannot mint a fresh budget.
     budgets: Mutex<std::collections::HashMap<String, std::sync::Weak<SourceBudget>>>,
@@ -543,10 +724,62 @@ pub(crate) struct Peers {
     pub connections: Mutex<std::collections::HashMap<String, Admitted>>,
     /// Connections this host keeps to its destinations as a source.
     pub outbound: OutboundConnections,
+    /// `ciao/peer-shell/1` connections this host admitted as a destination, and their streams.
+    pub shells: ShellConnections,
+    /// `ciao/peer-shell/1` connections this host keeps to its destinations as a source.
+    pub shell_outbound: OutboundConnections,
+    /// Programs this host's own CLI may run on destinations at once. A running program holds
+    /// its local socket open, so these are counted apart from the socket's request slots.
+    pub outbound_shells: std::sync::Arc<tokio::sync::Semaphore>,
+    shell_lanes: Mutex<LaneMap>,
 }
 
 pub(crate) fn codex_receipts_path(authority: &Path) -> PathBuf {
     authority.with_file_name("peer-codex-receipts.json")
+}
+
+/// Where the full-access grant IDs live, beside `peers.json` (Spec 035 §2).
+pub(crate) fn access_path(authority: &Path) -> PathBuf {
+    authority.with_file_name("peer-access.json")
+}
+
+const ACCESS_RECORD_VERSION: u8 = 1;
+
+/// `peer-access.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessRecord {
+    v: u8,
+    full: Vec<String>,
+}
+
+/// The full-access grant IDs on disk that still name a grant. A file that cannot be read gives
+/// none: losing full access is safe, granting it by mistake is not.
+fn load_access(authority: &Path, store: &Store) -> BTreeSet<String> {
+    let record = match load_private::<AccessRecord>(&access_path(authority)) {
+        Ok(record) if record.v == ACCESS_RECORD_VERSION || record.full.is_empty() => record,
+        _ => {
+            tracing::warn!(
+                category = "peer_access",
+                "peer access levels unreadable; every grant is Start agents"
+            );
+            return BTreeSet::new();
+        }
+    };
+    let mut store = store.clone();
+    store.full = record.full.into_iter().collect();
+    store.prune_access();
+    store.full
+}
+
+fn write_access(authority: &Path, full: &BTreeSet<String>) -> Result<(), &'static str> {
+    write_private(
+        &access_path(authority),
+        &AccessRecord {
+            v: ACCESS_RECORD_VERSION,
+            full: full.iter().cloned().collect(),
+        },
+    )
 }
 
 fn load_private<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
@@ -598,6 +831,7 @@ impl Peers {
             }
             store.validate()?;
         }
+        store.full = load_access(path, &store);
         Ok(Self {
             path: path.into(),
             store: Mutex::new(store),
@@ -607,6 +841,10 @@ impl Peers {
             budgets: Mutex::default(),
             connections: Mutex::new(Default::default()),
             outbound: OutboundConnections::default(),
+            shells: ShellConnections::default(),
+            shell_outbound: OutboundConnections::default(),
+            outbound_shells: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SHELL_STREAMS)),
+            shell_lanes: Mutex::default(),
         })
     }
 
@@ -634,14 +872,13 @@ impl Peers {
     /// a `ciao/peer/1` call holds the lane until the destination closes, so concurrent local
     /// CLI requests queue for that destination while requests to a different host proceed.
     pub fn outbound_lane(&self, id: EndpointId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        let mut lanes = self.lanes.lock();
-        if let Some(lane) = lanes.get(&id).and_then(std::sync::Weak::upgrade) {
-            return lane;
-        }
-        lanes.retain(|_, lane| lane.strong_count() > 0);
-        let lane = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        lanes.insert(id, std::sync::Arc::downgrade(&lane));
-        lane
+        lane(&mut self.lanes.lock(), id)
+    }
+
+    /// Dialing a destination's `ciao/peer-shell/1` connection is single-flight too, apart from
+    /// the agent requests' lane so a long request never delays a shell.
+    pub fn shell_lane(&self, id: EndpointId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        lane(&mut self.shell_lanes.lock(), id)
     }
 
     pub fn snapshot(&self) -> Store {
@@ -655,7 +892,18 @@ impl Peers {
         let mut guard = self.store.lock();
         let mut next = guard.clone();
         let value = change(&mut next)?;
+        next.prune_access();
         next.validate().map_err(|_| "invalid_peer_state")?;
+        // Full access taken from a grant that remains is written before anything else, so no
+        // crash or failed write can leave a level on disk that the owner has already removed.
+        let lost = guard.lost_full_access(&next);
+        let narrowed = next
+            .incoming
+            .iter()
+            .any(|g| guard.full.contains(&g.grant_id) && !next.full.contains(&g.grant_id));
+        if narrowed {
+            write_access(&self.path, &next.full)?;
+        }
         // The legacy-readable grant and reservation are authoritative. Write them first. A
         // missing receipt leaves an ambiguous claim, and a receipt without a grant grants nothing.
         let (authority, receipts) = next.disk_records();
@@ -674,8 +922,38 @@ impl Peers {
                 return Err(error);
             }
         }
+        // Widening is written after the grant it names, which must exist on disk first.
+        if !narrowed
+            && next.full != guard.full
+            && let Err(error) = write_access(&self.path, &next.full)
+        {
+            // Only removed grants lost their entries, and an entry without its grant grants
+            // nothing; the next write prunes it.
+            if next.full.is_subset(&guard.full) {
+                tracing::warn!(%error, "could not prune revoked peer access levels");
+            } else {
+                return Err(error);
+            }
+        }
         *guard = next;
+        drop(guard);
+        // Removal hangs up like SSH (ADR 017 §6). Every path that removes full access passes here.
+        for endpoint in lost {
+            self.shells.close(&endpoint);
+        }
         Ok(value)
+    }
+
+    /// The grant that admits `endpoint` to `ciao/peer-shell/1`: its current grant, when that
+    /// has full access. Admission and every stream open ask this, and only this.
+    pub fn full_access(&self, endpoint: EndpointId) -> Option<Incoming> {
+        let store = self.store.lock();
+        store
+            .incoming
+            .iter()
+            .find(|g| g.peer.endpoint_id == endpoint.to_string())
+            .filter(|g| store.access(g) == PeerAccess::Full)
+            .cloned()
     }
 
     pub fn incoming(&self, endpoint: EndpointId, grant_id: Option<&str>) -> Option<Incoming> {
@@ -824,6 +1102,9 @@ pub(crate) enum Admin {
         peer: Descriptor,
         #[serde(rename = "workspace_ids")]
         scope: GrantScope,
+        /// Revision 3. Absent means Start agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<PeerAccess>,
     },
     /// Change an existing grant's scope in place. The grant ID, its issuer and the source's
     /// remembered link are kept, so nothing has to be introduced again.
@@ -831,6 +1112,10 @@ pub(crate) enum Admin {
         endpoint_id: String,
         #[serde(rename = "workspace_ids")]
         scope: GrantScope,
+        /// Revision 3. Absent keeps the grant's level, so an older app's scope edit never
+        /// changes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<PeerAccess>,
     },
     /// Store (or replace) this host's link to a destination.
     Remember {
@@ -848,8 +1133,8 @@ pub(crate) enum Admin {
 
 /// Bumped when the phone-facing administration surface gains something an app must not offer to
 /// an older host. 2: `update`, `forget`, all-projects scope, upserting `remember`, and a
-/// one-direction `revoke`. Absent means 1.
-pub(crate) const ADMIN_REVISION: u8 = 2;
+/// one-direction `revoke`. 3: an `access` level on each grant (Spec 035 §2). Absent means 1.
+pub(crate) const ADMIN_REVISION: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1090,13 +1375,201 @@ mod tests {
             incoming,
             outgoing: serde_json::from_value(result["outgoing"].clone()).unwrap(),
             starts: vec![],
+            full: BTreeSet::new(),
         }
         .validate()
         .unwrap();
-        assert_eq!(result["admin_revision"], ADMIN_REVISION);
+        // The revision 2 example as such a host described itself.
+        assert_eq!(result["admin_revision"], 2);
         for ids in revision["invalid_scopes"].as_array().unwrap() {
             let scope: GrantScope = serde_json::from_value(ids.clone()).unwrap();
             assert!(scope.validate().is_err(), "must reject {ids}");
+        }
+    }
+
+    #[test]
+    fn peer_shared_fixture_carries_access_levels_from_revision_3() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            v: u8,
+            action: Admin,
+        }
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase1/peer-admin-v1.json"
+        ))
+        .unwrap();
+        let revision = &fixture["revision_3"];
+        for (name, request) in revision["requests"].as_object().unwrap() {
+            let envelope: Envelope = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(envelope.v, 1);
+            assert_eq!(
+                serde_json::to_value(&envelope.action).unwrap(),
+                request["action"],
+                "{name}"
+            );
+            let expected = if name.ends_with("full") {
+                PeerAccess::Full
+            } else {
+                PeerAccess::Agents
+            };
+            match envelope.action {
+                Admin::Grant { access, .. } | Admin::Update { access, .. } => {
+                    assert_eq!(access, Some(expected), "{name}");
+                }
+                action => panic!("{name} decoded as {action:?}"),
+            }
+        }
+        // A revision 2 request carries no level, and keeps one.
+        for request in fixture["revision_2"]["requests"]
+            .as_object()
+            .unwrap()
+            .values()
+        {
+            if let Ok(Envelope {
+                action: Admin::Update { access, .. } | Admin::Grant { access, .. },
+                ..
+            }) = serde_json::from_value(request.clone())
+            {
+                assert_eq!(access, None);
+            }
+        }
+        for request in revision["invalid_access"].as_array().unwrap() {
+            assert!(
+                serde_json::from_value::<Envelope>(request.clone()).is_err(),
+                "{request}"
+            );
+        }
+        // Each described grant is the stored grant plus its level, nothing else.
+        let result = &revision["response"]["result"];
+        assert_eq!(result["admin_revision"], ADMIN_REVISION);
+        let mut store = Store::default();
+        for described in result["incoming"].as_array().unwrap() {
+            let mut grant = described.clone();
+            let access: PeerAccess =
+                serde_json::from_value(grant.as_object_mut().unwrap().remove("access").unwrap())
+                    .unwrap();
+            let grant: Incoming = serde_json::from_value(grant).unwrap();
+            if access == PeerAccess::Full {
+                store.full.insert(grant.grant_id.clone());
+            }
+            store.incoming.push(grant);
+        }
+        store.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(store.grant_views()).unwrap(),
+            result["incoming"]
+        );
+    }
+
+    fn incoming(grant_id: &str, endpoint: EndpointId) -> Incoming {
+        Incoming {
+            peer: Descriptor {
+                endpoint_id: endpoint.to_string(),
+                name: "Laptop".into(),
+            },
+            grant_id: grant_id.into(),
+            issuer: iroh::SecretKey::generate().public().to_string(),
+            scope: GrantScope::All,
+        }
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn peer_full_access_is_stored_beside_the_grants_where_a_rollback_never_reads_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("peers.json");
+        let (a, b) = (
+            iroh::SecretKey::generate().public(),
+            iroh::SecretKey::generate().public(),
+        );
+        let peers = Peers::load(&path).unwrap();
+        peers
+            .change(|s| {
+                s.incoming.push(incoming("grant-a", a));
+                s.incoming.push(incoming("grant-b", b));
+                s.full.insert("grant-a".into());
+                Ok(())
+            })
+            .unwrap();
+        // `peers.json` keeps exactly the shape every earlier daemon loads.
+        let authority = read_json(&path);
+        let keys: Vec<_> = authority.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["incoming", "outgoing", "starts"]);
+        assert!(
+            authority["incoming"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|g| g.as_object().unwrap().len() == 4)
+        );
+        assert_eq!(
+            read_json(&access_path(&path)),
+            serde_json::json!({"v":1,"full":["grant-a"]})
+        );
+        let reloaded = Peers::load(&path).unwrap();
+        assert_eq!(reloaded.full_access(a).unwrap().grant_id, "grant-a");
+        assert!(reloaded.full_access(b).is_none());
+        // Revoking prunes the entry, and a new grant to the same endpoint starts as Start agents.
+        reloaded.revoke(&a.to_string()).unwrap();
+        assert_eq!(
+            read_json(&access_path(&path)),
+            serde_json::json!({"v":1,"full":[]})
+        );
+        reloaded
+            .change(|s| {
+                s.incoming.push(incoming("grant-a2", a));
+                Ok(())
+            })
+            .unwrap();
+        assert!(reloaded.full_access(a).is_none());
+        // Narrowing a grant that stays removes its level on disk too.
+        reloaded
+            .change(|s| {
+                s.full.insert("grant-b".into());
+                Ok(())
+            })
+            .unwrap();
+        reloaded
+            .change(|s| {
+                s.full.remove("grant-b");
+                Ok(())
+            })
+            .unwrap();
+        assert!(Peers::load(&path).unwrap().full_access(b).is_none());
+    }
+
+    #[test]
+    fn peer_access_that_cannot_be_read_or_names_no_grant_grants_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("peers.json");
+        let a = iroh::SecretKey::generate().public();
+        Peers::load(&path)
+            .unwrap()
+            .change(|s| {
+                s.incoming.push(incoming("grant-a", a));
+                s.full.insert("grant-a".into());
+                Ok(())
+            })
+            .unwrap();
+        for contents in [
+            &b"not json"[..],
+            br#"{"v":2,"full":["grant-a"]}"#,
+            br#"{"v":1,"full":["grant-a"],"more":true}"#,
+            br#"{"v":1,"full":["grant-gone"]}"#,
+        ] {
+            crate::storage::atomic_write_private(&access_path(&path), contents).unwrap();
+            // The daemon still starts, with every grant at Start agents.
+            let peers = Peers::load(&path).unwrap();
+            assert!(
+                peers.full_access(a).is_none(),
+                "{}",
+                String::from_utf8_lossy(contents)
+            );
+            assert_eq!(peers.snapshot().incoming.len(), 1);
         }
     }
 

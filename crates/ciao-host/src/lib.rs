@@ -53,6 +53,8 @@ pub mod opencode_integration;
 mod orca;
 pub mod pairing;
 pub(crate) mod peer_cli;
+pub(crate) mod peer_shell_cli;
+pub(crate) mod peer_shell_protocol;
 pub(crate) mod peers;
 pub(crate) mod pi_adapter;
 pub(crate) mod pi_integration;

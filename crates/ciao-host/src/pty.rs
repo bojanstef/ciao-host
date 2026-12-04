@@ -170,6 +170,85 @@ impl CommandFactory for FixedArgvCommandFactory {
     }
 }
 
+/// A full-access peer's program (Spec 035 §4): an interactive login shell, or the program run
+/// through the account's login shell so that `PATH` is what a new login gets.
+struct PeerCommandFactory {
+    cwd: PathBuf,
+    argv: Option<Vec<String>>,
+}
+
+impl CommandFactory for PeerCommandFactory {
+    fn build(&self, account: &AccountRecord) -> Result<CommandBuilder, PtyError> {
+        let mut command = match &self.argv {
+            None => CommandBuilder::new_default_prog(),
+            Some(argv) => {
+                let (program, args) = peer_login_command(account, argv);
+                let mut command = CommandBuilder::new(program);
+                command.args(args);
+                command
+            }
+        };
+        configure_clean_environment(&mut command, account);
+        command.cwd(&self.cwd);
+        Ok(command)
+    }
+}
+
+/// Shells that take `-l -c SCRIPT NAME ARGS…` the POSIX way.
+const POSIX_SHELLS: [&str; 10] = [
+    "sh", "bash", "zsh", "ksh", "ksh93", "mksh", "oksh", "dash", "ash", "yash",
+];
+
+/// `SHELL -l -c 'exec "$@"' ciao ARGV…`: the login files set the environment, then the shell
+/// replaces itself with the program, whose arguments arrive exactly as given. A shell outside the
+/// POSIX family gets `/bin/sh`, which reads `~/.profile`. Not `-i`: an interactive shell's
+/// prompt setup writes to stdout and stderr and can read the program's stdin.
+pub(crate) fn peer_login_command(
+    account: &AccountRecord,
+    argv: &[String],
+) -> (PathBuf, Vec<std::ffi::OsString>) {
+    let posix = account
+        .shell
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| POSIX_SHELLS.contains(&name));
+    let shell = if posix {
+        account.shell.clone()
+    } else {
+        PathBuf::from("/bin/sh")
+    };
+    let mut args: Vec<std::ffi::OsString> =
+        ["-l", "-c", "exec \"$@\"", "ciao"].map(Into::into).to_vec();
+    args.extend(argv.iter().map(Into::into));
+    (shell, args)
+}
+
+/// A full-access peer's `exec` (Spec 035 §4): pipes and no terminal, in a session and process
+/// group of its own, so a hangup or a signal reaches everything it started and nothing else.
+/// Nothing ends it but the program itself or a signal: a hangup is `SIGHUP` (ADR 017 §6).
+pub(crate) fn spawn_peer_exec(
+    argv: &[String],
+    cwd: &Path,
+) -> Result<tokio::process::Child, PtyError> {
+    let account = resolve_account()?;
+    let (program, args) = peer_login_command(&account, argv);
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ciao_native_process::detach_session(&mut command);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut command = tokio::process::Command::from(command);
+    apply_clean_process_environment(&mut command)?;
+    command
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    command.spawn().map_err(|_| PtyError::SpawnFailed)
+}
+
 pub(crate) struct PtySession {
     terminal_id: String,
     child_pid: Pid,
@@ -219,6 +298,16 @@ impl PtySession {
             Arc::new(FixedArgvCommandFactory { program, args }),
         )
         .await
+    }
+
+    /// A full-access peer's terminal (Spec 035 §3.2): the account's login shell, or `argv`
+    /// through it, in `cwd`.
+    pub(crate) async fn spawn_peer(
+        dimensions: Dimensions,
+        cwd: PathBuf,
+        argv: Option<Vec<String>>,
+    ) -> Result<Self, PtyError> {
+        Self::spawn_with_factory(dimensions, Arc::new(PeerCommandFactory { cwd, argv })).await
     }
 
     async fn spawn_with_factory(
@@ -427,6 +516,19 @@ impl PtySession {
             self.shell_session_id,
             tty.as_ref().and_then(|tty| tty.as_ref()),
         )
+    }
+
+    /// Send `signal` to the terminal's process groups: the child's and the foreground one.
+    pub(crate) fn signal(&self, signal: Signal) {
+        signal_groups(&self.owned_groups(), signal);
+    }
+
+    /// Hang up the way a dropped SSH session does (Spec 035 §5.2, D2): `SIGHUP` and the
+    /// terminal closed, never a later `SIGTERM` or `SIGKILL`, so what ignores the hangup
+    /// (`nohup`) keeps running. This is `Drop`'s path for a session that is not a viewer.
+    pub(crate) fn hang_up(self) {
+        debug_assert!(!self.viewer_cleanup, "a viewer is killed, never hung up");
+        drop(self);
     }
 
     pub(crate) fn exit_watcher(&self) -> PtyExitWatcher {

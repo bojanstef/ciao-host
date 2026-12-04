@@ -1119,6 +1119,7 @@ fn reset_identity_files(paths: &CiaoPaths) -> Result<()> {
         &paths.peers_file,
         &paths.orca_pairing_file(),
         &crate::peers::codex_receipts_path(&paths.peers_file),
+        &crate::peers::access_path(&paths.peers_file),
         &paths.credentials_file,
         &paths.paired_devices_file,
         &paths.agent_metadata_file,

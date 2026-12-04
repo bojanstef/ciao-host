@@ -41,6 +41,8 @@ x25519-dalek = { workspace = true, features = ["static_secrets"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ciao-native-process = { path = "../ciao-native-process" }
+# `ciao peers shell`: raw mode and window size through rustix's safe termios calls.
+rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process", "event"] }
