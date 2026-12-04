@@ -137,7 +137,9 @@ Unlike the other `ciao peers` commands, these print the program's own output, no
 - The exit status is the program's, or 128 + n for a signal. When Ciao itself fails, the status is
   255 and stderr gets one JSON line such as `{"error":"access_denied"}`.
 - Ctrl-C sends `INT` to the program, and a second Ctrl-C hangs up (130). A reader that goes away,
-  as with `| head`, hangs up (141).
+  as with `| head`, hangs up (141). A Ctrl-C travels behind any input the program has not read
+  yet, so a program that is not reading gets it only once it reads; the second Ctrl-C still hangs
+  up at once.
 
 The program runs the way `$SHELL -l -c` runs it, so its `PATH` is what your login files
 (`.zprofile`, `.profile`, `.bash_profile`) set, not what `.zshrc` or `.bashrc` add. If a tool,

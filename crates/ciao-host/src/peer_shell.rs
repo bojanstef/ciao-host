@@ -22,8 +22,8 @@ use nix::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
+    io::{AsyncReadExt, AsyncWriteExt, Interest},
+    net::{UnixStream, unix::OwnedReadHalf},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::timeout,
@@ -716,23 +716,50 @@ async fn splice(stream: UnixStream, mut send: SendStream, mut recv: RecvStream) 
 
 /// The CLI's frames to the destination, until the CLI leaves. A destination whose program has
 /// ended stops reading them; that ends only this direction, so the rest of the program's output,
-/// and then its exit, still reach the CLI.
-async fn forward_input(local: &mut tokio::net::unix::OwnedReadHalf, send: &mut SendStream) {
+/// and then its exit, still reach the CLI. A program that reads no input holds a write here for
+/// as long as it runs, and the CLI leaving still hangs it up.
+async fn forward_input(local: &mut OwnedReadHalf, send: &mut SendStream) {
     let mut buffer = vec![0_u8; MAX_DATA_PAYLOAD];
     loop {
         let count = match local.read(&mut buffer).await {
             Ok(0) | Err(_) => return,
             Ok(count) => count,
         };
-        if send.write_all(&buffer[..count]).await.is_err() {
-            return std::future::pending().await;
+        tokio::select! {
+            written = send.write_all(&buffer[..count]) => {
+                if written.is_err() {
+                    return left(local).await;
+                }
+            }
+            () = left(local) => return,
+        }
+    }
+}
+
+/// Resolves once the CLI has closed its end of the socket, even with input of its still queued
+/// in front of the close, which nothing reads while the destination is not taking it.
+async fn left(local: &OwnedReadHalf) {
+    loop {
+        match local.as_ref().ready(Interest::READABLE).await {
+            Ok(ready) if !ready.is_read_closed() => {
+                // Input already waiting is no news: wait for the next change. A close is never
+                // cleared, so one that lands meanwhile is seen on the next turn.
+                let _ = local.as_ref().try_io(Interest::READABLE, || {
+                    Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
+                });
+            }
+            _ => return,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Cursor, path::Path};
+    use std::{
+        io::Cursor,
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets};
     use nix::{errno::Errno, sys::signal::kill};
@@ -915,6 +942,13 @@ mod tests {
     }
 
     fn start(socket: &Path, request: wire::Request) -> Running {
+        launch(socket, request, None::<Cursor<Vec<u8>>>)
+    }
+
+    fn launch<I>(socket: &Path, request: wire::Request, input: Option<I>) -> Running
+    where
+        I: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
         let (controls, receiver) = mpsc::channel(4);
         let (out, lines) = tokio::io::duplex(64 * 1024);
         let socket = socket.to_owned();
@@ -923,7 +957,7 @@ mod tests {
                 &socket,
                 "Build",
                 request,
-                None::<Cursor<Vec<u8>>>,
+                input,
                 out,
                 tokio::io::sink(),
                 receiver,
@@ -935,6 +969,36 @@ mod tests {
             controls,
             outcome,
         }
+    }
+
+    /// A program fed endless input, and a count of what the source has taken of it.
+    fn flood(socket: &Path, request: wire::Request) -> (Running, Arc<AtomicUsize>) {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let running = launch(socket, request, Some(Endless(taken.clone())));
+        (running, taken)
+    }
+
+    /// Wait until the source stops taking input, far short of what an unbounded queue would
+    /// take, and return how much it took.
+    async fn settled(taken: &AtomicUsize) -> usize {
+        const CEILING: usize = 16 * 1024 * 1024;
+        timeout(Duration::from_secs(10), async {
+            let mut last = usize::MAX;
+            loop {
+                let now = taken.load(Ordering::Relaxed);
+                assert!(
+                    now < CEILING,
+                    "{now} bytes taken for a program that reads none"
+                );
+                if now == last {
+                    return now;
+                }
+                last = now;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("input stops being taken")
     }
 
     impl Running {
@@ -1409,7 +1473,7 @@ mod tests {
     }
 
     /// Endless zeros, counting what was taken.
-    struct Endless(Arc<std::sync::atomic::AtomicUsize>);
+    struct Endless(Arc<AtomicUsize>);
 
     impl tokio::io::AsyncRead for Endless {
         fn poll_read(
@@ -1419,19 +1483,15 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             let count = buf.remaining();
             buf.put_slice(&vec![0; count]);
-            self.0
-                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            self.0.fetch_add(count, Ordering::Relaxed);
             std::task::Poll::Ready(Ok(()))
         }
     }
 
     #[tokio::test]
     async fn peer_exec_waits_for_whichever_side_stops_reading() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncReadExt as _;
         const OUTPUT: usize = 64 * 1024 * 1024;
-        // Far above every buffer on the way, and far below what an unbounded queue would take.
-        const CEILING: usize = 16 * 1024 * 1024;
         let lab = lab(daemon_alpns(), PeerAccess::Full).await;
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("marker");
@@ -1458,62 +1518,48 @@ mod tests {
         // Input: a program that reads none of it holds the source at a bounded amount, and its
         // exit still ends the command while input is left.
         std::fs::remove_file(&marker).unwrap();
-        let taken = Arc::new(AtomicUsize::new(0));
-        let (_controls, receiver) = mpsc::channel(1);
-        let (out, lines) = tokio::io::duplex(64 * 1024);
-        let mut lines = BufReader::new(lines);
-        let request = exec(&[
-            "sh",
-            "-c",
-            "echo ready; while [ ! -e \"$1\" ]; do sleep 0.1; done; exit 7",
-            "sh",
-            marker_arg,
-        ]);
-        let outcome = tokio::spawn({
-            let (socket, taken) = (lab.socket.clone(), taken.clone());
-            async move {
-                crate::peer_shell_cli::run(
-                    &socket,
-                    "Build",
-                    request,
-                    Some(Endless(taken)),
-                    out,
-                    tokio::io::sink(),
-                    receiver,
-                )
-                .await
-            }
-        });
-        let mut line = String::new();
-        timeout(Duration::from_secs(10), lines.read_line(&mut line))
-            .await
-            .expect("a line within ten seconds")
-            .unwrap();
-        assert_eq!(line, "ready\n");
-        let settled = timeout(Duration::from_secs(10), async {
-            let mut last = usize::MAX;
-            loop {
-                let now = taken.load(Ordering::Relaxed);
-                assert!(
-                    now < CEILING,
-                    "{now} bytes taken for a program that reads none"
-                );
-                if now == last {
-                    return now;
-                }
-                last = now;
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        })
-        .await
-        .expect("input stops being taken");
-        assert!(settled > wire::MAX_BUFFERED_INPUT, "{settled}");
+        let (mut running, taken) = flood(
+            &lab.socket,
+            exec(&[
+                "sh",
+                "-c",
+                "echo ready; while [ ! -e \"$1\" ]; do sleep 0.1; done; exit 7",
+                "sh",
+                marker_arg,
+            ]),
+        );
+        assert_eq!(running.line().await, "ready");
+        let taken = settled(&taken).await;
+        assert!(taken > wire::MAX_BUFFERED_INPUT, "{taken}");
         std::fs::write(&marker, b"").unwrap();
-        let outcome = timeout(Duration::from_secs(10), outcome)
-            .await
-            .expect("an outcome within ten seconds")
-            .unwrap();
+        let outcome = running.outcome().await;
         assert_eq!(outcome, Outcome::Status(7));
+        lab.client.close().await;
+        lab.host.close().await;
+    }
+
+    #[tokio::test]
+    async fn peer_hangup_reaches_a_program_whose_input_is_backed_up() {
+        let lab = lab(daemon_alpns(), PeerAccess::Full).await;
+        // Hanging up alone, and after a signal that has to wait behind the unread input.
+        for (controls, status) in [
+            (vec![Control::HangUp(129)], 129),
+            (
+                vec![Control::Signal(wire::Signal::Int), Control::HangUp(130)],
+                130,
+            ),
+        ] {
+            let (mut running, taken) =
+                flood(&lab.socket, exec(&["sh", "-c", "echo $$; exec sleep 1000"]));
+            let pid: i32 = running.line().await.parse().unwrap();
+            settled(&taken).await;
+            for control in controls {
+                running.controls.send(control).await.unwrap();
+            }
+            assert_eq!(running.outcome().await, Outcome::Status(status));
+            until(|| !alive(pid)).await;
+            until(|| lab.destination.peers.shells.running().is_empty()).await;
+        }
         lab.client.close().await;
         lab.host.close().await;
     }

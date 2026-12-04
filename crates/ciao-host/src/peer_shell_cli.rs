@@ -2,7 +2,7 @@
 //! through this host's daemon. They print what the program prints, not JSON, and exit with its
 //! status, or 255 and one JSON line on stderr when Ciao itself could not run it, as SSH does.
 
-use std::{io::IsTerminal as _, path::Path};
+use std::{collections::VecDeque, io::IsTerminal as _, path::Path};
 
 use serde_json::json;
 use tokio::{
@@ -93,6 +93,9 @@ where
     }
     let mut frames = FrameReader::default();
     let mut controls_open = true;
+    // Signals and resizes go in order behind input already sent. Waiting for room must not hold
+    // up output, or a hangup, while a program leaves its input unread.
+    let mut queued: VecDeque<Frame> = VecDeque::new();
     loop {
         tokio::select! {
             frame = frames.next(&mut reader) => match frame {
@@ -113,14 +116,19 @@ where
                 Ok(Some(_)) => return Outcome::Failed("protocol_violation".into()),
             },
             control = controls.recv(), if controls_open => match control {
-                Some(Control::Signal(signal)) => {
-                    let _ = frames_out.send(Frame::Signal(signal)).await;
-                }
-                Some(Control::Resize(dimensions)) => {
-                    let _ = frames_out.send(Frame::Resize(dimensions)).await;
-                }
+                Some(Control::Signal(signal)) => queued.push_back(Frame::Signal(signal)),
+                // Only the latest size matters.
+                Some(Control::Resize(dimensions)) => match queued.back_mut() {
+                    Some(Frame::Resize(last)) => *last = dimensions,
+                    _ => queued.push_back(Frame::Resize(dimensions)),
+                },
                 Some(Control::HangUp(status)) => return Outcome::Status(status),
                 None => controls_open = false,
+            },
+            room = frames_out.reserve(), if !queued.is_empty() => {
+                if let (Ok(room), Some(frame)) = (room, queued.pop_front()) {
+                    room.send(frame);
+                }
             },
         }
     }
