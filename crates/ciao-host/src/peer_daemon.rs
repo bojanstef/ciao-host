@@ -1103,7 +1103,7 @@ async fn follow(
     Ok(json!({"mode": mode, "snapshot": snapshot}))
 }
 
-async fn call(
+pub(super) async fn call(
     host: &str,
     action: Action,
     endpoint: &Endpoint,

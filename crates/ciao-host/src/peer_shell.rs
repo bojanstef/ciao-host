@@ -47,6 +47,8 @@ const OPEN_WAIT: Duration = Duration::from_secs(10);
 const DIAL_WAIT: Duration = Duration::from_secs(10);
 /// How long a destination may take to start the program, once reached.
 const OPENED_WAIT: Duration = Duration::from_secs(30);
+/// How long a destination whose shell dial went unanswered may take to answer an agent request.
+const AGENTS_WAIT: Duration = Duration::from_secs(5);
 
 // ---- Destination ----
 
@@ -648,16 +650,12 @@ async fn connect(
     if !fresh && let Some(kept) = state.peers.shell_outbound.reuse(id) {
         return Ok((kept, false));
     }
-    let connection = timeout(DIAL_WAIT, dial(endpoint, id))
-        .await
-        .map_err(|_| "peer_unreachable")?
-        .map_err(|error| {
-            if lacks_protocol(&error) {
-                "unsupported_destination"
-            } else {
-                access_code(super::peer::connect_error(error))
-            }
-        })?;
+    let connection = match timeout(DIAL_WAIT, dial(endpoint, id)).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) if lacks_protocol(&error) => return Err("unsupported_destination"),
+        Ok(Err(error)) => return Err(access_code(super::peer::connect_error(error))),
+        Err(_) => return Err(unanswered_dial(endpoint, state, link).await),
+    };
     // A link forgotten or replaced while dialing must not be used.
     if !state.peers.snapshot().outgoing.contains(link) {
         connection.close(VarInt::from_u32(0), b"peer forgotten");
@@ -676,8 +674,32 @@ async fn dial(
     Ok(connecting.await?)
 }
 
+/// A shell dial that went unanswered: the destination is unreachable, or it predates Spec 035
+/// and refused `ciao/peer-shell/1` without saying so. A post-quantum ClientHello (ADR 016) fills
+/// two Initial packets, so the destination refuses the ALPN only after it has made the
+/// connection, and noq-proto 1.0.1 sends no CONNECTION_CLOSE to a client it has not validated.
+/// A destination that still answers a read-only agent request is reachable, so it lacks the
+/// protocol.
+async fn unanswered_dial(
+    endpoint: &Endpoint,
+    state: &Arc<RuntimeState>,
+    link: &Outgoing,
+) -> &'static str {
+    let probe = super::peer::call(
+        &link.peer.endpoint_id,
+        peers::Action::Workspaces {},
+        endpoint,
+        state,
+    );
+    match timeout(AGENTS_WAIT, probe).await {
+        Ok(Ok(_)) => "unsupported_destination",
+        _ => "peer_unreachable",
+    }
+}
+
 /// A destination that does not offer `ciao/peer-shell/1` fails the TLS handshake with
-/// `no_application_protocol` (alert 120): it predates Spec 035.
+/// `no_application_protocol` (alert 120): it predates Spec 035. Only a ClientHello that fits in
+/// one Initial packet hears it; `unanswered_dial` covers a post-quantum one.
 fn lacks_protocol(error: &iroh::endpoint::ConnectError) -> bool {
     use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, TransportErrorCode};
     const NO_APPLICATION_PROTOCOL: u8 = 120;
