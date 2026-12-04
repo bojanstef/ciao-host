@@ -75,6 +75,12 @@ async fn serve_within(connection: Connection, state: Arc<RuntimeState>, idle: Du
         connection.close(VarInt::from_u32(code), b"peer shell refused");
         return;
     }
+    tracing::info!(
+        category = "peer_shell",
+        source = %super::short_endpoint_id(id),
+        kex = %crate::key_exchange::log_field(&connection),
+        "peer shell connection opened"
+    );
     let mut shutdown = state.shutdown.subscribe();
     let mut streams = JoinSet::new();
     loop {
