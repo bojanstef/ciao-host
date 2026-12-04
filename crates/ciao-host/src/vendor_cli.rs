@@ -2,7 +2,7 @@
 //! discovery both start the binary the user installed, so both resolve and cap it here.
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -95,7 +95,7 @@ async fn capped_output(pipe: impl AsyncRead + Unpin, cap: usize) -> Result<Vec<u
 
 pub(crate) async fn command_output(
     binary: &ProbeBinary,
-    args: &[&str],
+    args: &[impl AsRef<OsStr>],
     cap: usize,
 ) -> Result<Output> {
     let mut child = binary

@@ -1,6 +1,8 @@
 //! On-demand, read-only quota probes. Only the normalized result enters the cache or RPC.
 use std::{
+    ffi::OsStr,
     future::Future,
+    path::Path,
     process::{Output, Stdio},
     sync::Arc,
     time::Duration,
@@ -42,6 +44,11 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// The identity line comes early in `agy`'s log for a usage run (about line 80 of 120).
+const MAX_AGY_LOG_BYTES: u64 = 1024 * 1024;
+/// `agy` logs the account each run authenticated as:
+/// `server_oauth.go:221] applyAuthResult: email=<address>, authMethod=consumer, …`.
+const AGY_ACCOUNT_LOG_MARKER: &str = "applyAuthResult: email=";
 const FIVE_HOURS: u32 = 300;
 const WEEK: u32 = 10_080;
 
@@ -215,7 +222,7 @@ async fn probe_provider(
         UsageProvider::Codex => codex_probe(&binary, deadline)
             .await
             .unwrap_or_else(|_| unavailable()),
-        UsageProvider::Agy => timeout_at(deadline, agy_probe(&binary))
+        UsageProvider::Agy => timeout_at(deadline, agy_probe(&binary, &version))
             .await
             .ok()
             .and_then(Result::ok)
@@ -591,9 +598,64 @@ fn codex_credits(limits_read: &Value) -> Option<String> {
     ))
 }
 
-async fn agy_probe(binary: &ProbeBinary) -> Result<AgentProviderUsage> {
-    let output = command_output(binary, &["usage", "--json"], MAX_OUTPUT_BYTES).await?;
-    Ok(agy_usage(&output))
+/// `agy usage --json` names no account, so the same Google account on two hosts would render as
+/// two cards. The CLI's own log for the run records the account it authenticated as. The probe
+/// sends that log to a private temporary directory, keeps only the fingerprint, and deletes the
+/// directory when it returns. If no directory can be made, the probe runs without it.
+async fn agy_probe(binary: &ProbeBinary, version: &str) -> Result<AgentProviderUsage> {
+    let log_dir = tempfile::Builder::new()
+        .prefix("ciao-agy-usage-")
+        .tempdir()
+        .ok();
+    let log_path = log_dir.as_ref().map(|dir| dir.path().join("agy.log"));
+    let mut args = Vec::with_capacity(4);
+    if let Some(path) = &log_path {
+        args.extend([OsStr::new("--log-file"), path.as_os_str()]);
+    }
+    args.extend([OsStr::new("usage"), OsStr::new("--json")]);
+    let output = command_output(binary, &args, MAX_OUTPUT_BYTES).await?;
+    let mut row = agy_usage(&output);
+    // A missing temporary directory is a local failure, not vendor drift, so it is not noted.
+    if matches!(row.state, UsageState::Available | UsageState::PlanOnly)
+        && let Some(path) = &log_path
+    {
+        row.account_fingerprint = read_capped(path, MAX_AGY_LOG_BYTES)
+            .await
+            .as_deref()
+            .and_then(agy_account_identity)
+            .and_then(|identity| account_fingerprint(row.provider.as_str(), identity));
+        if row.account_fingerprint.is_none() {
+            crate::drift::note(
+                "agy",
+                "usage",
+                "account",
+                "no_account_identity",
+                Some(version),
+            );
+        }
+    }
+    Ok(row)
+}
+
+async fn read_capped(path: &Path, cap: u64) -> Option<String> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).await.ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The last address `agy` logged as authenticated. Only its fingerprint leaves this module.
+fn agy_account_identity(log: &str) -> Option<&str> {
+    log.lines()
+        .rev()
+        .filter_map(|line| line.split_once(AGY_ACCOUNT_LOG_MARKER))
+        .filter_map(|(_, rest)| rest.split(|c: char| c == ',' || c.is_whitespace()).next())
+        .find(|address| {
+            address.len() <= 254
+                && address.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && domain.contains('.') && !domain.contains('@')
+                })
+        })
 }
 
 fn agy_usage(output: &Output) -> AgentProviderUsage {
@@ -974,28 +1036,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agy_account_identity_reads_the_last_authenticated_address_from_the_cli_log() {
+        let auth = |address: &str| {
+            format!(
+                "I1204 07:43:29.541465       1 server_oauth.go:221] {AGY_ACCOUNT_LOG_MARKER}{address}, authMethod=consumer, quotaProject=\n"
+            )
+        };
+        let log = format!(
+            "W1204 07:43:29.473096 37 cache.go:269] Cache(userInfo): You are not logged into Antigravity.\n{}I1204 07:43:29.541480 1 server_oauth.go:226] OAuth: authenticated successfully as other@example.test\n",
+            auth("User@Example.Test")
+        );
+        assert_eq!(agy_account_identity(&log), Some("User@Example.Test"));
+        assert_eq!(
+            agy_account_identity(&(auth("first@example.test") + &auth("second@example.test"))),
+            Some("second@example.test")
+        );
+        let unauthenticated = "I1204 OAuth: authenticated successfully as user@example.test\n";
+        for log in [
+            String::new(),
+            unauthenticated.to_owned(),
+            auth(""),
+            auth("not-an-address"),
+            auth("@example.test"),
+            auth("user@"),
+            auth("user@localhost"),
+            auth(&format!("{}@example.test", "a".repeat(250))),
+        ] {
+            assert_eq!(agy_account_identity(&log), None, "{log:?}");
+        }
+    }
+
     #[tokio::test]
     async fn agy_usage_uses_the_resolved_environment_for_version_and_quota() {
-        let dir = tempdir().unwrap();
-        std::os::unix::fs::symlink("/bin/sh", dir.path().join("fixture-shell")).unwrap();
-        let mut binary = fixture_binary(
-            dir.path(),
-            "agy",
-            r#"#!/usr/bin/env fixture-shell
-case "$*" in
-    --version) echo '1.5.22' ;;
-    'usage --json') echo '{"command":{"data":{"groups":[{"id":"gemini","name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.78}]}]}}}' ;;
-    *) exit 1 ;;
-esac
-"#,
-        );
-        binary.search_path = Some(dir.path().as_os_str().to_owned());
-        let row = probe_provider(UsageProvider::Agy, ready(Some(binary)))
-            .await
-            .unwrap();
-        assert_eq!(row.state, UsageState::Available);
-        assert_eq!(row.groups[0].windows[0].used_percent, 22);
-        result(vec![row]).validate().unwrap();
+        // The fingerprint comes from the run's own private log, which is gone after the probe.
+        for (log_line, expected) in [
+            (
+                "I1204 07:43:29.541465 1 server_oauth.go:221] applyAuthResult: email=User@Example.Test, authMethod=consumer, quotaProject=",
+                account_fingerprint("agy", "user@example.test"),
+            ),
+            (
+                "I1204 07:43:29.541465 1 server.go:3045] Language server version: 1.5.22",
+                None,
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            std::os::unix::fs::symlink("/bin/sh", dir.path().join("fixture-shell")).unwrap();
+            let mut binary = fixture_binary(
+                dir.path(),
+                "agy",
+                &format!(
+                    r#"#!/usr/bin/env fixture-shell
+[ "$*" = --version ] && {{ echo '1.5.22'; exit; }}
+[ "$1" = --log-file ] && [ "$3 $4" = 'usage --json' ] && [ $# = 4 ] || exit 1
+echo "$2" > "$0.log-path"
+echo '{log_line}' > "$2"
+echo '{{"command":{{"data":{{"groups":[{{"id":"gemini","name":"Gemini Models","buckets":[{{"id":"gemini-5h","window":"5h","remaining_fraction":0.78}}]}}]}}}}}}'
+"#
+                ),
+            );
+            binary.search_path = Some(dir.path().as_os_str().to_owned());
+            let row = probe_provider(UsageProvider::Agy, ready(Some(binary)))
+                .await
+                .unwrap();
+            assert_eq!(row.state, UsageState::Available);
+            assert_eq!(row.groups[0].windows[0].used_percent, 22);
+            assert_eq!(row.account_fingerprint, expected);
+            let log_path = fs::read_to_string(dir.path().join("agy.log-path")).unwrap();
+            let log_path = Path::new(log_path.trim_end());
+            assert!(log_path.ends_with("agy.log"));
+            assert!(!log_path.parent().unwrap().exists());
+            result(vec![row]).validate().unwrap();
+        }
     }
 
     #[tokio::test]
