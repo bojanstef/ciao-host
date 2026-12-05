@@ -54,6 +54,21 @@
       }
     }
   },
+  "rex_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "BAUGBwgJCgsMDQ4PEBESEw",
+    "method": "terminal.preview.v1",
+    "params": {
+      "id": "rex-1",
+      "target": {
+        "kind": "rex.attach",
+        "session": "session:00000000-0000-7000-8000-000000000001",
+        "block": "block:00000000-0000-7000-8000-000000000003",
+        "host": "00000000-0000-7000-8000-000000000000"
+      }
+    }
+  },
   "live_response": {
     "v": 1,
     "type": "response",
@@ -122,6 +137,10 @@
     {
       "id": "bad-orca",
       "target": {"kind": "orca.attach", "workspace": "ws_ciao", "pane": "pane_1"}
+    },
+    {
+      "id": "bad-rex",
+      "target": {"kind": "rex.attach", "session": "work", "block": "block:1", "host": "bad"}
     }
   ]
 }

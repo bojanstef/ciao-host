@@ -176,6 +176,7 @@ pub const MIN_VALID_USAGE_UNIX_SECONDS: u64 = 86_401;
 /// methods never carry that field, because the apps that ask them decode results strictly.
 pub const METHOD_WORKSPACE_SNAPSHOT_V4: &str = "workspace.snapshot.v4";
 pub const METHOD_WORKSPACE_SNAPSHOT_V5: &str = "workspace.snapshot.v5";
+pub const METHOD_WORKSPACE_SNAPSHOT_V6: &str = "workspace.snapshot.v6";
 pub const METHOD_WORKSPACE_SNAPSHOT_V3: &str = "workspace.snapshot.v3";
 /// Spec 029 §2 bounds: one entry per agent the host detects, and short `[a-z_]` tokens.
 pub const MAX_AGENT_INTEGRATION_ENTRIES: usize = 8;
@@ -294,6 +295,7 @@ pub enum ProviderKind {
     Tmux,
     Herdr,
     HerdrCore,
+    Rex,
 }
 
 impl ProviderKind {
@@ -302,6 +304,7 @@ impl ProviderKind {
             Self::Tmux => "tmux",
             Self::Herdr => "herdr",
             Self::HerdrCore => "herdr_core",
+            Self::Rex => "rex",
         }
     }
 }
@@ -315,6 +318,7 @@ pub enum TerminalTarget {
     HerdrCreate,
     HerdrCoreAttach,
     OrcaAttach,
+    RexAttach,
     AgentRoute,
 }
 
@@ -328,6 +332,7 @@ impl TerminalTarget {
             "herdr.create" => Some(Self::HerdrCreate),
             "orca.attach" => Some(Self::OrcaAttach),
             "herdr_core.attach" => Some(Self::HerdrCoreAttach),
+            "rex.attach" => Some(Self::RexAttach),
             "agent_route" => Some(Self::AgentRoute),
             _ => None,
         }
@@ -342,6 +347,7 @@ impl TerminalTarget {
             Self::HerdrCreate => "herdr.create",
             Self::HerdrCoreAttach => "herdr_core.attach",
             Self::OrcaAttach => "orca.attach",
+            Self::RexAttach => "rex.attach",
             Self::AgentRoute => "agent_route",
         }
     }
@@ -352,6 +358,7 @@ impl TerminalTarget {
             Self::TmuxAttach | Self::TmuxCreate => Some(ProviderKind::Tmux),
             Self::HerdrAttach | Self::HerdrCreate => Some(ProviderKind::Herdr),
             Self::HerdrCoreAttach => Some(ProviderKind::HerdrCore),
+            Self::RexAttach => Some(ProviderKind::Rex),
             Self::AgentRoute => None,
         }
     }
@@ -717,6 +724,10 @@ pub struct TerminalCommandsParams {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -741,6 +752,8 @@ impl TerminalCommandsRequest {
                 target: target.wire().into(),
                 session,
                 tab: None,
+                block: None,
+                host: None,
             },
         }
     }
@@ -756,11 +769,32 @@ impl TerminalCommandsRequest {
             return Err(HostProtocolError::InvalidControlValue);
         }
         validate_request_id(&self.request_id)?;
+        let target = TerminalTarget::from_wire(&self.params.target)
+            .ok_or(HostProtocolError::UnsupportedTarget)?;
+        if target == TerminalTarget::RexAttach {
+            if !rex_protocol::valid_session_id(&self.params.session)
+                || self.params.tab.is_some()
+                || !self
+                    .params
+                    .block
+                    .as_deref()
+                    .is_some_and(rex_protocol::valid_block_id)
+                || !self
+                    .params
+                    .host
+                    .as_deref()
+                    .is_some_and(rex_protocol::valid_host_id)
+            {
+                return Err(HostProtocolError::InvalidTarget);
+            }
+            return Ok(ProviderKind::Rex);
+        }
+        if self.params.block.is_some() || self.params.host.is_some() {
+            return Err(HostProtocolError::InvalidTarget);
+        }
         if !valid_session_name(&self.params.session) {
             return Err(HostProtocolError::InvalidControlValue);
         }
-        let target = TerminalTarget::from_wire(&self.params.target)
-            .ok_or(HostProtocolError::UnsupportedTarget)?;
         if target == TerminalTarget::HerdrCoreAttach {
             if !self
                 .params
@@ -1027,6 +1061,12 @@ pub enum TerminalPreviewTarget {
     HerdrCoreAttach { session: String, tab: String },
     #[serde(rename = "orca.attach")]
     OrcaAttach { workspace: String, pane: String },
+    #[serde(rename = "rex.attach")]
+    RexAttach {
+        session: String,
+        block: String,
+        host: String,
+    },
     #[serde(rename = "agent_route")]
     AgentRoute { route_id: String },
 }
@@ -1047,6 +1087,15 @@ impl TerminalPreviewTarget {
                 valid_session_name(workspace)
                     && orca_protocol::valid_workspace_id(workspace)
                     && orca_protocol::valid_pane(pane)
+            }
+            Self::RexAttach {
+                session,
+                block,
+                host,
+            } => {
+                rex_protocol::valid_session_id(session)
+                    && rex_protocol::valid_block_id(block)
+                    && rex_protocol::valid_host_id(host)
             }
             Self::AgentRoute { route_id } => valid_session_name(route_id),
         };
@@ -1332,6 +1381,7 @@ impl WorkspaceSnapshotRequest {
                 | METHOD_WORKSPACE_SNAPSHOT_V3
                 | METHOD_WORKSPACE_SNAPSHOT_V4
                 | METHOD_WORKSPACE_SNAPSHOT_V5
+                | METHOD_WORKSPACE_SNAPSHOT_V6
         ) {
             return Err(HostProtocolError::UnsupportedMethod);
         }
@@ -1693,6 +1743,173 @@ pub fn valid_live_activity_session_id(value: &str) -> bool {
 
 #[path = "herdr_management.rs"]
 pub mod herdr_management;
+
+#[path = "rex_management.rs"]
+pub mod rex_management;
+
+/// Pure Rex catalog wire DTOs and strict identifier validators (Spec 036 §4–§5), owned by
+/// `host.foundation` so protocol framing never depends upward on `host.terminal`.
+pub mod rex_protocol {
+    use std::collections::BTreeSet;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        HostProtocolError, MAX_SESSIONS_PER_PROVIDER, MAX_TABS_PER_SESSION,
+        valid_live_activity_session_id, valid_tab_label, validate_provider_version,
+    };
+
+    pub const MAX_SESSIONS: usize = MAX_SESSIONS_PER_PROVIDER;
+    pub const MAX_WINDOWS_PER_SESSION: usize = MAX_TABS_PER_SESSION;
+    pub const MAX_BLOCKS_PER_WINDOW: usize = 64;
+    pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum RexSnapshot {
+        Available {
+            version: String,
+            host: String,
+            sessions: Vec<RexSession>,
+            omitted: u32,
+        },
+        NotRunning,
+        Unsupported,
+        Unavailable,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct RexSession {
+        pub id: String,
+        pub label: String,
+        pub windows: Vec<RexWindow>,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct RexWindow {
+        pub id: String,
+        pub label: String,
+        pub active: bool,
+        pub blocks: Vec<RexBlock>,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct RexBlock {
+        pub id: String,
+        pub label: String,
+        pub focused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent_session_id: Option<String>,
+    }
+
+    pub fn valid_host_id(s: &str) -> bool {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                }
+            })
+    }
+
+    pub fn valid_session_id(s: &str) -> bool {
+        s.strip_prefix("session:").is_some_and(valid_host_id)
+    }
+
+    pub fn valid_window_id(s: &str) -> bool {
+        s.strip_prefix("window:").is_some_and(valid_host_id)
+    }
+
+    pub fn valid_block_id(s: &str) -> bool {
+        s.strip_prefix("block:").is_some_and(valid_host_id)
+    }
+
+    pub fn valid_idempotency_key(s: &str) -> bool {
+        (1..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    impl RexSnapshot {
+        pub(crate) fn validate(&self) -> Result<(), HostProtocolError> {
+            let Self::Available {
+                version,
+                host,
+                sessions,
+                ..
+            } = self
+            else {
+                return Ok(());
+            };
+            validate_provider_version(Some(version))?;
+            if !valid_host_id(host) || sessions.len() > MAX_SESSIONS {
+                return Err(HostProtocolError::InvalidControlValue);
+            }
+            let mut seen_sessions = BTreeSet::new();
+            let mut seen_blocks = BTreeSet::new();
+            for session in sessions {
+                if !valid_session_id(&session.id)
+                    || !seen_sessions.insert(session.id.as_str())
+                    || !valid_tab_label(&session.label)
+                    || session.windows.len() > MAX_WINDOWS_PER_SESSION
+                    || session.windows.iter().filter(|w| w.active).count() > 1
+                {
+                    return Err(HostProtocolError::InvalidControlValue);
+                }
+                let mut seen_windows = BTreeSet::new();
+                for window in &session.windows {
+                    if !valid_window_id(&window.id)
+                        || !seen_windows.insert(window.id.as_str())
+                        || !valid_tab_label(&window.label)
+                        || window.blocks.is_empty()
+                        || window.blocks.len() > MAX_BLOCKS_PER_WINDOW
+                        || window.blocks.iter().filter(|b| b.focused).count() > 1
+                    {
+                        return Err(HostProtocolError::InvalidControlValue);
+                    }
+                    for block in &window.blocks {
+                        if !valid_block_id(&block.id)
+                            || !seen_blocks.insert(block.id.as_str())
+                            || !valid_tab_label(&block.label)
+                            || !block
+                                .agent_session_id
+                                .as_deref()
+                                .is_none_or(valid_live_activity_session_id)
+                        {
+                            return Err(HostProtocolError::InvalidControlValue);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Drops trailing whole windows (keeping each remaining window's block list intact for
+        /// member-checked closes) and then trailing whole sessions, incrementing `omitted`.
+        pub(crate) fn shorten(&mut self) -> bool {
+            let Self::Available {
+                sessions, omitted, ..
+            } = self
+            else {
+                return false;
+            };
+            let Some(session) = sessions.last_mut() else {
+                return false;
+            };
+            if session.windows.len() > 1 {
+                session.windows.pop();
+            } else {
+                sessions.pop();
+            }
+            *omitted = omitted.saturating_add(1);
+            true
+        }
+    }
+}
 
 /// Pure Orca catalog & management wire DTOs and validators, owned by `host.foundation` so
 /// protocol framing never depends upward on `host.terminal`.
@@ -2164,6 +2381,7 @@ pub enum RpcRequest {
     TerminalTabCreate(TerminalTabCreateRequest),
     HerdrManagement(herdr_management::Request),
     OrcaManagement(orca_protocol::Request),
+    RexManagement(rex_management::Request),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2288,6 +2506,8 @@ pub struct HerdrProviderSnapshot {
 pub struct WorkspaceProviders {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orca: Option<Box<orca_protocol::OrcaSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex: Option<Box<rex_protocol::RexSnapshot>>,
     pub tmux: TmuxProviderSnapshot,
     pub herdr: HerdrProviderSnapshot,
     /// Emitted only for workspace.snapshot.v2. The legacy response must retain exactly
@@ -2534,6 +2754,9 @@ impl WorkspaceSnapshotResult {
         if let Some(orca) = &self.providers.orca {
             orca.validate()?;
         }
+        if let Some(rex) = &self.providers.rex {
+            rex.validate()?;
+        }
         if let Some(core) = &self.providers.herdr_core {
             validate_provider_shape(
                 &core.state,
@@ -2732,6 +2955,15 @@ pub fn encode_snapshot_response_bounded(
         {
             continue;
         }
+        if response
+            .result
+            .providers
+            .rex
+            .as_deref_mut()
+            .is_some_and(rex_protocol::RexSnapshot::shorten)
+        {
+            continue;
+        }
         if shorten_longest_tab_list(&mut response) {
             continue;
         }
@@ -2891,7 +3123,8 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
         | "workspace.snapshot.v2"
         | METHOD_WORKSPACE_SNAPSHOT_V3
         | METHOD_WORKSPACE_SNAPSHOT_V4
-        | METHOD_WORKSPACE_SNAPSHOT_V5 => {
+        | METHOD_WORKSPACE_SNAPSHOT_V5
+        | METHOD_WORKSPACE_SNAPSHOT_V6 => {
             let request: WorkspaceSnapshotRequest =
                 serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
             request.validate()?;
@@ -2911,6 +3144,9 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
         }
         orca_protocol::METHOD => {
             orca_protocol::Request::decode(body).map(RpcRequest::OrcaManagement)
+        }
+        rex_management::CREATE | rex_management::SESSION_ACTION | rex_management::TAB_ACTION => {
+            rex_management::decode(body).map(RpcRequest::RexManagement)
         }
         herdr_management::SPACES
         | herdr_management::CREATE
@@ -3207,6 +3443,12 @@ pub struct TerminalOpen {
     /// required, identity-bound terminal address; a stale address must fail closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// Required for `rex.attach`: the permanent Rex block ID (`block:<uuid>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// Required for `rex.attach`: the local Rex server's `host_id` UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(flatten)]
     pub dimensions: Dimensions,
 }
@@ -3219,13 +3461,36 @@ impl TerminalOpen {
 
     /// Every open is fully validated before any process spawn: the target must be one of the
     /// fixed enum values, and a bounded session/route ID must be present exactly when required
-    /// requires one and must satisfy the §5.4 session-name rule.
+    /// and must satisfy the provider's strict identifier grammar.
     pub fn validated_target(&self) -> Result<TerminalTarget, HostProtocolError> {
         if self.v != HOST_PROTOCOL_VERSION {
             return Err(HostProtocolError::UnsupportedVersion);
         }
         let target =
             TerminalTarget::from_wire(&self.target).ok_or(HostProtocolError::UnsupportedTarget)?;
+        if target == TerminalTarget::RexAttach {
+            if !self
+                .session
+                .as_deref()
+                .is_some_and(rex_protocol::valid_session_id)
+                || !self
+                    .block
+                    .as_deref()
+                    .is_some_and(rex_protocol::valid_block_id)
+                || !self
+                    .host
+                    .as_deref()
+                    .is_some_and(rex_protocol::valid_host_id)
+                || self.tab.is_some()
+            {
+                return Err(HostProtocolError::InvalidTarget);
+            }
+            self.dimensions.validate()?;
+            return Ok(target);
+        }
+        if self.block.is_some() || self.host.is_some() {
+            return Err(HostProtocolError::InvalidTarget);
+        }
         match (&self.session, target.requires_session()) {
             (None, false) => {}
             (Some(session), true) if valid_session_name(session) => {}
@@ -4226,6 +4491,8 @@ mod tests {
             target: "shell".into(),
             session: None,
             tab: None,
+            block: None,
+            host: None,
             dimensions: dimensions(),
         });
         let opened = TerminalFrame::Opened(opened());
@@ -4447,6 +4714,8 @@ mod tests {
             target: "exec".into(),
             session: None,
             tab: None,
+            block: None,
+            host: None,
             dimensions: dimensions(),
         };
         assert!(matches!(
@@ -5374,6 +5643,7 @@ mod tests {
                 v: 1,
                 providers: WorkspaceProviders {
                     orca: None,
+                    rex: None,
                     herdr_core: None,
                     tmux: TmuxProviderSnapshot {
                         state: PROVIDER_STATE_AVAILABLE.into(),
@@ -5442,6 +5712,7 @@ mod tests {
                 v: 1,
                 providers: WorkspaceProviders {
                     orca: None,
+                    rex: None,
                     herdr_core: None,
                     tmux: TmuxProviderSnapshot {
                         state: PROVIDER_STATE_AVAILABLE.into(),
@@ -5509,6 +5780,7 @@ mod tests {
                 v: 1,
                 providers: WorkspaceProviders {
                     orca: None,
+                    rex: None,
                     herdr_core: None,
                     tmux: TmuxProviderSnapshot {
                         state: PROVIDER_STATE_AVAILABLE.into(),
@@ -5845,6 +6117,7 @@ mod tests {
                 v: 1,
                 providers: WorkspaceProviders {
                     orca: None,
+                    rex: None,
                     herdr_core: None,
                     tmux: TmuxProviderSnapshot {
                         state: PROVIDER_STATE_AVAILABLE.into(),
@@ -5908,6 +6181,7 @@ mod tests {
             "agent_route_request",
             "orca_request",
             "core_request",
+            "rex_request",
         ] {
             let raw = &fixture[key];
             let bytes = serde_json::to_vec(raw).unwrap();
@@ -5973,5 +6247,74 @@ mod tests {
                 + 1
         ]));
         assert!(over.validate().is_err());
+    }
+
+    #[test]
+    fn rex_v1_shared_fixture_roundtrip_and_strict_validation() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/phase9/rex-v1.json"
+        ))
+        .unwrap();
+
+        let req_bytes = serde_json::to_vec(&fixture["snapshot_request"]).unwrap();
+        let RpcRequest::WorkspaceSnapshot(snap_req) = decode_rpc_request(&req_bytes).unwrap()
+        else {
+            panic!("expected WorkspaceSnapshot for v6");
+        };
+        assert_eq!(snap_req.method, METHOD_WORKSPACE_SNAPSHOT_V6);
+
+        let resp_bytes = serde_json::to_vec(&fixture["snapshot_response"]).unwrap();
+        let SnapshotRpcResponse::Snapshot(snap_resp) =
+            decode_snapshot_response(&resp_bytes).unwrap()
+        else {
+            panic!("expected Snapshot response");
+        };
+        snap_resp.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&*snap_resp).unwrap(),
+            fixture["snapshot_response"]
+        );
+
+        for state_key in ["not_running", "unsupported", "unavailable"] {
+            let state: rex_protocol::RexSnapshot =
+                serde_json::from_value(fixture["rex_states"][state_key].clone()).unwrap();
+            state.validate().unwrap();
+            assert_eq!(
+                serde_json::to_value(&state).unwrap(),
+                fixture["rex_states"][state_key]
+            );
+        }
+
+        let open_bytes = serde_json::to_vec(&fixture["attach"]).unwrap();
+        let TerminalFrame::Open(open) = decode_terminal_frame(0x01, &open_bytes).unwrap() else {
+            panic!("expected TerminalOpen");
+        };
+        assert_eq!(open.validated_target().unwrap(), TerminalTarget::RexAttach);
+
+        // Rex fields must not leak onto non-Rex targets, and Rex forbids `tab`.
+        let mut bad_open = open.clone();
+        bad_open.tab = Some("window:00000000-0000-7000-8000-000000000002".into());
+        assert!(bad_open.validated_target().is_err());
+        let bad_shell = TerminalOpen {
+            v: 1,
+            target: "shell".into(),
+            session: None,
+            tab: None,
+            block: open.block.clone(),
+            host: None,
+            dimensions: dimensions(),
+        };
+        assert!(bad_shell.validated_target().is_err());
+
+        let cmd_bytes = serde_json::to_vec(&fixture["commands_request"]).unwrap();
+        let RpcRequest::TerminalCommands(cmd) = decode_rpc_request(&cmd_bytes).unwrap() else {
+            panic!("expected TerminalCommands for rex.attach");
+        };
+        assert_eq!(cmd.validated_provider().unwrap(), ProviderKind::Rex);
+
+        let err_bytes = serde_json::to_vec(&fixture["target_changed_error"]).unwrap();
+        let err: RpcErrorResponse = serde_json::from_slice(&err_bytes).unwrap();
+        err.validate().unwrap();
+        assert_eq!(err.error.code, "rex_target_changed");
     }
 }

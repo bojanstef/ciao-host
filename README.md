@@ -27,7 +27,7 @@ This downloads and runs an installer; read [the script](scripts/install.sh) firs
 - **macOS, Apple silicon** (`aarch64-apple-darwin`): official artifact; the physically qualified host profile uses launchd.
 - **Linux, x86-64/glibc** (`x86_64-unknown-linux-gnu`): official artifact; bounded Debian/LXC and Rocky installation/service evidence exists. Full Linux PTY, tmux/Herdr and phone acceptance is incomplete, including newer workspace behavior. Compilation is not runtime qualification.
 - No official Intel Mac, Linux ARM, musl or native Windows artifact. WSL is not separately runtime-qualified by this export.
-- Terminals support a login shell, tmux, the Herdr TUI and Herdr Core (used by the desktop app). A plain shell is not resumable after actual stream loss; use a multiplexer for durable work. Hosts must remain awake and reachable. iOS does not promise a live connection while suspended.
+- Terminals support a login shell, tmux, the Herdr TUI, Herdr Core (used by the desktop app), Orca and Rex. A plain shell is not resumable after actual stream loss; use a multiplexer for durable work. Hosts must remain awake and reachable. iOS does not promise a live connection while suspended.
 - Herdr Core requires **0.1.19 or newer, API generation 1**, and a Ciao app that requests `workspace.snapshot.v2`. Ciao discovers existing terminals in the user's standard Core socket locations and reconnects to the selected terminal. It does not start Core or create terminals. Custom socket/state/runtime-directory overrides are outside automatic discovery; the legacy Herdr provider remains separate.
 - Attached **Claude Code and Codex are observed read-only**; the app opens every agent session in its terminal, which is where you interact. Linked hosts can start a fresh native Codex thread with the peer CLI. See [Linked computers](PEERS.md).
 - Attached **Pi** supports bounded commands only when the host proves the live route. Other extensions' custom UI can be only partially observed. Ciao adds no Pi permission gate or model switch.
@@ -52,6 +52,12 @@ For an attached Claude Code, Codex or Pi conversation, **Show terminal** in the 
 
 Live viewing uses Orca’s encrypted WebSocket on loopback. Detaching closes the viewer and keeps the shell running. Closing a tab ends its processes. Removing a worktree runs Orca’s archive hooks, honors dirty-checkout refusals and keeps the Git branch. The removal action requires Orca’s explicit branch-retention capability.
 
+## Rex terminals
+
+On a host running a personal Rex server (API revision 31 or newer), Ciao lists local Rex sessions, tabs and split panes under **Hosts** and supports creating, renaming and closing sessions and tabs from the app. The app negotiates `workspace.snapshot.v6` and falls back to `workspace.snapshot.v5` on older hosts.
+
+Ciao connects directly to the effective user's personal Rex Unix socket (`~/Library/Application Support/Rex/server.sock` on macOS; `/run/user/<uid>/rex/server.sock` or `~/.local/state/rex/run/server.sock` on Linux) using Rex's published control and terminal data WebSocket protocols (`rex.control.v1` and `rex.data.terminal.v1`). It ignores Rex environment overrides, refuses sockets not owned by the daemon's user, never invokes the `rex` CLI, never autostarts or stops the server, and exposes local terminal blocks only. Each attached viewer claims pane ownership while open so the terminal tracks the phone's size; closing the viewer returns ownership and size to the previous viewer while keeping the Rex session running. Attached Claude Code, Codex and Pi conversations running inside a local Rex terminal block resolve to that exact block by process ancestry and kernel start-time proof.
+
 ## What can read what?
 
 | Component | Access |
@@ -73,7 +79,7 @@ From this tree, with no private environment files:
 
 ```sh
 unset CIAO_RELAY_TOKEN CIAO_TEST_CLAUDE_CLI CIAO_TEST_CODEX_CLI CIAO_TEST_CODEX_E2E
-unset CIAO_TEST_SYSTEM_TMUX CIAO_TEST_SLASH_PROBE CIAO_TEST_HERDR_CORE_BIN
+unset CIAO_TEST_SYSTEM_TMUX CIAO_TEST_SLASH_PROBE CIAO_TEST_HERDR_CORE_BIN CIAO_TEST_REX_LIVE CIAO_TEST_REX_BIN
 cargo metadata --locked --format-version 1 > /dev/null
 cargo build --locked
 cargo fmt --check
@@ -93,6 +99,8 @@ bun test \
 Cargo downloads locked registry dependencies. Local tests use disposable files, loopback listeners, PTYs and synthetic agents; do not enable live-test environment gates or `--ignored` as part of routine checks. Some environment-gated Rust cases return early and still count as passed: a green summary is not live-vendor evidence. Manual live conformance probes are deliberately not exported or automated; they can consume model turns and throttle an account.
 
 For an explicit native Core check, set `CIAO_TEST_HERDR_CORE_BIN` to an absolute path to a verified Core executable and run `cargo test --locked -p ciao-host grounded_core_roundtrip_reconnect_and_route_when_explicitly_enabled -- --nocapture`. This test owns a disposable Core server and two synthetic shells; it checks input/output, resize, selected-terminal routing, detach survival, reconnect and cleanup without using existing Core sessions or model turns.
+
+For an explicit live Rex check, set `CIAO_TEST_REX_LIVE=1` (and optionally `CIAO_TEST_REX_BIN` to the path of a `rex` binary when it is not on `PATH`) and run `cargo test --locked -p ciao-host -- --ignored live_disposable_rex_end_to_end --nocapture`. This test spawns and stops its own isolated disposable Rex server (`--autostart=false`) without touching any existing personal Rex server.
 
 Keep `Cargo.lock`, exact transport pins, and both `[patch.crates-io]` overrides. `vendor/iroh/CIAO-PATCH.md` and `vendor/noq-proto/CIAO-PATCH.md` describe the narrow patches. **Crates alone cannot build:** the host embeds `worker.mjs`, the Pi extension and Codex protocol pins from `integrations/` and tests read `protocol/fixtures/`.
 

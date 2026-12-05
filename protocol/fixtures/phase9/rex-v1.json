@@ -1,0 +1,306 @@
+{
+  "snapshot_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "method": "workspace.snapshot.v6",
+    "params": {
+      "tabs": true
+    }
+  },
+  "snapshot_response": {
+    "v": 1,
+    "type": "response",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "result": {
+      "v": 1,
+      "providers": {
+        "tmux": {
+          "state": "available",
+          "version": "3.5a",
+          "sessions": []
+        },
+        "herdr": {
+          "state": "not_installed"
+        },
+        "herdr_core": {
+          "state": "not_installed"
+        },
+        "orca": {
+          "state": "unavailable"
+        },
+        "rex": {
+          "state": "available",
+          "version": "1.0.1",
+          "host": "00000000-0000-7000-8000-000000000000",
+          "sessions": [
+            {
+              "id": "session:00000000-0000-7000-8000-000000000001",
+              "label": "workspace",
+              "windows": [
+                {
+                  "id": "window:00000000-0000-7000-8000-000000000002",
+                  "label": "shell",
+                  "active": true,
+                  "blocks": [
+                    {
+                      "id": "block:00000000-0000-7000-8000-000000000003",
+                      "label": "shell",
+                      "focused": true
+                    }
+                  ]
+                },
+                {
+                  "id": "window:00000000-0000-7000-8000-000000000004",
+                  "label": "split",
+                  "active": false,
+                  "blocks": [
+                    {
+                      "id": "block:00000000-0000-7000-8000-000000000005",
+                      "label": "editor",
+                      "focused": true,
+                      "agent_session_id": "agent_example_1"
+                    },
+                    {
+                      "id": "block:00000000-0000-7000-8000-000000000006",
+                      "label": "logs",
+                      "focused": false
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "omitted": 0
+        }
+      },
+      "omitted_sessions": 0
+    }
+  },
+  "rex_states": {
+    "not_running": {
+      "state": "not_running"
+    },
+    "unsupported": {
+      "state": "unsupported"
+    },
+    "unavailable": {
+      "state": "unavailable"
+    }
+  },
+  "attach": {
+    "v": 1,
+    "target": "rex.attach",
+    "session": "session:00000000-0000-7000-8000-000000000001",
+    "block": "block:00000000-0000-7000-8000-000000000003",
+    "host": "00000000-0000-7000-8000-000000000000",
+    "cols": 80,
+    "rows": 24,
+    "pixel_width": 0,
+    "pixel_height": 0
+  },
+  "commands_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "method": "terminal.commands.v1",
+    "params": {
+      "target": "rex.attach",
+      "session": "session:00000000-0000-7000-8000-000000000001",
+      "block": "block:00000000-0000-7000-8000-000000000003",
+      "host": "00000000-0000-7000-8000-000000000000"
+    }
+  },
+  "management": {
+    "new_session": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.create.v1",
+        "params": {
+          "destination": {
+            "kind": "new_session",
+            "name": "Release QA"
+          },
+          "idempotency_key": "ciao-key-0001",
+          "cols": 80,
+          "rows": 24
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {
+          "session": "session:00000000-0000-7000-8000-000000000010",
+          "block": "block:00000000-0000-7000-8000-000000000011",
+          "host": "00000000-0000-7000-8000-000000000000"
+        }
+      }
+    },
+    "existing_session": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.create.v1",
+        "params": {
+          "destination": {
+            "kind": "existing_session",
+            "session": "session:00000000-0000-7000-8000-000000000001"
+          },
+          "idempotency_key": "ciao-key-0002"
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {
+          "session": "session:00000000-0000-7000-8000-000000000001",
+          "block": "block:00000000-0000-7000-8000-000000000012",
+          "host": "00000000-0000-7000-8000-000000000000"
+        }
+      }
+    },
+    "existing_session_from": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.create.v1",
+        "params": {
+          "destination": {
+            "kind": "existing_session",
+            "session": "session:00000000-0000-7000-8000-000000000001",
+            "from": "block:00000000-0000-7000-8000-000000000003"
+          },
+          "idempotency_key": "ciao-key-0003",
+          "cols": 90,
+          "rows": 30
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {
+          "session": "session:00000000-0000-7000-8000-000000000001",
+          "block": "block:00000000-0000-7000-8000-000000000013",
+          "host": "00000000-0000-7000-8000-000000000000"
+        }
+      }
+    },
+    "rename_session": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.session.action.v1",
+        "params": {
+          "session": "session:00000000-0000-7000-8000-000000000001",
+          "members": [
+            "block:00000000-0000-7000-8000-000000000003",
+            "block:00000000-0000-7000-8000-000000000005",
+            "block:00000000-0000-7000-8000-000000000006"
+          ],
+          "action": {
+            "kind": "rename",
+            "name": "Build"
+          }
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {}
+      }
+    },
+    "close_session": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.session.action.v1",
+        "params": {
+          "session": "session:00000000-0000-7000-8000-000000000001",
+          "members": [
+            "block:00000000-0000-7000-8000-000000000003",
+            "block:00000000-0000-7000-8000-000000000005",
+            "block:00000000-0000-7000-8000-000000000006"
+          ],
+          "action": {
+            "kind": "close"
+          }
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {}
+      }
+    },
+    "rename_tab": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.tab.action.v1",
+        "params": {
+          "session": "session:00000000-0000-7000-8000-000000000001",
+          "window": "window:00000000-0000-7000-8000-000000000002",
+          "members": [
+            "block:00000000-0000-7000-8000-000000000003"
+          ],
+          "action": {
+            "kind": "rename",
+            "name": "Logs"
+          }
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {}
+      }
+    },
+    "close_tab": {
+      "request": {
+        "v": 1,
+        "type": "request",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "method": "rex.tab.action.v1",
+        "params": {
+          "session": "session:00000000-0000-7000-8000-000000000001",
+          "window": "window:00000000-0000-7000-8000-000000000004",
+          "members": [
+            "block:00000000-0000-7000-8000-000000000005",
+            "block:00000000-0000-7000-8000-000000000006"
+          ],
+          "action": {
+            "kind": "close"
+          }
+        }
+      },
+      "response": {
+        "v": 1,
+        "type": "response",
+        "request_id": "AAECAwQFBgcICQoLDA0ODw",
+        "result": {}
+      }
+    }
+  },
+  "target_changed_error": {
+    "v": 1,
+    "type": "error",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "error": {
+      "code": "rex_target_changed",
+      "message": "The Rex session or tab changed on this host. Refresh and try again."
+    }
+  }
+}

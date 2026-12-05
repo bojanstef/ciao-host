@@ -465,6 +465,7 @@ mod tests {
             v: crate::host_protocol::HOST_PROTOCOL_VERSION,
             providers: crate::host_protocol::WorkspaceProviders {
                 orca: None,
+                rex: None,
                 tmux: crate::host_protocol::TmuxProviderSnapshot {
                     state: "not_installed".into(),
                     version: None,

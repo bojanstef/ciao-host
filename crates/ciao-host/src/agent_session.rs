@@ -2885,6 +2885,11 @@ impl AgentSessionSupervisor {
                 session: session_name,
                 tab: tab_id,
             }),
+            AgentRouteProof::Rex(proof) => Some(PassiveRouteTarget::Rex {
+                session: proof.session,
+                block: proof.block,
+                host: proof.host,
+            }),
             AgentRouteProof::HerdrWorkspace { .. } => None,
         }
     }

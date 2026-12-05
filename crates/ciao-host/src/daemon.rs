@@ -489,17 +489,29 @@ struct AttachedSession {
     kind: crate::host_protocol::ProviderKind,
     name: String,
     tab: Option<String>,
+    host: Option<String>,
 }
 
 impl AttachedSession {
-    fn new(kind: crate::host_protocol::ProviderKind, name: &str, tab: Option<&str>) -> Self {
+    fn new(
+        kind: crate::host_protocol::ProviderKind,
+        name: &str,
+        tab: Option<&str>,
+        block: Option<&str>,
+        host: Option<&str>,
+    ) -> Self {
         Self {
             kind,
             name: name.to_owned(),
-            // Legacy tabs are one-shot focus hints. Core's tab is the durable terminal
-            // binding and must participate when overlapping preview leases are compared.
-            tab: (kind == crate::host_protocol::ProviderKind::HerdrCore)
-                .then(|| tab.map(str::to_owned))
+            // Legacy tabs are one-shot focus hints. Core's tab and Rex's block are durable
+            // terminal bindings and must participate when overlapping preview leases are compared.
+            tab: match kind {
+                crate::host_protocol::ProviderKind::HerdrCore => tab.map(str::to_owned),
+                crate::host_protocol::ProviderKind::Rex => block.map(str::to_owned),
+                _ => None,
+            },
+            host: (kind == crate::host_protocol::ProviderKind::Rex)
+                .then(|| host.map(str::to_owned))
                 .flatten(),
         }
     }
@@ -1148,10 +1160,20 @@ async fn terminal_slash_commands(
     provider: crate::host_protocol::ProviderKind,
     session: &str,
     tab: Option<&str>,
+    block: Option<&str>,
+    host: Option<&str>,
 ) -> Vec<crate::slash_commands::SlashCommand> {
     let began = Instant::now();
-    let facts =
-        crate::workspace::selected_pane_facts(&state.workspace, provider, session, tab).await;
+    let facts = if provider == crate::host_protocol::ProviderKind::Rex {
+        match (block, host) {
+            (Some(block), Some(host)) => {
+                crate::rex::pane_facts(&state.workspace.rex, session, block, host).await
+            }
+            _ => crate::workspace::PaneFacts::default(),
+        }
+    } else {
+        crate::workspace::selected_pane_facts(&state.workspace, provider, session, tab).await
+    };
     let agent = facts.agent.clone();
     if agent.as_deref() != Some(crate::slash_commands::CLAUDE_AGENT) {
         tracing::info!(
@@ -2096,6 +2118,17 @@ async fn hello_phase_rpc(
             let _ = recv.stop(VarInt::from_u32(crate::host_protocol::STREAM_CANCELLED));
             Ok(HelloPhaseOutcome::KeepWaiting)
         }
+        Ok(RpcRequest::RexManagement(request)) => {
+            send_rpc_error_code(
+                send,
+                Some(request.id),
+                "not_ready",
+                "The Ciao host connection is not ready for this request.",
+            )
+            .await;
+            let _ = recv.stop(VarInt::from_u32(crate::host_protocol::STREAM_CANCELLED));
+            Ok(HelloPhaseOutcome::KeepWaiting)
+        }
         Ok(RpcRequest::HerdrManagement(request)) => {
             send_rpc_error_code(
                 send,
@@ -2302,8 +2335,10 @@ async fn ready_phase_rpc(
                 }
                 Ok(guard) => {
                     let capture_began = Instant::now();
-                    let include_folders =
-                        request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V5;
+                    let include_rex =
+                        request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V6;
+                    let include_folders = include_rex
+                        || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V5;
                     let v4 = include_folders
                         || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V4;
                     let v3 = v4 || request.method == METHOD_WORKSPACE_SNAPSHOT_V3;
@@ -2316,22 +2351,39 @@ async fn ready_phase_rpc(
                         agents.as_ref(),
                         v3 || request.method == "workspace.snapshot.v2",
                     );
-                    let (mut result, orca) = tokio::join!(capture, async {
-                        if v4 {
-                            Some(
-                                crate::orca::snapshot(
-                                    &state.workspace.orca,
-                                    request.params.tabs,
-                                    include_folders,
-                                    Some(&state.paths.orca_pairing_file()),
+                    let (mut result, orca, rex) = tokio::join!(
+                        capture,
+                        async {
+                            if v4 {
+                                Some(
+                                    crate::orca::snapshot(
+                                        &state.workspace.orca,
+                                        request.params.tabs,
+                                        include_folders,
+                                        Some(&state.paths.orca_pairing_file()),
+                                    )
+                                    .await,
                                 )
-                                .await,
-                            )
-                        } else {
-                            None
+                            } else {
+                                None
+                            }
+                        },
+                        async {
+                            if include_rex {
+                                Some(
+                                    crate::rex::catalog::snapshot(
+                                        &state.workspace.rex,
+                                        agents.as_ref(),
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                None
+                            }
                         }
-                    });
+                    );
                     result.providers.orca = orca.map(Box::new);
+                    result.providers.rex = rex.map(Box::new);
                     drop(guard);
                     // Spec 029: v3 and later carry integrations, read from the cache so a
                     // sweep never waits on an agent CLI. Absent until the first probe lands.
@@ -2401,6 +2453,52 @@ async fn ready_phase_rpc(
                 Err(failure) => {
                     let (code, message) = failure.wire();
                     send_rpc_error_code(send, Some(request.request_id), code, message).await;
+                }
+            }
+        }
+        Ok(RpcRequest::RexManagement(request)) => {
+            if require_finished_request(send, recv, Some(request.id.clone()))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            if !state.paired_devices.lock().contains(remote_id) {
+                send_rpc_error_code(
+                    send,
+                    Some(request.id),
+                    "authorization_denied",
+                    "This installation is no longer authorized.",
+                )
+                .await;
+                return Ok(());
+            }
+            static REX_MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let Ok(guard) = REX_MUTATION.try_lock() else {
+                send_rpc_error_code(
+                    send,
+                    Some(request.id),
+                    "busy",
+                    "A Rex operation is already in progress.",
+                )
+                .await;
+                return Ok(());
+            };
+            let outcome =
+                crate::rex::manage::execute(&state.workspace.rex, request.operation).await;
+            drop(guard);
+            match outcome {
+                Ok(result) => {
+                    write_rpc(
+                        send,
+                        &serde_json::json!({"v": 1, "type": "response", "request_id": request.id, "result": result}),
+                    )
+                    .await?;
+                    finish_rpc_send(send).await;
+                }
+                Err(failure) => {
+                    let (code, message) = failure.wire();
+                    send_rpc_error_code(send, Some(request.id), code, message).await;
                 }
             }
         }
@@ -2549,6 +2647,8 @@ async fn ready_phase_rpc(
                 provider,
                 &request.params.session,
                 request.params.tab.as_deref(),
+                request.params.block.as_deref(),
+                request.params.host.as_deref(),
             )
             .await;
             let offered = commands.len();
@@ -2931,6 +3031,16 @@ async fn handle_download_stream(
     // capped at PROVIDER_EXEC_TIMEOUT; make it lazy only if a wedged provider is ever observed
     // delaying previews of absolute paths.
     let session_cwd = match state.sole_attached_session(&remote_id.to_string()) {
+        Some(session) if session.kind == crate::host_protocol::ProviderKind::Rex => {
+            match (session.tab.as_deref(), session.host.as_deref()) {
+                (Some(block), Some(host)) => {
+                    crate::rex::pane_facts(&state.workspace.rex, &session.name, block, host)
+                        .await
+                        .cwd
+                }
+                _ => None,
+            }
+        }
         Some(session) => {
             crate::workspace::selected_pane_facts(
                 &state.workspace,
@@ -3554,9 +3664,15 @@ async fn handle_terminal_stream(
     // `None` for `shell` and for `agent_route`, and an agent route's `session` field is a route
     // id rather than a session name, so neither can be mistaken for one here.
     let attached_session = match (open.validated_target().ok(), open.session.as_deref()) {
-        (Some(target), Some(name)) => target
-            .provider()
-            .map(|kind| AttachedSession::new(kind, name, open.tab.as_deref())),
+        (Some(target), Some(name)) => target.provider().map(|kind| {
+            AttachedSession::new(
+                kind,
+                name,
+                open.tab.as_deref(),
+                open.block.as_deref(),
+                open.host.as_deref(),
+            )
+        }),
         _ => None,
     };
     let Some(_pty_lease) = PtyLease::try_new(state.clone(), remote_id, resumable, attached_session)
@@ -3580,7 +3696,10 @@ async fn handle_terminal_stream(
     if let (Some(tab), Ok(target)) = (open.tab.as_deref(), open.validated_target())
         && agent_plan.is_none()
         && let (Some(kind), Some(session)) = (target.provider(), open.session.as_deref())
-        && kind != crate::host_protocol::ProviderKind::HerdrCore
+        && !matches!(
+            kind,
+            crate::host_protocol::ProviderKind::HerdrCore | crate::host_protocol::ProviderKind::Rex
+        )
         && !crate::workspace::focus_tab(&state.workspace, kind, session, tab).await
     {
         tracing::debug!(
@@ -3632,7 +3751,13 @@ async fn handle_terminal_stream(
             return Ok(());
         }
         Ok(Ok(Err(error))) => {
-            let (code, message) = pty_open_error(error);
+            let is_rex = open.validated_target().ok()
+                == Some(crate::host_protocol::TerminalTarget::RexAttach)
+                || matches!(
+                    agent_plan,
+                    Some(crate::agent_route::AgentTerminalPlan::Rex { .. })
+                );
+            let (code, message) = pty_open_error(error, is_rex);
             send_terminal_error(send, None, code, message).await;
             finish_terminal_error(send, recv, STREAM_PTY_FAILURE).await;
             return Ok(());
@@ -3982,6 +4107,7 @@ impl TerminalFailure {
             PtyError::ShellUnavailable
             | PtyError::OpenFailed
             | PtyError::SpawnFailed
+            | PtyError::ProviderUnavailable
             | PtyError::SessionUnavailable
             | PtyError::ResizeFailed
             | PtyError::WaitFailed
@@ -4189,7 +4315,19 @@ async fn finish_terminal_error(
     let _ = recv.stop(VarInt::from_u32(reset_code));
 }
 
-fn pty_open_error(error: PtyError) -> (&'static str, &'static str) {
+fn pty_open_error(error: PtyError, is_rex: bool) -> (&'static str, &'static str) {
+    if is_rex {
+        return match error {
+            PtyError::ProviderUnavailable => {
+                ("provider_unavailable", "Rex is not available on this host.")
+            }
+            PtyError::SessionUnavailable => (
+                "session_unavailable",
+                "The selected Rex terminal is no longer available. Refresh the session list and try again.",
+            ),
+            _ => ("terminal_lost", "The Rex terminal connection was lost."),
+        };
+    }
     if error == PtyError::SessionUnavailable {
         return (
             "provider_unavailable",
@@ -4261,6 +4399,17 @@ fn spawn_terminal_child(
                     open.dimensions,
                 ))
             }
+            crate::agent_route::AgentTerminalPlan::Rex {
+                session,
+                block,
+                host,
+            } => tokio::spawn(crate::terminal_session::TerminalSession::attach_rex(
+                state.workspace.rex.clone(),
+                session.clone(),
+                block.clone(),
+                host.clone(),
+                open.dimensions,
+            )),
         });
     }
     if target == crate::host_protocol::TerminalTarget::AgentRoute {
@@ -4300,6 +4449,20 @@ fn spawn_terminal_child(
                 state.workspace.core.clone(),
                 session,
                 tab,
+                open.dimensions,
+            ),
+        ));
+    }
+    if kind == crate::host_protocol::ProviderKind::Rex {
+        let session = open.session.clone().ok_or_else(invalid_target_error)?;
+        let block = open.block.clone().ok_or_else(invalid_target_error)?;
+        let host = open.host.clone().ok_or_else(invalid_target_error)?;
+        return Ok(tokio::spawn(
+            crate::terminal_session::TerminalSession::attach_rex(
+                state.workspace.rex.clone(),
+                session,
+                block,
+                host,
                 open.dimensions,
             ),
         ));
@@ -5381,11 +5544,13 @@ mod tests {
         let state = test_state(host_id, &temp.path().join("paired-devices.json"));
         let ciao = AttachedSession {
             tab: None,
+            host: None,
             kind: crate::host_protocol::ProviderKind::Herdr,
             name: "ciao".into(),
         };
         let boxes = AttachedSession {
             tab: None,
+            host: None,
             kind: crate::host_protocol::ProviderKind::Tmux,
             name: "boxes".into(),
         };
@@ -5444,8 +5609,8 @@ mod tests {
             &temp.path().join("paired-devices.json"),
         );
         let device = iroh::SecretKey::generate().public();
-        let first = AttachedSession::new(ProviderKind::Tmux, "same", Some("@2"));
-        let reconnect = AttachedSession::new(ProviderKind::Tmux, "same", None);
+        let first = AttachedSession::new(ProviderKind::Tmux, "same", Some("@2"), None, None);
+        let reconnect = AttachedSession::new(ProviderKind::Tmux, "same", None, None, None);
         let one = PtyLease::try_new(state.clone(), device, true, Some(first.clone())).unwrap();
         let two = PtyLease::try_new(state.clone(), device, true, Some(reconnect)).unwrap();
         assert_eq!(
@@ -5457,11 +5622,15 @@ mod tests {
             ProviderKind::HerdrCore,
             "same",
             Some("0123456789abcdef0123456789abcdef:t1"),
+            None,
+            None,
         );
         let other = AttachedSession::new(
             ProviderKind::HerdrCore,
             "same",
             Some("0123456789abcdef0123456789abcdef:t2"),
+            None,
+            None,
         );
         let one = PtyLease::try_new(state.clone(), device, true, Some(first)).unwrap();
         let two = PtyLease::try_new(state.clone(), device, true, Some(other)).unwrap();
@@ -5701,6 +5870,8 @@ mod tests {
                 target: "shell".into(),
                 session: None,
                 tab: None,
+                block: None,
+                host: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,
@@ -7350,6 +7521,8 @@ mod tests {
                 target: "herdr.attach".into(),
                 session: Some("default".into()),
                 tab: None,
+                block: None,
+                host: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,
@@ -7467,6 +7640,8 @@ mod tests {
                 target: "herdr.attach".into(),
                 session: Some("default".into()),
                 tab: Some("w0:t1".into()),
+                block: None,
+                host: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,
@@ -7690,6 +7865,8 @@ mod tests {
                 target: target.into(),
                 session: Some(session.into()),
                 tab: None,
+                block: None,
+                host: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,

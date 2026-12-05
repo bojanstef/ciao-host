@@ -51,6 +51,11 @@ pub(crate) enum PassiveRouteTarget {
         session: String,
         tab: String,
     },
+    Rex {
+        session: String,
+        block: String,
+        host: String,
+    },
 }
 
 /// Resolves an agent route to its pane without selecting or focusing anything. The session
@@ -127,6 +132,11 @@ async fn capture_inner(
             )
             .await
         }
+        TerminalPreviewTarget::RexAttach {
+            session,
+            block,
+            host,
+        } => capture_rex(&context.workspace.rex, session, block, host).await,
         TerminalPreviewTarget::AgentRoute { route_id } => {
             let routes = context.agent_sessions?;
             match routes.passive_target(route_id).await? {
@@ -150,6 +160,11 @@ async fn capture_inner(
                 PassiveRouteTarget::HerdrCore { session, tab } => {
                     capture_herdr_core(&context.workspace.core, &session, &tab).await
                 }
+                PassiveRouteTarget::Rex {
+                    session,
+                    block,
+                    host,
+                } => capture_rex(&context.workspace.rex, &session, &block, &host).await,
             }
         }
     }
@@ -440,6 +455,16 @@ async fn capture_orca(
     let (cols, rows, serialized) =
         crate::orca::session::preview(config, pairing, workspace, pane, proof).await?;
     let bytes = truncate_preview_bytes(serialized.as_bytes(), MAX_PREVIEW_SCREEN_BYTES);
+    Some(CapturedScreen { cols, rows, bytes })
+}
+
+async fn capture_rex(
+    config: &crate::rex::RexConfig,
+    session: &str,
+    block: &str,
+    host: &str,
+) -> Option<CapturedScreen> {
+    let (cols, rows, bytes) = crate::rex::preview(config, session, block, host).await?;
     Some(CapturedScreen { cols, rows, bytes })
 }
 

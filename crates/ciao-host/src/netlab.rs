@@ -155,6 +155,8 @@ mod tests {
             target: target.into(),
             session: (!session.is_empty()).then(|| session.to_string()),
             tab: None,
+            block: None,
+            host: None,
             dimensions: Dimensions {
                 cols: 100,
                 rows: 30,

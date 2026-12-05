@@ -92,6 +92,7 @@ pub(crate) enum AgentRouteProof {
         tab_id: String,
         terminal_pid: u32,
     },
+    Rex(crate::rex::route::Proof),
 }
 
 impl AgentRouteProof {
@@ -99,6 +100,7 @@ impl AgentRouteProof {
     pub(crate) const fn bridge_pid(&self) -> u32 {
         match self {
             Self::Orca(p) => p.process(),
+            Self::Rex(p) => p.bridge_pid(),
             Self::Tmux { bridge_pid, .. }
             | Self::HerdrWorkspace { bridge_pid, .. }
             | Self::HerdrCore { bridge_pid, .. } => *bridge_pid,
@@ -108,7 +110,9 @@ impl AgentRouteProof {
     pub(crate) const fn continuity(&self) -> RouteContinuity {
         match self {
             Self::Tmux { .. } | Self::Orca(_) => RouteContinuity::ExactLive,
-            Self::HerdrWorkspace { .. } | Self::HerdrCore { .. } => RouteContinuity::WorkspaceOnly,
+            Self::HerdrWorkspace { .. } | Self::HerdrCore { .. } | Self::Rex(_) => {
+                RouteContinuity::WorkspaceOnly
+            }
         }
     }
 
@@ -122,6 +126,11 @@ impl AgentRouteProof {
     pub(crate) fn tab_key(&self) -> Option<(ProviderKind, String, String)> {
         match self {
             Self::Orca(_) => None, // Orca panes live in the separate Orca catalog.
+            Self::Rex(proof) => Some((
+                ProviderKind::Rex,
+                proof.session.clone(),
+                proof.block.clone(),
+            )),
             Self::HerdrCore {
                 session_name,
                 tab_id,
@@ -158,6 +167,11 @@ pub(crate) enum AgentTerminalPlan {
     Core {
         session: String,
         tab: String,
+    },
+    Rex {
+        session: String,
+        block: String,
+        host: String,
     },
 }
 impl AgentTerminalPlan {
@@ -205,6 +219,7 @@ impl TerminalRouteResolver {
     pub(crate) async fn tab_label(&self, proof: &AgentRouteProof) -> Option<String> {
         match proof {
             AgentRouteProof::Orca(p) => p.label(&self.workspace.orca).await,
+            AgentRouteProof::Rex(p) => p.label(&self.workspace.rex).await,
             AgentRouteProof::HerdrCore {
                 session_name,
                 tab_id,
@@ -288,10 +303,16 @@ impl TerminalRouteResolver {
                 .await
                 .map(AgentRouteProof::Orca)
             };
+            let rex = async {
+                crate::rex::route::Proof::find(&self.workspace.rex, bridge_pid)
+                    .await
+                    .map(AgentRouteProof::Rex)
+            };
             let mut candidates = FuturesUnordered::from_iter([
                 self.resolve_herdr_workspace(bridge_pid).boxed(),
                 self.resolve_core(bridge_pid).boxed(),
                 orca.boxed(),
+                rex.boxed(),
             ]);
             while let Some(route) = candidates.next().await {
                 if route.is_some() {
@@ -322,6 +343,7 @@ impl TerminalRouteResolver {
                     Some(pairing) => p.check(&self.workspace.orca, pairing).await,
                     None => RouteCheck::Disproved,
                 },
+                AgentRouteProof::Rex(p) => p.check(&self.workspace.rex).await,
                 AgentRouteProof::HerdrCore {
                     bridge_pid,
                     session_name,
@@ -414,6 +436,11 @@ impl TerminalRouteResolver {
         }
         Ok(match proof {
             AgentRouteProof::Orca(p) => AgentTerminalPlan::Orca(p.clone()),
+            AgentRouteProof::Rex(p) => AgentTerminalPlan::Rex {
+                session: p.session.clone(),
+                block: p.block.clone(),
+                host: p.host.clone(),
+            },
             AgentRouteProof::HerdrCore {
                 session_name,
                 tab_id,

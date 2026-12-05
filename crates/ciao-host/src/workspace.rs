@@ -91,6 +91,7 @@ pub(crate) struct WorkspaceConfig {
     pub(crate) orca: crate::orca::OrcaConfig,
     pub(crate) herdr_config: PathBuf,
     pub(crate) core: crate::herdr_core::CoreConfig,
+    pub(crate) rex: crate::rex::RexConfig,
 }
 
 impl WorkspaceConfig {
@@ -109,6 +110,7 @@ impl WorkspaceConfig {
             orca: crate::orca::OrcaConfig::for_home(home),
             herdr_config: home.join(".config/herdr"),
             core: crate::herdr_core::CoreConfig::for_home(home),
+            rex: crate::rex::RexConfig::for_home(home),
         }
     }
     #[cfg(test)]
@@ -122,11 +124,12 @@ impl WorkspaceConfig {
             orca: crate::orca::OrcaConfig::for_home(&home),
             herdr_config: home.join(".config/herdr"),
             core: crate::herdr_core::CoreConfig::at(home.join(".local/state/herdr-core")),
+            rex: crate::rex::RexConfig::at(home.join("rex/server.sock")),
         }
     }
 
     pub(crate) fn resolve(&self, kind: ProviderKind) -> Option<PathBuf> {
-        if kind == ProviderKind::HerdrCore {
+        if matches!(kind, ProviderKind::HerdrCore | ProviderKind::Rex) {
             return None;
         }
         self.binary_dirs
@@ -175,7 +178,8 @@ pub(crate) fn target_command(
         TerminalTarget::Shell
         | TerminalTarget::AgentRoute
         | TerminalTarget::OrcaAttach
-        | TerminalTarget::HerdrCoreAttach => {
+        | TerminalTarget::HerdrCoreAttach
+        | TerminalTarget::RexAttach => {
             return Err(HostProtocolError::UnsupportedTarget);
         }
     };
@@ -296,6 +300,7 @@ pub(crate) async fn capture_snapshot_version(
         v: crate::host_protocol::HOST_PROTOCOL_VERSION,
         providers: WorkspaceProviders {
             orca: None,
+            rex: None,
             tmux,
             herdr,
             herdr_core,
@@ -960,7 +965,7 @@ pub(crate) async fn focus_tab(
         return false;
     };
     match kind {
-        ProviderKind::HerdrCore => false,
+        ProviderKind::HerdrCore | ProviderKind::Rex => false,
         ProviderKind::Tmux => {
             if !tmux_window_id(tab) {
                 return false;
@@ -1077,7 +1082,7 @@ async fn inner_pane_facts(
     let binary = config.resolve(kind)?;
     let mut agent = None;
     let reported = match kind {
-        ProviderKind::HerdrCore => return None,
+        ProviderKind::HerdrCore | ProviderKind::Rex => return None,
         ProviderKind::Tmux => {
             // The scoped `=session` form for the same reason `focus_tab` uses it: exact-name
             // matching rather than tmux's prefix search, which could answer for a different
@@ -1387,7 +1392,7 @@ pub(crate) fn parse_version_stdout(kind: ProviderKind, stdout: &[u8]) -> Option<
     let prefix = match kind {
         ProviderKind::Tmux => "tmux ",
         ProviderKind::Herdr => "herdr ",
-        ProviderKind::HerdrCore => return None,
+        ProviderKind::HerdrCore | ProviderKind::Rex => return None,
     };
     let token = first.strip_prefix(prefix)?.trim();
     let valid = !token.is_empty()
@@ -1404,7 +1409,7 @@ pub(crate) fn version_meets_minimum(kind: ProviderKind, version: &str) -> bool {
         ProviderKind::Tmux => parse_tmux_version(version),
         // Herdr uses a numeric dotted release core and may append a bounded prerelease suffix.
         ProviderKind::Herdr => parse_herdr_version(version),
-        ProviderKind::HerdrCore => return false,
+        ProviderKind::HerdrCore | ProviderKind::Rex => return false,
     };
     let Some((major, minor)) = parsed else {
         return false;
@@ -1412,7 +1417,7 @@ pub(crate) fn version_meets_minimum(kind: ProviderKind, version: &str) -> bool {
     match kind {
         ProviderKind::Tmux => major >= TMUX_MIN_MAJOR,
         ProviderKind::Herdr => (major, minor) >= HERDR_MIN_MAJOR_MINOR,
-        ProviderKind::HerdrCore => false,
+        ProviderKind::HerdrCore | ProviderKind::Rex => false,
     }
 }
 
