@@ -3,8 +3,9 @@
 //! A Ciao-owned hook command converts Codex hook payloads into this bounded local protocol.
 //! Raw transcript paths and vendor objects never enter the daemon or the canonical phone wire.
 //! Each hook connection carries exactly one event and authenticates its actual producer by
-//! process ancestry. A shared producer additionally needs a kernel-authenticated local TUI
-//! status binding for the exact displayed thread; the backend is never a terminal owner.
+//! process ancestry. Hooks from stock Codex's shared `codex app-server` register directly and
+//! resolve passive terminal routes via the unique live interactive Codex TUI matching the
+//! session's canonical working directory (ADR 006 amendment 2026-12-06).
 //!
 //! Read-only by construction: no command frame decodes, and the registration advertises no
 //! command or interaction capability. Writing to a live Codex thread is refused upstream of
@@ -30,7 +31,7 @@ use crate::{
     agent_session::{NormalizedRegistration, RegisteredAgentSession},
 };
 
-pub(crate) const PINNED_CODEX_VERSION: &str = "0.173.0";
+pub(crate) const PINNED_CODEX_VERSION: &str = "0.174.0";
 pub(crate) const CODEX_HOOK_PROTOCOL_VERSION: u8 = 1;
 
 /// The distilled schema extract this pin was grounded against, embedded so the daemon can tell
@@ -172,6 +173,7 @@ pub(crate) fn process_role(arguments: &[String]) -> CodexProcessRole {
                 | "--disable"
                 | "--remote"
                 | "--remote-auth-token-env"
+                | "--env"
         ) {
             if !inline_value && arguments.next().is_none() {
                 return Unknown;
@@ -201,6 +203,7 @@ pub(crate) fn process_role(arguments: &[String]) -> CodexProcessRole {
                 | "--dangerously-bypass-approvals-and-sandbox"
                 | "--yolo"
                 | "--dangerously-bypass-hook-trust"
+                | "--cloud"
         ) && !inline_value
         {
             continue;
@@ -263,6 +266,103 @@ pub(crate) async fn process_is_local_app_server(pid: u32) -> bool {
         .await
         .as_ref()
         .is_some_and(|args| process_role(args) == CodexProcessRole::LocalAppServer)
+}
+
+/// Bounded ceiling on same-user `codex` processes scanned when resolving a shared-daemon session's
+/// unique live interactive TUI by workspace directory.
+const MAX_SHARED_CODEX_TUI_SCAN: usize = 64;
+
+#[derive(Debug)]
+pub(crate) struct CodexSharedTuiProbe;
+
+impl crate::agent_protocol::SharedCodexTuiProbe for CodexSharedTuiProbe {
+    fn unique_tui_for_workspace<'a>(
+        &'a self,
+        workspace: &'a std::path::Path,
+    ) -> crate::agent_protocol::ContractFuture<'a, crate::agent_protocol::SharedTuiLookup> {
+        Box::pin(unique_live_tui_for_workspace(workspace))
+    }
+}
+
+#[derive(Debug)]
+enum SharedTuiCandidate {
+    /// Confirmed interactive Codex TUI with its working directory.
+    Interactive { pid: u32, cwd: std::path::PathBuf },
+    /// Live `codex` process whose argv or cwd could not be inspected before the deadline.
+    Incomplete,
+}
+
+fn canonical_workspace(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_unique_tui_from_candidates(
+    target_workspace: &std::path::Path,
+    candidates: impl IntoIterator<Item = SharedTuiCandidate>,
+) -> crate::agent_protocol::SharedTuiLookup {
+    use crate::agent_protocol::SharedTuiLookup;
+    if !target_workspace.is_absolute() {
+        return SharedTuiLookup::None;
+    }
+    let target = canonical_workspace(target_workspace);
+    let mut matched: Option<u32> = None;
+    let mut incomplete = false;
+    for candidate in candidates {
+        match candidate {
+            SharedTuiCandidate::Incomplete => incomplete = true,
+            SharedTuiCandidate::Interactive { pid, cwd } => {
+                if canonical_workspace(&cwd) == target {
+                    if matched.is_some() {
+                        return SharedTuiLookup::Ambiguous;
+                    }
+                    matched = Some(pid);
+                }
+            }
+        }
+    }
+    if incomplete {
+        return SharedTuiLookup::Unanswered;
+    }
+    match matched {
+        Some(pid) => SharedTuiLookup::Unique(pid),
+        None => SharedTuiLookup::None,
+    }
+}
+
+/// Resolves the unique live interactive Codex TUI whose canonical working directory matches
+/// `workspace`. Refuses ambiguity when two or more Codex TUIs share the workspace, and fails
+/// closed as `Unanswered` if any live `codex` process could not be inspected cleanly.
+pub(crate) async fn unique_live_tui_for_workspace(
+    workspace: &std::path::Path,
+) -> crate::agent_protocol::SharedTuiLookup {
+    use crate::agent_protocol::SharedTuiLookup;
+    if !workspace.is_absolute() {
+        return SharedTuiLookup::None;
+    }
+    let pids = crate::process::named("codex").await;
+    if pids.len() >= MAX_SHARED_CODEX_TUI_SCAN {
+        return SharedTuiLookup::Ambiguous;
+    }
+    let mut candidates = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let Some(args) = crate::process::arguments(pid).await else {
+            if crate::process::exists(pid) {
+                candidates.push(SharedTuiCandidate::Incomplete);
+            }
+            continue;
+        };
+        if process_role(&args) != CodexProcessRole::Tui {
+            continue;
+        }
+        let Some(cwd) = crate::process::cwd(pid).await else {
+            if crate::process::exists(pid) {
+                candidates.push(SharedTuiCandidate::Incomplete);
+            }
+            continue;
+        };
+        candidates.push(SharedTuiCandidate::Interactive { pid, cwd });
+    }
+    resolve_unique_tui_from_candidates(workspace, candidates)
 }
 
 /// Frames the Codex hook process serializes. This enum is the encode side of the dialect's
@@ -594,26 +694,113 @@ mod tests {
     }
 
     #[test]
-    fn custom_status_directory_is_local_bounded_codex_registration_data() {
+    fn codex_home_is_local_bounded_codex_registration_data() {
         let mut value: Value = serde_json::from_slice(&registration(PINNED_CODEX_VERSION)).unwrap();
-        value["terminal_status_directory"] = "/synthetic/custom-codex/tui-status".into();
+        value["codex_home"] = "/synthetic/custom-codex".into();
         let adapter = CodexAttachedAdapter;
         let normalized = adapter
             .decode_registration(&serde_json::to_vec(&value).unwrap(), Some(42))
             .unwrap();
-        assert!(normalized.terminal_binding.is_none());
+        assert_eq!(
+            normalized.route_source,
+            crate::agent_protocol::RouteSource::DirectProcess
+        );
         for directory in [
-            "relative/tui-status".to_owned(),
-            "/synthetic/wrong-child".to_owned(),
+            "relative/codex-home".to_owned(),
+            "/synthetic/with\0nul".to_owned(),
             "x".repeat(4097),
         ] {
-            value["terminal_status_directory"] = directory.into();
+            value["codex_home"] = directory.into();
             assert!(
                 adapter
                     .decode_registration(&serde_json::to_vec(&value).unwrap(), Some(42))
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn shared_tui_lookup_resolves_unique_and_refuses_ambiguous_or_incomplete() {
+        use crate::agent_protocol::SharedTuiLookup;
+        let target = std::path::Path::new("/synthetic/repo-a");
+        let other = std::path::Path::new("/synthetic/repo-b");
+
+        assert_eq!(
+            resolve_unique_tui_from_candidates(target, std::iter::empty()),
+            SharedTuiLookup::None
+        );
+        assert_eq!(
+            resolve_unique_tui_from_candidates(
+                std::path::Path::new("relative/repo-a"),
+                [SharedTuiCandidate::Interactive {
+                    pid: 101,
+                    cwd: target.to_path_buf(),
+                }],
+            ),
+            SharedTuiLookup::None
+        );
+        assert_eq!(
+            resolve_unique_tui_from_candidates(
+                target,
+                [
+                    SharedTuiCandidate::Interactive {
+                        pid: 101,
+                        cwd: target.to_path_buf(),
+                    },
+                    SharedTuiCandidate::Interactive {
+                        pid: 102,
+                        cwd: other.to_path_buf(),
+                    },
+                ],
+            ),
+            SharedTuiLookup::Unique(101)
+        );
+        assert_eq!(
+            resolve_unique_tui_from_candidates(
+                target,
+                [
+                    SharedTuiCandidate::Interactive {
+                        pid: 101,
+                        cwd: target.to_path_buf(),
+                    },
+                    SharedTuiCandidate::Interactive {
+                        pid: 102,
+                        cwd: target.to_path_buf(),
+                    },
+                ],
+            ),
+            SharedTuiLookup::Ambiguous
+        );
+        assert_eq!(
+            resolve_unique_tui_from_candidates(
+                target,
+                [
+                    SharedTuiCandidate::Interactive {
+                        pid: 101,
+                        cwd: target.to_path_buf(),
+                    },
+                    SharedTuiCandidate::Incomplete,
+                ],
+            ),
+            SharedTuiLookup::Unanswered
+        );
+        assert_eq!(
+            resolve_unique_tui_from_candidates(
+                target,
+                [
+                    SharedTuiCandidate::Interactive {
+                        pid: 101,
+                        cwd: target.to_path_buf(),
+                    },
+                    SharedTuiCandidate::Incomplete,
+                    SharedTuiCandidate::Interactive {
+                        pid: 102,
+                        cwd: target.to_path_buf(),
+                    },
+                ],
+            ),
+            SharedTuiLookup::Ambiguous
+        );
     }
 
     #[test]

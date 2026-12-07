@@ -2558,7 +2558,7 @@ mod tests {
     ) -> tokio::sync::mpsc::Receiver<crate::agent_session::BridgeCommandEnvelope> {
         let (sender, receiver) = tokio::sync::mpsc::channel(4);
         let registration = NormalizedRegistration {
-            terminal_binding: None,
+            route_source: crate::agent_protocol::RouteSource::DirectProcess,
             history_boundary: None,
             upstream_identity: session.into(),
             process_nonce: "fixture-human-writer".into(),

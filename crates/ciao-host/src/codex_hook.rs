@@ -117,11 +117,10 @@ async fn observe(paths: &CiaoPaths, event: &mut String) -> Result<()> {
     let Some(mut dispatch) = map_hook_input(&value, &facts)? else {
         return Ok(());
     };
-    dispatch.registration.terminal_status_directory = Some(
+    dispatch.registration.codex_home = Some(
         crate::codex_integration::codex_home(paths)
-            .join("tui-status")
             .to_str()
-            .ok_or_else(|| anyhow!("Codex terminal status directory is not UTF-8"))?
+            .ok_or_else(|| anyhow!("Codex home directory is not UTF-8"))?
             .to_owned(),
     );
     let registration = serde_json::to_value(dispatch.registration)?;
@@ -507,7 +506,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
             // the whole conversation on disk and the host reads history through the vendor's
             // own protocol instead.
             workspace_path: cwd.to_owned(),
-            terminal_status_directory: None,
+            codex_home: None,
         },
         event,
         turn,

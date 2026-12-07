@@ -839,9 +839,7 @@ pub async fn run(paths: CiaoPaths) -> Result<()> {
     let workspace = WorkspaceConfig::for_home(&paths.home);
     let agent_sessions =
         AgentSessionSupervisor::load(&paths.agent_metadata_file, workspace.clone())?
-            .with_terminal_binding_probe(Arc::new(
-                crate::codex_terminal_status::CodexTerminalBindingProbe,
-            ));
+            .with_shared_tui_probe(Arc::new(crate::codex_adapter::CodexSharedTuiProbe));
     let codex_adoptions = Arc::new(crate::codex_adopted::AdoptionRegistry::load(
         crate::codex_adopted::runtime_file(&paths),
     ));
@@ -1061,31 +1059,13 @@ async fn monitor_agent_routes(state: Arc<RuntimeState>) {
     // Route recovery runs on a multiple of this loop rather than every pass: a session with no
     // pane to find would otherwise shell out to a provider every second forever.
     let mut ticks: u32 = 0;
-    let mut shared_recovery = tokio::task::JoinSet::new();
     let mut provider_recovery = tokio::task::JoinSet::new();
     let mut cadence = tokio::time::interval(AGENT_ROUTE_REVALIDATION_INTERVAL);
     cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = shared_recovery.join_next(), if !shared_recovery.is_empty() => {}
             _ = provider_recovery.join_next(), if !provider_recovery.is_empty() => {}
             _ = cadence.tick() => {
-                // Single-flight jobs, never a queue. Native helper work must not block
-                // managed supervision; cancellation retains native child cleanup ownership.
-                if shared_recovery.is_empty() {
-                    let state = state.clone();
-                    shared_recovery.spawn(async move {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(90),
-                            crate::agent_bridge::recover_shared_status(
-                                &state.agent_sessions,
-                                &state.codex_adoptions,
-                                &state.paths,
-                            ),
-                        )
-                        .await;
-                    });
-                }
                 state.agent_sessions.sweep_dead_sessions();
                 state.agent_sessions.expire_stale_turn_claims();
                 state.agent_sessions.revalidate_live_routes().await;
@@ -1106,9 +1086,7 @@ async fn monitor_agent_routes(state: Arc<RuntimeState>) {
             }
         }
     }
-    shared_recovery.abort_all();
     provider_recovery.abort_all();
-    while shared_recovery.join_next().await.is_some() {}
     while provider_recovery.join_next().await.is_some() {}
 }
 
@@ -5317,9 +5295,7 @@ mod tests {
             .join("agent-metadata.json");
         let agent_sessions = AgentSessionSupervisor::load(&agent_metadata, workspace.clone())
             .unwrap()
-            .with_terminal_binding_probe(Arc::new(
-                crate::codex_terminal_status::CodexTerminalBindingProbe,
-            ));
+            .with_shared_tui_probe(Arc::new(crate::codex_adapter::CodexSharedTuiProbe));
         let home = paired_path.parent().unwrap();
         let workspaces =
             crate::workspace_scan::WorkspaceDirectory::load(home, home.to_owned()).unwrap();

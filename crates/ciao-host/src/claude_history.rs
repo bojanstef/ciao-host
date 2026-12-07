@@ -1347,7 +1347,7 @@ mod tests {
             AgentCapabilities, CommandCapabilities, InteractionCapabilities, Observation, TurnState,
         };
         crate::agent_session::NormalizedRegistration {
-            terminal_binding: None,
+            route_source: crate::agent_protocol::RouteSource::DirectProcess,
             history_boundary: None,
             upstream_identity: format!("grounded-session-{index}"),
             process_nonce: format!("grounded-nonce-{index:04}"),

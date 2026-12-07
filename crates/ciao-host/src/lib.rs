@@ -28,7 +28,6 @@ pub(crate) mod codex_history;
 pub(crate) mod codex_hook;
 pub mod codex_integration;
 pub(crate) mod codex_session_index;
-pub(crate) mod codex_terminal_status;
 pub mod daemon;
 pub(crate) mod downloads;
 pub(crate) mod drift;
@@ -45,7 +44,6 @@ pub(crate) mod integration_status;
 pub mod ipc;
 pub mod key_exchange;
 pub(crate) mod live_activity;
-pub mod native_codex_image;
 #[cfg(test)]
 mod netlab;
 pub(crate) mod notify;

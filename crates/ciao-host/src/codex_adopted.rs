@@ -588,7 +588,7 @@ pub(crate) fn adopted_registration(
 ) -> NormalizedRegistration {
     let compatible = adopted_compatible(&params.adapter_version);
     NormalizedRegistration {
-        terminal_binding: None,
+        route_source: crate::agent_protocol::RouteSource::DirectProcess,
         history_boundary: None,
         upstream_identity: codex_conversation_session_id(&params.thread_id),
         process_nonce: keyed_digest(CODEX_ADOPTED_DOMAIN, "nonce", &params.thread_id),

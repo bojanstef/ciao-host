@@ -204,7 +204,7 @@ impl OpencodeBridgeRegister {
         let state = classify_vendor_version(&self.adapter_version, PINNED_OPENCODE_VERSION);
         let compatible = state.admitted();
         Ok(NormalizedRegistration {
-            terminal_binding: None,
+            route_source: crate::agent_protocol::RouteSource::DirectProcess,
             history_boundary: None,
             upstream_identity: self.session_id,
             process_nonce: self.process_nonce,

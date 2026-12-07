@@ -452,7 +452,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
                 // the parent's workspace; `register_observer_locked` retains the parent facts.
                 workspace_display: workspace_display(""),
                 workspace_path: String::new(),
-                terminal_status_directory: None,
+                codex_home: None,
             },
             event: AgyHookEventFrame::ChildActivity {
                 v: AGY_HOOK_PROTOCOL_VERSION,
@@ -548,7 +548,7 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
             process_id: facts.process_id,
             workspace_display: workspace_display(cwd),
             workspace_path: cwd.to_owned(),
-            terminal_status_directory: None,
+            codex_home: None,
         },
         event,
         turn,

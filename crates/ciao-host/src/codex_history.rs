@@ -226,6 +226,20 @@ pub(crate) async fn read_observed_history(
     }
 }
 
+/// Records the exact Codex binary running as `process_id` into `codex-runtime.json`,
+/// so `ciao peers start` can locate the user's Codex binary even before a first turn triggers
+/// a full history backfill.
+pub(crate) fn spawn_binary_evidence_record(
+    adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
+    process_id: u32,
+) {
+    tokio::spawn(async move {
+        if let Some(binary) = codex_binary_of(process_id).await {
+            adoptions.record_binary_evidence(binary);
+        }
+    });
+}
+
 /// The exact binary the observed session is running, taken from the process itself.
 ///
 /// Not a `PATH` lookup: the daemon's environment comes from a service manager and need not

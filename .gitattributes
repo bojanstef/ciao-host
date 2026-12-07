@@ -1,3 +1,0 @@
-# Unified diffs require a leading space on empty context lines. Source whitespace is
-# checked in the patched vendor tree; these files preserve that exact reviewed diff.
-integrations/codex/terminal-status/*.patch -whitespace

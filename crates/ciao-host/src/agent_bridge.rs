@@ -406,23 +406,9 @@ pub(crate) async fn handle_agent_bridge(
         .select(&first, peer_pid)
         .map_err(|_| anyhow!("agent bridge registration was invalid"))?;
     let peer_pid = peer_pid.ok_or_else(|| anyhow!("agent bridge peer process is unavailable"))?;
-    // Authentication always concerns the actual event producer. A separately proven terminal
-    // may own the route, but the hook is not its descendant in shared-server mode.
+    // Authentication always concerns the actual event producer: either an interactive TUI or
+    // stock Codex's local shared `codex app-server`.
     let producer_process_id = selected.registration.process_id;
-    let peer_identity = if selected.codec.id() == "codex" {
-        crate::process::terminal_identity(peer_pid).await
-    } else {
-        None
-    };
-    let producer_identity = if selected.codec.id() == "codex" {
-        Some(
-            crate::process::terminal_identity(producer_process_id)
-                .await
-                .ok_or_else(|| anyhow!("Codex producer incarnation is unavailable"))?,
-        )
-    } else {
-        None
-    };
     if !process_descends_from(peer_pid, selected.registration.process_id).await {
         bail!("agent bridge peer is not descended from its claimed process");
     }
@@ -442,42 +428,18 @@ pub(crate) async fn handle_agent_bridge(
         if selected.codec.id() != "codex" {
             bail!("agent bridge process is not an attached interactive TUI");
         }
-        if !crate::codex_adapter::process_is_local_app_server(producer_process_id).await
-            || !selected.registration.compatible
-        {
-            bail!("Codex event producer is not a supported local app-server");
+        if !crate::codex_adapter::process_is_local_app_server(producer_process_id).await {
+            bail!("Codex event producer is not an interactive TUI or local app-server");
         }
-        let directory = codex_terminal_status_directory(&first)?;
-        let binding = crate::codex_terminal_status::resolve_shared(
-            &directory,
-            producer_process_id,
-            &selected.registration.upstream_identity,
-        )
-        .await?
-        .ok_or_else(|| anyhow!("Codex shared terminal binding is unavailable or ambiguous"))?;
-        if producer_identity.as_ref() != Some(&binding.server_identity)
-            || crate::process::terminal_identity(producer_process_id).await != producer_identity
-            || !process_descends_from(peer_pid, producer_process_id).await
-            || peer_identity.is_none()
-            || crate::process::terminal_identity(peer_pid).await != peer_identity
-        {
-            bail!("Codex event producer changed during terminal authentication");
-        }
+        mark_shared_codex_registration(&mut selected.registration)?;
         tracing::debug!(
             producer_pid = producer_process_id,
-            terminal_pid = binding.tui_pid,
-            selection_generation = binding.generation,
-            "shared Codex terminal authenticated"
+            "shared Codex app-server hook producer authenticated"
         );
-        bind_shared_codex_registration(&mut selected.registration, binding)?;
     }
-    let process_start = if let Some(binding) = &selected.registration.terminal_binding {
-        binding.tui_identity.clone()
-    } else {
-        process_start_fingerprint(selected.registration.process_id)
-            .await
-            .ok_or_else(|| anyhow!("agent bridge process identity is unavailable"))?
-    };
+    let process_start = process_start_fingerprint(selected.registration.process_id)
+        .await
+        .ok_or_else(|| anyhow!("agent bridge process identity is unavailable"))?;
     selected.registration.process_nonce = authenticated_process_nonce(
         &selected.registration.process_nonce,
         selected.registration.process_id,
@@ -498,38 +460,14 @@ pub(crate) async fn handle_agent_bridge(
             adoptions.note_hook_event(&thread_id, agent_process_id);
         }
         let compatible = selected.registration.compatible;
-        let terminal_binding = selected.registration.terminal_binding.clone();
         let codex_home = if selected.codec.id() == "codex" {
-            codex_terminal_status_directory(&first)?
-                .parent()
-                .map(std::path::Path::to_owned)
+            Some(codex_home_from_registration(&first)?)
         } else {
             None
         };
-        let shared_hook = match &terminal_binding {
-            Some(binding) => Some(crate::codex_terminal_status::HookAssociation {
-                binding: binding.clone(),
-                peer_pid,
-                peer_identity: peer_identity
-                    .ok_or_else(|| anyhow!("Codex hook peer incarnation is unavailable"))?,
-            }),
-            None => None,
-        };
-        let (registered, pending_hook_guard) = if shared_hook.is_some() {
-            let (registered, guard) = sessions
-                .register_shared_observer(selected.registration)
-                .await?;
-            (registered, Some(guard))
-        } else {
-            (
-                sessions.register_observer(selected.registration).await?,
-                None,
-            )
-        };
-        if let Some(binding) = terminal_binding
-            && crate::codex_terminal_status::remember_verified_directory(&binding).is_err()
-        {
-            tracing::debug!("Codex terminal recovery directory could not be retained");
+        let registered = sessions.register_observer(selected.registration).await?;
+        if selected.codec.id() == "codex" && compatible {
+            crate::codex_history::spawn_binary_evidence_record(adoptions.clone(), agent_process_id);
         }
         log_registration("observer", &adapter_family, &adapter_version, &registered);
         // Adapters whose transcript is the conversation of record (Claude, Antigravity) backfill
@@ -554,12 +492,10 @@ pub(crate) async fn handle_agent_bridge(
             shutdown,
             selected.codec,
             registered,
-            pending_hook_guard,
             AgentProcessIdentity {
                 thread_id,
                 process_id: agent_process_id,
                 codex_home,
-                shared_hook,
             },
         )
         .await;
@@ -711,35 +647,25 @@ fn confirming_whereabouts(mut registered: Value, asked: bool) -> Value {
     registered
 }
 
-fn codex_terminal_status_directory(first: &[u8]) -> Result<std::path::PathBuf> {
+fn codex_home_from_registration(first: &[u8]) -> Result<std::path::PathBuf> {
     let value: Value = decode_bridge_body(first)?;
-    if let Some(directory) = value
-        .get("terminal_status_directory")
-        .and_then(Value::as_str)
-    {
-        // The codec has already validated the optional field. The endpoint independently
-        // proves its owner and PID; this path only selects the vendor home's rendezvous.
+    if let Some(directory) = value.get("codex_home").and_then(Value::as_str) {
         return Ok(std::path::PathBuf::from(directory));
     }
     let paths = crate::storage::CiaoPaths::discover()?;
-    Ok(crate::codex_integration::codex_home(&paths).join("tui-status"))
+    Ok(crate::codex_integration::codex_home(&paths))
 }
 
-fn bind_shared_codex_registration(
+fn mark_shared_codex_registration(
     registration: &mut crate::agent_session::NormalizedRegistration,
-    binding: crate::codex_terminal_status::TerminalBinding,
 ) -> Result<()> {
     if registration.adapter_family != "Codex"
         || registration.topology != "attached"
-        || binding.server_pid != registration.process_id
-        || binding.tui_pid == binding.server_pid
-        || binding.thread_id != registration.upstream_identity
+        || registration.capabilities.commands != crate::agent_protocol::CommandCapabilities::none()
     {
-        bail!("Codex shared terminal binding does not match its authenticated producer");
+        bail!("Codex shared registration is not a read-only attached Codex session");
     }
-    registration.process_id = binding.tui_pid;
-    registration.process_nonce = crate::codex_hook::process_nonce(binding.tui_pid);
-    registration.terminal_binding = Some(binding);
+    registration.route_source = crate::agent_protocol::RouteSource::SharedCodexWorkspace;
     Ok(())
 }
 
@@ -793,15 +719,8 @@ pub(crate) async fn readopt_attached(
             let Some(process_start) = process_start_fingerprint(sighting.process_id).await else {
                 continue;
             };
-            if let Some(registered) = readopt_one(
-                sessions,
-                adoptions,
-                adapter,
-                &sighting,
-                &process_start,
-                None,
-            )
-            .await
+            if let Some(registered) =
+                readopt_one(sessions, adoptions, adapter, &sighting, &process_start).await
             {
                 readopted.push(registered);
             }
@@ -814,173 +733,6 @@ pub(crate) async fn readopt_attached(
     readopted
 }
 
-/// Bounded source-specific poll; all receipts precede status/native awaits. Native facts
-/// cannot discover unknown conversations or manufacture prior hook ancestry.
-pub(crate) async fn recover_shared_status(
-    sessions: &AgentSessionSupervisor,
-    adoptions: &std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
-    paths: &crate::storage::CiaoPaths,
-) {
-    let receipts = sessions.shared_recovery_receipts();
-    if receipts.is_empty() {
-        return;
-    }
-    let mut directories =
-        crate::codex_terminal_status::known_status_directories().unwrap_or_default();
-    for receipt in &receipts {
-        if let Some(directory) = receipt.directory()
-            && !directories.iter().any(|known| known == directory)
-        {
-            directories.push(directory.to_owned());
-        }
-    }
-    for directory in directories {
-        let Ok(bindings) = crate::codex_terminal_status::live_bindings(&directory).await else {
-            continue;
-        };
-        for binding in bindings {
-            let Some(receipt) = receipts
-                .iter()
-                .find(|receipt| sessions.recovery_matches_thread(receipt, &binding))
-            else {
-                continue;
-            };
-            if receipt.unchanged(&binding) {
-                continue;
-            }
-            let Some(cwd) = crate::process::cwd(binding.tui_pid).await else {
-                continue;
-            };
-            let Some(cwd) = cwd.to_str() else { continue };
-            let sighting = AgentSighting {
-                vendor_session_id: binding.thread_id.clone(),
-                process_id: binding.tui_pid,
-                cwd: cwd.into(),
-            };
-            let Some(mut registration) = shared_recovery_registration(
-                &sighting,
-                &binding,
-                &receipt.lineage().adapter_version,
-            ) else {
-                continue;
-            };
-            let derived: Option<std::sync::Arc<dyn crate::agent_protocol::DerivedAdmissionProof>> =
-                if sessions.recovery_needs_native(receipt, &registration) {
-                    let proof: Option<
-                        std::sync::Arc<dyn crate::agent_protocol::DerivedAdmissionProof>,
-                    > = match receipt
-                        .derived()
-                        .filter(|proof| proof.covers(receipt.lineage(), &binding))
-                    {
-                        Some(proof) => Some(proof.clone()),
-                        None => crate::codex_terminal_status::DerivedAdmission::observe(
-                            paths,
-                            receipt.lineage(),
-                            &binding,
-                        )
-                        .await
-                        .map(|proof| {
-                            std::sync::Arc::new(proof)
-                                as std::sync::Arc<dyn crate::agent_protocol::DerivedAdmissionProof>
-                        }),
-                    };
-                    let Some(proof) = proof else { continue };
-                    let Some(measured) = shared_recovery_registration(
-                        &sighting,
-                        &binding,
-                        crate::codex_adapter::PINNED_CODEX_VERSION,
-                    ) else {
-                        continue;
-                    };
-                    registration = measured;
-                    Some(proof)
-                } else {
-                    None
-                };
-            if !crate::codex_terminal_status::revalidate(&binding).await {
-                continue;
-            }
-            if let Some(proof) = &derived
-                && !proof.revalidate(paths, &binding).await
-            {
-                continue;
-            }
-            if derived.is_some() && !crate::codex_terminal_status::revalidate(&binding).await {
-                continue;
-            }
-            let measured = derived.as_ref().map(|proof| {
-                let (backend, tui) = proof.versions();
-                (backend.to_owned(), tui.to_owned())
-            });
-            let read_history = registration.compatible;
-            let Some(row) = sessions.commit_shared_recovery(receipt, registration, derived) else {
-                continue;
-            };
-            if let Some((backend_version, tui_version)) = measured {
-                tracing::info!(session = %row.registered.session_id, backend_pid = binding.server_pid,
-                    tui_pid = binding.tui_pid, generation = row.registered.process_generation,
-                    backend_version, tui_version, "Codex native image derived admission");
-            }
-            tracing::info!(session = %row.registered.session_id, generation = row.registered.process_generation,
-                shared_recovered = 1, "Codex shared observation recovered");
-            // History first, then resolve against its exact successor receipt. Never race a
-            // history epoch advance against provider minting, nor borrow a newer hook's fence.
-            let row = if read_history {
-                backfill_recovered_shared(sessions, adoptions, row).await
-            } else {
-                row
-            };
-            sessions.resolve_recovered_route(&row).await;
-        }
-    }
-}
-
-fn shared_recovery_registration(
-    sighting: &AgentSighting,
-    binding: &crate::codex_terminal_status::TerminalBinding,
-    version: &str,
-) -> Option<crate::agent_session::NormalizedRegistration> {
-    let hook_nonce = CODEX_ADAPTER.hook_process_nonce(binding.tui_pid)?;
-    let mut registration = CODEX_ADAPTER
-        .readopted_registration(sighting, hook_nonce.clone(), version.into())?
-        .ok()?;
-    registration.process_nonce =
-        authenticated_process_nonce(&hook_nonce, binding.tui_pid, &binding.tui_identity);
-    registration.terminal_binding = Some(binding.clone());
-    Some(registration)
-}
-
-async fn backfill_recovered_shared(
-    sessions: &AgentSessionSupervisor,
-    adoptions: &std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
-    row: crate::agent_session::RecoveredSharedRow,
-) -> crate::agent_session::RecoveredSharedRow {
-    let Some(home) = row.binding.status_directory.parent() else {
-        return row;
-    };
-    let Some((binary, history)) = crate::codex_history::read_observed_history(
-        row.binding.server_pid,
-        home,
-        &row.binding.thread_id,
-        crate::codex_history::NO_LIVE_RUN,
-    )
-    .await
-    else {
-        return row;
-    };
-    let count = history.entries.len();
-    let complete = history.complete;
-    match sessions.backfill_recovered_shared(&row, history.entries, complete) {
-        Ok(current) => {
-            adoptions.record_binary_evidence(binary);
-            tracing::info!(session = %row.registered.session_id, count, complete, "Codex history reconciled");
-            current
-        }
-        // A failed/superseded read retains the old fence. Route resolution will refuse it.
-        Err(_) => row,
-    }
-}
-
 /// One sighting, with the process start already read — the part a test can drive without a
 /// live vendor, herdr, or process.
 async fn readopt_one(
@@ -989,16 +741,9 @@ async fn readopt_one(
     adapter: &dyn AttachedAgentAdapter,
     sighting: &AgentSighting,
     process_start: &str,
-    terminal_binding: Option<crate::codex_terminal_status::TerminalBinding>,
 ) -> Option<RegisteredAgentSession> {
     let hook_nonce = adapter.hook_process_nonce(sighting.process_id)?;
-    let nonce = authenticated_process_nonce(
-        &hook_nonce,
-        sighting.process_id,
-        terminal_binding
-            .as_ref()
-            .map_or(process_start, |binding| binding.tui_identity.as_str()),
-    );
+    let nonce = authenticated_process_nonce(&hook_nonce, sighting.process_id, process_start);
     let (family, adapter_version) =
         sessions.registered_process(&sighting.vendor_session_id, &nonce)?;
     let mut registration = adapter
@@ -1008,31 +753,16 @@ async fn readopt_one(
     if registration.adapter_family != family {
         return None;
     }
-    if let Some(binding) = &terminal_binding {
-        let lineage = sessions.registered_backend_lineage(&sighting.vendor_session_id, &nonce)?;
-        if !lineage.matches(binding, &registration.adapter_version) {
-            return None;
-        }
-    }
     registration.process_nonce = nonce;
-    let history_process_id = terminal_binding
-        .as_ref()
-        .map_or(sighting.process_id, |binding| binding.server_pid);
-    let codex_home = if adapter.id() != "codex" {
-        None
-    } else if let Some(binding) = &terminal_binding {
-        binding
-            .status_directory
-            .parent()
-            .map(std::path::Path::to_owned)
-    } else {
+    let codex_home = if adapter.id() == "codex" {
         crate::codex_history::home_for_live_rollout(
             sighting.process_id,
             &sighting.vendor_session_id,
         )
         .await
+    } else {
+        None
     };
-    registration.terminal_binding = terminal_binding;
     // The hook path's own rule: an unestablished build's record is no better established than
     // its hooks, so only a compatible one is read.
     let read_history = registration.compatible;
@@ -1046,7 +776,7 @@ async fn readopt_one(
                 sighting.vendor_session_id.clone(),
                 crate::codex_history::NO_LIVE_RUN.into(),
                 crate::codex_history::HistorySource {
-                    process_id: history_process_id,
+                    process_id: sighting.process_id,
                     codex_home,
                 },
                 registered.process_generation,
@@ -1069,7 +799,6 @@ struct AgentProcessIdentity {
     thread_id: String,
     process_id: u32,
     codex_home: Option<std::path::PathBuf>,
-    shared_hook: Option<crate::codex_terminal_status::HookAssociation>,
 }
 
 #[allow(clippy::too_many_arguments)] // one call site; a params struct would be ceremony
@@ -1081,7 +810,6 @@ async fn handle_transient_agent_event(
     mut shutdown: watch::Receiver<bool>,
     codec: &dyn AttachedAgentAdapter,
     registered: RegisteredAgentSession,
-    pending_hook_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     agent: AgentProcessIdentity,
 ) -> Result<()> {
     let body = tokio::select! {
@@ -1100,23 +828,6 @@ async fn handle_transient_agent_event(
     let event = codec
         .decode_event(&body)
         .map_err(|_| anyhow!("agent event was invalid"))?;
-    // Fresh read-only association is explicitly distinct from route continuity. Never
-    // replay this event against another thread/TUI or borrow a later hook's registration.
-    let _shared_hook_guard = pending_hook_guard;
-    let registered = if let Some(association) = &agent.shared_hook {
-        let fresh = association.resolve().await;
-        sessions
-            .finish_readonly_hook_association(&registered, &association.binding, fresh)
-            .ok_or_else(|| anyhow!("agent terminal binding changed before event delivery"))?
-    } else {
-        if !sessions
-            .revalidate_terminal_binding(&registered.session_id)
-            .await
-        {
-            bail!("agent terminal binding changed before event delivery");
-        }
-        registered
-    };
     let mut context = AdapterEventContext {
         sessions: &sessions,
         adoptions: &adoptions,
@@ -1227,81 +938,6 @@ mod tests {
         assert!(!process_looks_like_tui(std::process::id(), "codex").await);
     }
 
-    // Ported independent review reproductions: discovery is not a hook and a backend
-    // incarnation cannot borrow the preceding producer's version.
-    #[tokio::test]
-    async fn recovery_preserves_hook_token_and_requires_backend_lineage() {
-        for change in 0..5 {
-            let tmp = tempdir().unwrap();
-            let sessions = AgentSessionSupervisor::load(
-                &tmp.path().join("metadata.json"),
-                WorkspaceConfig::with_binary_dirs(Vec::new()),
-            )
-            .unwrap();
-            let adoptions = std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default());
-            let mut sighting = AgentSighting {
-                vendor_session_id: "22222222-2222-4222-8222-222222222222".into(),
-                process_id: 2147483600,
-                cwd: "/tmp".into(),
-            };
-            let mut binding = crate::codex_terminal_status::TerminalBinding {
-                tui_pid: sighting.process_id,
-                tui_identity: "known-tui".into(),
-                server_pid: 2147483601,
-                server_identity: "known-backend".into(),
-                generation: 1,
-                thread_id: sighting.vendor_session_id.clone(),
-                status_directory: tmp.path().join("missing"),
-            };
-            let nonce = CODEX_ADAPTER
-                .hook_process_nonce(sighting.process_id)
-                .unwrap();
-            let mut registration = CODEX_ADAPTER
-                .readopted_registration(
-                    &sighting,
-                    nonce.clone(),
-                    crate::codex_adapter::PINNED_CODEX_VERSION.into(),
-                )
-                .unwrap()
-                .unwrap();
-            registration.process_nonce =
-                authenticated_process_nonce(&nonce, sighting.process_id, &binding.tui_identity);
-            registration.terminal_binding = Some(binding.clone());
-            let original = sessions.register_observer(registration).await.unwrap();
-            match change {
-                1 => binding.server_pid += 1,
-                2 => binding.server_identity.push_str("-replacement"),
-                3 => binding.tui_identity.push_str("-replacement"),
-                4 => {
-                    sighting.vendor_session_id = "33333333-3333-4333-8333-333333333333".into();
-                    binding.thread_id.clone_from(&sighting.vendor_session_id);
-                }
-                _ => {}
-            }
-            let recovered = readopt_one(
-                &sessions,
-                &adoptions,
-                &CODEX_ADAPTER,
-                &sighting,
-                "unused",
-                Some(binding),
-            )
-            .await;
-            if change != 0 {
-                assert!(
-                    recovered.is_none(),
-                    "changed backend/TUI or unknown thread borrowed old lineage: {change}"
-                );
-            } else {
-                assert_eq!(
-                    recovered.unwrap(),
-                    original,
-                    "discovery changed the hook receipt"
-                );
-            }
-        }
-    }
-
     fn pi_registration(adapter: Option<&str>) -> Vec<u8> {
         let mut value = serde_json::json!({
             "v": 1,
@@ -1326,62 +962,40 @@ mod tests {
     }
 
     #[test]
-    fn shared_codex_maps_only_a_matching_producer_and_keeps_the_terminal_as_owner() {
+    fn shared_codex_registration_marks_workspace_routing_and_keeps_read_only() {
         let body = serde_json::to_vec(&serde_json::json!({
             "v": 1, "type": "register", "adapter": "codex",
             "adapter_version": crate::codex_adapter::PINNED_CODEX_VERSION,
             "mode": "tui_hook", "session_id": "019fbfaf-d4fc-7452-99b7-53b47c5e7e8f",
             "process_nonce": "producer-nonce", "process_id": 42,
-            "workspace_display": "Fixture", "workspace_path": "/synthetic/Fixture"
+            "workspace_display": "Fixture", "workspace_path": "/synthetic/Fixture",
+            "codex_home": "/synthetic/custom-codex"
         }))
         .unwrap();
-        let registration = AgentAdapterRegistry::production()
+        let mut registration = AgentAdapterRegistry::production()
             .select(&body, Some(43))
             .unwrap()
             .registration;
         assert_eq!(registration.process_id, 42);
-        assert!(registration.terminal_binding.is_none());
-        let binding = crate::codex_terminal_status::TerminalBinding {
-            tui_pid: 84,
-            tui_identity: "fixture-tui".into(),
-            server_pid: 42,
-            server_identity: "fixture-server".into(),
-            generation: 1,
-            thread_id: registration.upstream_identity.clone(),
-            status_directory: "/synthetic/tui-status".into(),
-        };
-        for invalid in [
-            crate::codex_terminal_status::TerminalBinding {
-                server_pid: 41,
-                ..binding.clone()
-            },
-            crate::codex_terminal_status::TerminalBinding {
-                tui_pid: 42,
-                ..binding.clone()
-            },
-            crate::codex_terminal_status::TerminalBinding {
-                thread_id: "another-thread".into(),
-                ..binding.clone()
-            },
-        ] {
-            let mut unchanged = registration.clone();
-            assert!(bind_shared_codex_registration(&mut unchanged, invalid).is_err());
-            assert_eq!(unchanged, registration);
-        }
-        let mut mapped = registration;
-        bind_shared_codex_registration(&mut mapped, binding.clone()).unwrap();
-        assert_eq!(mapped.process_id, binding.tui_pid);
-        assert_ne!(mapped.process_id, binding.server_pid);
         assert_eq!(
-            mapped.process_nonce,
-            crate::codex_hook::process_nonce(binding.tui_pid)
+            registration.route_source,
+            crate::agent_protocol::RouteSource::DirectProcess
         );
-        assert_eq!(mapped.terminal_binding, Some(binding));
         assert_eq!(
-            mapped.capabilities.commands,
+            codex_home_from_registration(&body).unwrap(),
+            std::path::PathBuf::from("/synthetic/custom-codex")
+        );
+        mark_shared_codex_registration(&mut registration).unwrap();
+        assert_eq!(registration.process_id, 42);
+        assert_eq!(
+            registration.route_source,
+            crate::agent_protocol::RouteSource::SharedCodexWorkspace
+        );
+        assert_eq!(
+            registration.capabilities.commands,
             crate::agent_protocol::CommandCapabilities::none()
         );
-        mapped.validate().unwrap();
+        registration.validate().unwrap();
     }
 
     #[test]
@@ -1477,7 +1091,7 @@ mod tests {
             let after = load();
             assert_eq!(after.active_count(), 0, "{id}: a restart starts empty");
             assert!(
-                readopt_one(&after, &adoptions, adapter, &sighting, "start-b", None)
+                readopt_one(&after, &adoptions, adapter, &sighting, "start-b")
                     .await
                     .is_none(),
                 "{id}: the same pid started again is a different process"
@@ -1487,7 +1101,7 @@ mod tests {
                 ..sighting.clone()
             };
             assert!(
-                readopt_one(&after, &adoptions, adapter, &stranger, "start-a", None)
+                readopt_one(&after, &adoptions, adapter, &stranger, "start-a")
                     .await
                     .is_none(),
                 "{id}: an ID this daemon never mapped"
@@ -1498,14 +1112,14 @@ mod tests {
                 &CLAUDE_ADAPTER
             };
             assert!(
-                readopt_one(&after, &adoptions, other, &sighting, "start-a", None)
+                readopt_one(&after, &adoptions, other, &sighting, "start-a")
                     .await
                     .is_none(),
                 "{id}: another dialect cannot claim this process"
             );
             assert_eq!(after.active_count(), 0);
 
-            let readopted = readopt_one(&after, &adoptions, adapter, &sighting, "start-a", None)
+            let readopted = readopt_one(&after, &adoptions, adapter, &sighting, "start-a")
                 .await
                 .unwrap_or_else(|| panic!("{id}: the process the metadata knows comes back"));
             assert_eq!(readopted.session_id, first.session_id, "{id}");
@@ -2467,7 +2081,6 @@ mod tests {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     process_id: std::process::id(),
                     codex_home: None,
-                    shared_hook: None,
                 };
                 let task = tokio::spawn(async move {
                     handle_transient_agent_event(
@@ -2478,7 +2091,6 @@ mod tests {
                         shutdown,
                         selected.codec,
                         registered,
-                        None,
                         agent,
                     )
                     .await
@@ -2606,7 +2218,6 @@ mod tests {
                     thread_id: parent_id.into(),
                     process_id: std::process::id(),
                     codex_home: None,
-                    shared_hook: None,
                 };
                 let task = tokio::spawn(async move {
                     handle_transient_agent_event(
@@ -2617,7 +2228,6 @@ mod tests {
                         shutdown,
                         selected.codec,
                         registered,
-                        None,
                         agent,
                     )
                     .await

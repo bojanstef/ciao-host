@@ -27,14 +27,13 @@ use crate::{
         AGENT_PROTOCOL_VERSION, AgentAdapterMetadata, AgentCapabilities, AgentCommand,
         AgentDeltaChange, AgentModelOption, AgentProtocolError, AgentServerFrame,
         AgentSessionDelta, AgentSessionDescriptor, AgentSessionList, AgentSessionSnapshot,
-        BackendLineage, CommandCapabilities, CommandReceipt, ContractFuture, DerivedAdmissionProof,
-        DriftNote, MAX_COMMAND_RECEIPTS, MAX_PENDING_INTERACTIONS, MAX_RECENT_PROMPT_BYTES,
-        MAX_RETAINED_TEXT_BYTES, MAX_TIMELINE_PAGE_BYTES, MAX_TIMELINE_PAGE_ENTRIES,
-        NotificationFacts, Observation, PendingInteraction, TRUNCATION_BODY_AVAILABLE,
-        TerminalBinding, TerminalBindingProbe, TerminalFallback, TimelineBody, TimelineEntry,
-        TimelinePage, TimelineWindow, Truncation, TurnState, bounded_session_list,
-        encoded_frame_len, fit_entry_alone, fit_entry_to_frame, fit_snapshot_to_frame,
-        valid_opaque_id, valid_token,
+        CommandCapabilities, CommandReceipt, ContractFuture, DriftNote, MAX_COMMAND_RECEIPTS,
+        MAX_PENDING_INTERACTIONS, MAX_RECENT_PROMPT_BYTES, MAX_RETAINED_TEXT_BYTES,
+        MAX_TIMELINE_PAGE_BYTES, MAX_TIMELINE_PAGE_ENTRIES, NotificationFacts, Observation,
+        PendingInteraction, RouteSource, SharedCodexTuiProbe, SharedTuiLookup,
+        TRUNCATION_BODY_AVAILABLE, TerminalFallback, TimelineBody, TimelineEntry, TimelinePage,
+        TimelineWindow, Truncation, TurnState, bounded_session_list, encoded_frame_len,
+        fit_entry_alone, fit_entry_to_frame, fit_snapshot_to_frame, valid_opaque_id, valid_token,
     },
     agent_route::{
         AgentRouteProof, AgentSighting, AgentTerminalPlan, RouteCheck, RouteContinuity,
@@ -104,9 +103,9 @@ pub(crate) struct NormalizedRegistration {
     pub(crate) upstream_identity: String,
     pub(crate) process_nonce: String,
     pub(crate) process_id: u32,
-    /// A separately authenticated terminal for a shared Codex event producer. Host-only and
-    /// ephemeral: a PID or a cached route alone cannot preserve this association.
-    pub(crate) terminal_binding: Option<TerminalBinding>,
+    /// Whether terminal routes resolve directly from `process_id` or from the unique live
+    /// interactive Codex TUI in `workspace_path` (stock shared-daemon mode).
+    pub(crate) route_source: RouteSource,
     pub(crate) adapter_family: String,
     pub(crate) adapter_version: String,
     /// `attached` for user-owned TUI bridges; `managed` for daemon-owned workers; `adopted`
@@ -155,14 +154,10 @@ impl NormalizedRegistration {
             || self.capabilities.terminal_continuity != "unavailable"
             || (!self.observation.is_authoritative() && self.turn.is_authoritative_working())
             || (!self.compatible && self.capabilities.commands != CommandCapabilities::none())
-            || self.terminal_binding.as_ref().is_some_and(|binding| {
-                self.adapter_family != "Codex"
-                    || !self.compatible
+            || (self.route_source == RouteSource::SharedCodexWorkspace
+                && (self.adapter_family != "Codex"
                     || self.topology != "attached"
-                    || binding.tui_pid != self.process_id
-                    || binding.thread_id != self.upstream_identity
-                    || self.capabilities.commands != CommandCapabilities::none()
-            })
+                    || self.capabilities.commands != CommandCapabilities::none()))
         {
             return Err(AgentProtocolError::InvalidValue);
         }
@@ -252,18 +247,14 @@ pub(crate) struct RegisteredAgentSession {
 }
 
 #[derive(Debug, Default)]
-struct FailClosedTerminalBindingProbe;
+struct FailClosedSharedCodexTuiProbe;
 
-impl TerminalBindingProbe for FailClosedTerminalBindingProbe {
-    fn revalidate<'a>(&'a self, _binding: &'a TerminalBinding) -> ContractFuture<'a, bool> {
-        Box::pin(async { false })
-    }
-
-    fn live_bindings<'a>(
+impl SharedCodexTuiProbe for FailClosedSharedCodexTuiProbe {
+    fn unique_tui_for_workspace<'a>(
         &'a self,
-        _directory: &'a Path,
-    ) -> ContractFuture<'a, Vec<TerminalBinding>> {
-        Box::pin(async { Vec::new() })
+        _workspace: &'a Path,
+    ) -> ContractFuture<'a, SharedTuiLookup> {
+        Box::pin(async { SharedTuiLookup::None })
     }
 }
 
@@ -276,7 +267,7 @@ pub(crate) struct AgentSessionSupervisor {
     metadata_persist: Arc<Mutex<()>>,
     registration_gate: Arc<AsyncMutex<()>>,
     routes: TerminalRouteResolver,
-    terminal_binding_probe: Arc<dyn TerminalBindingProbe>,
+    shared_tui_probe: Arc<dyn SharedCodexTuiProbe>,
     /// Where the person is, as the daemon last observed it (Spec 025). One per daemon: the
     /// evidence is about the host and its paired devices, not about any one session.
     whereabouts: Whereabouts,
@@ -292,58 +283,9 @@ struct SupervisorInner {
     /// daemon had stood there and seen the process die. Any registration for the ID revokes the
     /// verdict — a resumed session is alive, whatever was observed before.
     ended: HashMap<String, u64>,
-    /// Bounded, no-authority evidence survives selection invalidation/session erasure.
-    shared_recovery: HashMap<String, SharedRecoveryCandidate>,
     /// When each held route's checks stopped getting answers, keyed by route ID. Present only
     /// while a route is inside its unanswered window; a `Current` answer removes it.
     unanswered_routes: HashMap<String, Instant>,
-}
-
-#[derive(Debug, Clone)]
-struct SharedRecoveryCandidate {
-    ticket: String,
-    registration: NormalizedRegistration,
-    derived: Option<Arc<dyn DerivedAdmissionProof>>,
-}
-
-/// Immutable pre-I/O receipt, including absence. Only a final locked CAS may replace it.
-#[derive(Clone, Debug)]
-pub(crate) struct SharedRecoveryReceipt {
-    mapping: IdentityMapping,
-    candidate: Option<SharedRecoveryCandidate>,
-    live: Option<SessionFence>,
-    derived: Option<Arc<dyn DerivedAdmissionProof>>,
-}
-
-impl SharedRecoveryReceipt {
-    pub(crate) fn lineage(&self) -> &BackendLineage {
-        self.mapping.backend_lineage.as_ref().unwrap()
-    }
-    pub(crate) fn directory(&self) -> Option<&Path> {
-        self.lineage().status_directory.as_deref().or_else(|| {
-            self.candidate
-                .as_ref()?
-                .registration
-                .terminal_binding
-                .as_ref()
-                .map(|binding| binding.status_directory.as_path())
-        })
-    }
-    pub(crate) fn unchanged(&self, binding: &TerminalBinding) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|live| live.binding.as_ref() == Some(binding))
-    }
-    pub(crate) fn derived(&self) -> Option<&Arc<dyn DerivedAdmissionProof>> {
-        self.derived.as_ref()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct RecoveredSharedRow {
-    pub(crate) registered: RegisteredAgentSession,
-    pub(crate) binding: TerminalBinding,
-    fence: SessionFence,
 }
 
 /// Plan plus ORIGINAL opaque-route receipt. Carried across independently scheduled PTY/Core
@@ -356,14 +298,14 @@ pub(crate) struct PendingAgentTerminal {
     fence: SessionFence,
 }
 
-/// Captured before I/O, checked at commit. Binding equality alone misses same-binding
-/// reconnects; a route ID alone misses renewed authentication of an unchanged route.
+/// Captured before I/O, checked at commit so slow resolutions cannot clobber a newer session
+/// generation, process incarnation, or route source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionFence {
     registered: RegisteredAgentSession,
     process_id: u32,
-    proof_revision: u64,
-    binding: Option<TerminalBinding>,
+    route_source: RouteSource,
+    workspace_path: Option<String>,
 }
 
 impl SessionFence {
@@ -376,8 +318,8 @@ impl SessionFence {
                 disconnect_token: session.bridge_disconnect_token.clone(),
             },
             process_id: session.process_id,
-            proof_revision: session.proof_revision,
-            binding: session.terminal_binding.clone(),
+            route_source: session.route_source,
+            workspace_path: session.workspace_path.clone(),
         }
     }
     fn matches(&self, session: &LiveSession) -> bool {
@@ -389,22 +331,15 @@ impl SessionFence {
 struct LiveSession {
     snapshot: AgentSessionSnapshot,
     workspace_display: String,
-    /// Host-only launch target, present only for adapters that report one. Promotion needs
-    /// it to start the managed worker where the attached session actually lives.
+    /// Host-only launch target, present only for adapters that report one. Used for shared
+    /// Codex workspace routing and terminal preview context.
     workspace_path: Option<String>,
     /// The adapter's own session identity, kept raw and in memory only. Everything else
-    /// works from its digest; promotion is the one caller that needs the real value, because
-    /// the SDK resumes Claude's session by Claude's ID, not by Ciao's.
+    /// works from its digest.
     upstream_identity: String,
     bridge_disconnect_token: String,
-    /// Incremented by fresh hook proof even when its binding is unchanged, fencing
-    /// negative scans started during this very connection's pending event.
-    proof_revision: u64,
     process_id: u32,
-    terminal_binding: Option<TerminalBinding>,
-    /// Required at-use evidence belongs to live authority, never solely to an evictable
-    /// recovery candidate. Only an actual hook may replace it with hook authority.
-    derived_admission: Option<Arc<dyn DerivedAdmissionProof>>,
+    route_source: RouteSource,
     compatible: bool,
     offered_commands: CommandCapabilities,
     bridge_sender: Option<mpsc::Sender<BridgeCommandEnvelope>>,
@@ -459,7 +394,7 @@ struct SourceEntryMapping {
 struct RouteRecord {
     session_id: String,
     process_generation: u64,
-    terminal_binding: Option<TerminalBinding>,
+    route_source: RouteSource,
     proof: AgentRouteProof,
 }
 
@@ -472,7 +407,6 @@ impl AgentSessionSupervisor {
                 routes: HashMap::new(),
                 server_epoch: nonzero_random_u64(),
                 ended: HashMap::new(),
-                shared_recovery: HashMap::new(),
                 unanswered_routes: HashMap::new(),
             })),
             metadata: Arc::new(Mutex::new(metadata)),
@@ -480,16 +414,13 @@ impl AgentSessionSupervisor {
             registration_gate: Arc::new(AsyncMutex::new(())),
             routes: TerminalRouteResolver::new(workspace)
                 .with_orca_pairing(path.with_file_name(crate::storage::ORCA_PAIRING_FILE)),
-            terminal_binding_probe: Arc::new(FailClosedTerminalBindingProbe),
+            shared_tui_probe: Arc::new(FailClosedSharedCodexTuiProbe),
             whereabouts: Whereabouts::default(),
         })
     }
 
-    pub(crate) fn with_terminal_binding_probe(
-        mut self,
-        probe: Arc<dyn TerminalBindingProbe>,
-    ) -> Self {
-        self.terminal_binding_probe = probe;
+    pub(crate) fn with_shared_tui_probe(mut self, probe: Arc<dyn SharedCodexTuiProbe>) -> Self {
+        self.shared_tui_probe = probe;
         self
     }
 
@@ -525,16 +456,6 @@ impl AgentSessionSupervisor {
     ) -> Result<RegisteredAgentSession> {
         let _registration_guard = self.registration_gate.lock().await;
         self.register_observer_locked(registration)
-    }
-
-    /// Keep registration and its one event in the same scheduling critical section.
-    /// The bounded socket read owns this guard; polling can never strand a pending Stop.
-    pub(crate) async fn register_shared_observer(
-        &self,
-        registration: NormalizedRegistration,
-    ) -> Result<(RegisteredAgentSession, tokio::sync::OwnedMutexGuard<()>)> {
-        let guard = self.shared_hook_guard().await;
-        Ok((self.register_observer_locked(registration)?, guard))
     }
 
     fn register_observer_locked(
@@ -574,9 +495,8 @@ impl AgentSessionSupervisor {
         };
         self.metadata
             .lock()
-            .record_hook_lineage_in_memory(&registration);
+            .record_observer_adapter_in_memory(&registration);
         self.flush_metadata()?;
-        self.remember_shared_recovery(&registered.session_id, registration);
         if self
             .inner
             .lock()
@@ -593,37 +513,13 @@ impl AgentSessionSupervisor {
         Ok(registered)
     }
 
-    fn remember_shared_recovery(&self, session_id: &str, registration: NormalizedRegistration) {
-        let mut inner = self.inner.lock();
-        if registration.terminal_binding.is_none() {
-            inner.shared_recovery.remove(session_id);
-            return;
-        }
-        if inner.shared_recovery.len() >= MAX_IDENTITY_MAPPINGS
-            && !inner.shared_recovery.contains_key(session_id)
-        {
-            // Eviction withdraws recovery, never grants authority.
-            if let Some(id) = inner.shared_recovery.keys().next().cloned() {
-                inner.shared_recovery.remove(&id);
-            }
-        }
-        inner.shared_recovery.insert(
-            session_id.into(),
-            SharedRecoveryCandidate {
-                ticket: random_id(),
-                registration,
-                derived: None,
-            },
-        );
-    }
-
-    /// Rediscovery is not a connection. Validate prior hook lineage under the same gate
+    /// Rediscovery is not a connection. Validate prior hook identity under the same gate
     /// as registration; never replace an active token, epoch, turn or history.
     pub(crate) async fn rediscover_observer(
         &self,
         registration: NormalizedRegistration,
     ) -> Result<RegisteredAgentSession> {
-        let _guard = self.shared_hook_guard().await;
+        let _registration_guard = self.registration_gate.lock().await;
         self.rediscover_observer_locked(registration)
     }
 
@@ -643,282 +539,21 @@ impl AgentSessionSupervisor {
             .unwrap();
         if mapping.adapter_family != registration.adapter_family
             || mapping.adapter_version != registration.adapter_version
-            || (mapping.backend_lineage.is_some() && registration.terminal_binding.is_none())
-            || registration
-                .terminal_binding
-                .as_ref()
-                .is_some_and(|binding| {
-                    !mapping.backend_lineage.as_ref().is_some_and(|lineage| {
-                        lineage.matches(binding, &registration.adapter_version)
-                    })
-                })
         {
-            bail!("rediscovery lacks prior hook backend lineage");
+            bail!("rediscovery does not match prior hook adapter");
         }
         drop(metadata);
-        let mut inner = self.inner.lock();
-        if let Some(candidate) = inner.shared_recovery.get(&id)
-            && let (Some(known), Some(discovered)) = (
-                candidate.registration.terminal_binding.as_ref(),
-                registration.terminal_binding.as_ref(),
-            )
-            && (!known.same_incarnations(discovered) || discovered.generation < known.generation)
-        {
-            bail!("rediscovery predates retained hook evidence");
-        }
-        if let Some(session) = inner.sessions.get_mut(&id) {
+        let inner = self.inner.lock();
+        if let Some(session) = inner.sessions.get(&id) {
             if session.process_id != registration.process_id
-                || session.terminal_binding != registration.terminal_binding
+                || session.route_source != registration.route_source
             {
-                // Active discovery must not silently replace a connection's association.
-                // The periodic recovery path first revokes its old binding with a full fence.
                 bail!("rediscovery superseded by active registration");
             }
             return Ok(SessionFence::capture(session).registered);
         }
         drop(inner);
-        let registered = self.register_new(registration.clone(), None)?;
-        self.remember_shared_recovery(&registered.session_id, registration);
-        Ok(registered)
-    }
-
-    /// Hook-authenticated lineage only; not independently measured executable provenance.
-    pub(crate) fn registered_backend_lineage(
-        &self,
-        upstream: &str,
-        nonce: &str,
-    ) -> Option<BackendLineage> {
-        let metadata = self.metadata.lock();
-        metadata.mapping_for_process(upstream, nonce)?;
-        metadata.mapping_for(upstream)?.backend_lineage.clone()
-    }
-
-    pub(crate) fn shared_recovery_receipts(&self) -> Vec<SharedRecoveryReceipt> {
-        // Same lock order as history: inner, then metadata.
-        let inner = self.inner.lock();
-        self.metadata
-            .lock()
-            .mappings
-            .iter()
-            .filter(|mapping| {
-                mapping.adapter_family == "Codex" && mapping.backend_lineage.is_some()
-            })
-            .map(|mapping| SharedRecoveryReceipt {
-                candidate: inner.shared_recovery.get(&mapping.session_id).cloned(),
-                live: inner
-                    .sessions
-                    .get(&mapping.session_id)
-                    .map(SessionFence::capture),
-                derived: inner
-                    .sessions
-                    .get(&mapping.session_id)
-                    .and_then(|session| session.derived_admission.clone())
-                    .or_else(|| {
-                        inner
-                            .shared_recovery
-                            .get(&mapping.session_id)
-                            .and_then(|candidate| candidate.derived.clone())
-                    }),
-                mapping: mapping.clone(),
-            })
-            .collect()
-    }
-
-    pub(crate) fn recovery_matches_thread(
-        &self,
-        receipt: &SharedRecoveryReceipt,
-        binding: &TerminalBinding,
-    ) -> bool {
-        receipt.mapping.upstream_digest == self.metadata.lock().digest(&binding.thread_id)
-            && receipt.lineage().matches_backend(binding)
-            && receipt
-                .directory()
-                .is_none_or(|directory| directory == binding.status_directory)
-    }
-
-    pub(crate) fn recovery_needs_native(
-        &self,
-        receipt: &SharedRecoveryReceipt,
-        registration: &NormalizedRegistration,
-    ) -> bool {
-        receipt.derived().is_some()
-            || receipt.mapping.adapter_version != receipt.lineage().adapter_version
-            || receipt.mapping.process_nonce_digest
-                != self.metadata.lock().digest(&registration.process_nonce)
-            || !registration
-                .terminal_binding
-                .as_ref()
-                .is_some_and(|binding| {
-                    receipt
-                        .lineage()
-                        .matches(binding, &registration.adapter_version)
-                })
-    }
-
-    pub(crate) fn commit_shared_recovery(
-        &self,
-        receipt: &SharedRecoveryReceipt,
-        registration: NormalizedRegistration,
-        derived: Option<Arc<dyn DerivedAdmissionProof>>,
-    ) -> Option<RecoveredSharedRow> {
-        // Never wait behind a pending hook, nor hold this gate over native I/O.
-        let _guard = self.registration_gate.try_lock().ok()?;
-        let row = {
-            let mut inner = self.inner.lock();
-            self.commit_shared_recovery_locked(&mut inner, receipt, registration, derived)
-        };
-        if row.is_some() {
-            self.flush_metadata().ok()?;
-        }
-        row
-    }
-
-    fn commit_shared_recovery_locked(
-        &self,
-        inner: &mut SupervisorInner,
-        receipt: &SharedRecoveryReceipt,
-        mut registration: NormalizedRegistration,
-        derived: Option<Arc<dyn DerivedAdmissionProof>>,
-    ) -> Option<RecoveredSharedRow> {
-        let binding = registration.terminal_binding.as_ref()?.clone();
-        // FINAL CAS and replacement share this one inner critical section. History, proof
-        // refresh, eviction and candidate replacement cannot interleave after this check.
-        if self
-            .metadata
-            .lock()
-            .mappings
-            .iter()
-            .find(|mapping| mapping.session_id == receipt.mapping.session_id)
-            != Some(&receipt.mapping)
-            || inner
-                .sessions
-                .get(&receipt.mapping.session_id)
-                .map(SessionFence::capture)
-                != receipt.live
-            || inner
-                .shared_recovery
-                .get(&receipt.mapping.session_id)
-                .map(|candidate| &candidate.ticket)
-                != receipt
-                    .candidate
-                    .as_ref()
-                    .map(|candidate| &candidate.ticket)
-            || !self.recovery_matches_thread(receipt, &binding)
-            || receipt.unchanged(&binding)
-            || registration.process_id != binding.tui_pid
-            || registration.upstream_identity != binding.thread_id
-            || registration.adapter_family != "Codex"
-            || registration.topology != "attached"
-            || registration.capabilities.commands != CommandCapabilities::none()
-        {
-            return None;
-        }
-        if self.recovery_needs_native(receipt, &registration)
-            && (!registration.compatible
-                || !derived.as_ref().is_some_and(|proof| {
-                    let (_, tui_version) = proof.versions();
-                    registration.adapter_version == tui_version
-                        && proof.covers(receipt.lineage(), &binding)
-                }))
-        {
-            return None;
-        }
-        if let Some(old) = receipt
-            .candidate
-            .as_ref()
-            .and_then(|candidate| candidate.registration.terminal_binding.as_ref())
-            && old.same_incarnations(&binding)
-            && binding.generation < old.generation
-        {
-            return None;
-        }
-        registration.validate().ok()?;
-        if let Some(old) = inner.sessions.remove(&receipt.mapping.session_id)
-            && let Some(route) = old.route_id
-        {
-            inner.routes.remove(&route);
-        }
-        registration.turn = TurnState::Unknown {
-            reason_code: "observer_recovered".into(),
-        };
-        let registered = self
-            .register_new_locked(
-                inner,
-                registration.clone(),
-                None,
-                Some(receipt.lineage().clone()),
-            )
-            .ok()?;
-        if inner.shared_recovery.len() >= MAX_IDENTITY_MAPPINGS
-            && !inner.shared_recovery.contains_key(&registered.session_id)
-            && let Some(id) = inner.shared_recovery.keys().next().cloned()
-        {
-            inner.shared_recovery.remove(&id);
-        }
-        inner
-            .sessions
-            .get_mut(&registered.session_id)?
-            .derived_admission = derived.clone();
-        inner.shared_recovery.insert(
-            registered.session_id.clone(),
-            SharedRecoveryCandidate {
-                ticket: random_id(),
-                registration,
-                derived,
-            },
-        );
-        let fence = SessionFence::capture(inner.sessions.get(&registered.session_id)?);
-        Some(RecoveredSharedRow {
-            registered,
-            binding,
-            fence,
-        })
-    }
-
-    pub(crate) async fn resolve_recovered_route(&self, row: &RecoveredSharedRow) {
-        self.refresh_route_for(&row.registered.session_id, Some(&row.fence))
-            .await;
-    }
-
-    /// Reconcile and issue the successor receipt in the SAME critical section. Only this
-    /// history transaction may advance the epoch; hooks/proof changes still refuse it.
-    pub(crate) fn backfill_recovered_shared(
-        &self,
-        row: &RecoveredSharedRow,
-        entries: Vec<NormalizedTimelineEntry>,
-        complete: bool,
-    ) -> Result<RecoveredSharedRow> {
-        let (dirty, recovered) = {
-            let mut inner = self.inner.lock();
-            let dirty = self.reconcile_bridge_history_locked(
-                &mut inner,
-                &row.registered.session_id,
-                Some(row.registered.process_generation),
-                entries,
-                ReconcileMode::Backfill { complete },
-                None,
-                TurnScope::default(),
-                Some(&row.fence),
-            )?;
-            let fence = SessionFence::capture(
-                inner
-                    .sessions
-                    .get(&row.registered.session_id)
-                    .ok_or_else(|| anyhow!("recovered row unavailable"))?,
-            );
-            (
-                dirty,
-                RecoveredSharedRow {
-                    registered: fence.registered.clone(),
-                    binding: row.binding.clone(),
-                    fence,
-                },
-            )
-        };
-        if dirty {
-            self.flush_metadata()?;
-        }
-        Ok(recovered)
+        self.register_new(registration, None)
     }
 
     /// Agents herdr says are running, for a startup re-adoption to check against the metadata.
@@ -972,11 +607,9 @@ impl AgentSessionSupervisor {
                 return Ok(None);
             }
 
-            // A fresh observation may replace its association, but never lends that new
-            // authority to a previously issued route (including an unsampled focus ABA).
-            let revoked_route = if session.terminal_binding != registration.terminal_binding {
+            let revoked_route = if session.route_source != registration.route_source {
                 let route = session.route_id.take();
-                downgrade_route(session, "terminal_binding_changed");
+                downgrade_route(session, "route_invalidated");
                 revision_to_persist = Some(session.snapshot.revision);
                 route
             } else {
@@ -1032,13 +665,7 @@ impl AgentSessionSupervisor {
                 || drift_identity_changed;
 
             session.process_id = registration.process_id;
-            // Each shared hook is its own correlation. A later registration must not lend
-            // its association to an event still waiting on an older connection.
-            if registration.terminal_binding.is_some() {
-                session.bridge_disconnect_token = random_id();
-            }
-            session.terminal_binding = registration.terminal_binding.clone();
-            session.derived_admission = None;
+            session.route_source = registration.route_source;
             session.snapshot.drift = drift;
             session.compatible = registration.compatible;
             session.offered_commands = CommandCapabilities::none();
@@ -1101,7 +728,7 @@ impl AgentSessionSupervisor {
     ) -> Result<RegisteredAgentSession> {
         let registered = {
             let mut inner = self.inner.lock();
-            self.register_new_locked(&mut inner, registration, sender, None)?
+            self.register_new_locked(&mut inner, registration, sender)?
         };
         self.flush_metadata()?;
         Ok(registered)
@@ -1112,7 +739,6 @@ impl AgentSessionSupervisor {
         inner: &mut SupervisorInner,
         registration: NormalizedRegistration,
         sender: Option<mpsc::Sender<BridgeCommandEnvelope>>,
-        lineage: Option<BackendLineage>,
     ) -> Result<RegisteredAgentSession> {
         registration
             .validate()
@@ -1161,7 +787,7 @@ impl AgentSessionSupervisor {
         let preferred_session_id =
             (registration.topology == "adopted").then_some(registration.upstream_identity.as_str());
         let (session_id, process_generation, snapshot_epoch, revision) =
-            self.metadata.lock().register_with_lineage_in_memory(
+            self.metadata.lock().register_in_memory(
                 &registration.upstream_identity,
                 preferred_session_id,
                 &process_nonce_digest,
@@ -1169,7 +795,6 @@ impl AgentSessionSupervisor {
                 &registration.adapter_version,
                 live_revision,
                 now,
-                lineage,
             )?;
         let bridge_disconnect_token = random_id();
 
@@ -1305,10 +930,8 @@ impl AgentSessionSupervisor {
                 workspace_path: registration.workspace_path,
                 upstream_identity: registration.upstream_identity.clone(),
                 bridge_disconnect_token: bridge_disconnect_token.clone(),
-                proof_revision: 0,
                 process_id: registration.process_id,
-                terminal_binding: registration.terminal_binding,
-                derived_admission: None,
+                route_source: registration.route_source,
                 compatible: registration.compatible,
                 offered_commands: registration.capabilities.commands,
                 bridge_sender: sender,
@@ -1686,7 +1309,6 @@ impl AgentSessionSupervisor {
                 mode,
                 live_only_prefix,
                 scope,
-                None,
             )?
         };
         if dirty {
@@ -1705,7 +1327,6 @@ impl AgentSessionSupervisor {
         mode: ReconcileMode,
         live_only_prefix: Option<&str>,
         scope: TurnScope,
-        recovery_fence: Option<&SessionFence>,
     ) -> Result<bool> {
         if authority.len() > MAX_HOST_TIMELINE_ENTRIES {
             bail!("bridge history entry count exceeds the host memory bound");
@@ -1719,9 +1340,6 @@ impl AgentSessionSupervisor {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| anyhow!("registered session is unavailable"))?;
-        if recovery_fence.is_some_and(|fence| !fence.matches(session)) {
-            bail!("recovered history receipt was superseded");
-        }
         // A read that finished after its process was replaced describes a conversation this
         // incarnation may not be showing; the new process's own read will land instead.
         if process_generation
@@ -2845,7 +2463,9 @@ impl AgentSessionSupervisor {
             (record, fence)
         };
         if !self.route_record_is_current(route_id, &record)
-            || !self.revalidate_terminal_binding(&record.session_id).await
+            || !self
+                .verify_shared_route_at_use(route_id, &record, &fence)
+                .await
             || !self.route_record_is_current(route_id, &record)
         {
             return None;
@@ -2853,7 +2473,9 @@ impl AgentSessionSupervisor {
         if self.routes.check(&record.proof).await != RouteCheck::Current {
             return None;
         }
-        if !self.revalidate_terminal_binding(&record.session_id).await
+        if !self
+            .verify_shared_route_at_use(route_id, &record, &fence)
+            .await
             || !self.route_record_is_current(route_id, &record)
             || !self
                 .inner
@@ -2920,14 +2542,19 @@ impl AgentSessionSupervisor {
         {
             return None;
         }
-        if !self.revalidate_terminal_binding(&record.session_id).await {
+        if !self
+            .verify_shared_route_at_use(route_id, &record, &fence)
+            .await
+        {
             return None;
         }
         if !self.route_record_is_current(route_id, &record) {
             return None;
         }
         let plan = plan(record.proof.clone()).await;
-        if !self.revalidate_terminal_binding(&record.session_id).await
+        if !self
+            .verify_shared_route_at_use(route_id, &record, &fence)
+            .await
             || !self.route_record_is_current(route_id, &record)
             || !self
                 .inner
@@ -2981,11 +2608,11 @@ impl AgentSessionSupervisor {
     {
         self.terminal_open_is_current(pending)
             && self
-                .revalidate_terminal_binding(&pending.record.session_id)
+                .verify_shared_route_at_use(&pending.route_id, &pending.record, &pending.fence)
                 .await
             && provider(pending.record.proof.clone()).await
             && self
-                .revalidate_terminal_binding(&pending.record.session_id)
+                .verify_shared_route_at_use(&pending.route_id, &pending.record, &pending.fence)
                 .await
             && self.terminal_open_is_current(pending)
     }
@@ -3001,157 +2628,41 @@ impl AgentSessionSupervisor {
                 .is_some_and(|session| {
                     session.route_id.as_deref() == Some(route_id)
                         && session.snapshot.process_generation == record.process_generation
-                        && session.terminal_binding == record.terminal_binding
+                        && session.route_source == record.route_source
                 })
     }
 
-    /// Serialize a shared hook's final proof/application with observer registration. Status
-    /// and provider invalidation still use the CAS below; this guard is not ownership proof.
-    pub(crate) async fn shared_hook_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.registration_gate.clone().lock_owned().await
-    }
-
-    pub(crate) fn finish_readonly_hook_association(
+    /// Re-verifies at open/preview time that a shared-daemon Codex session's workspace still has
+    /// exactly one live interactive Codex TUI and that it matches the held route's PID.
+    async fn verify_shared_route_at_use(
         &self,
-        registered: &RegisteredAgentSession,
-        expected: &TerminalBinding,
-        fresh: Option<TerminalBinding>,
-    ) -> Option<RegisteredAgentSession> {
-        // Hook bodies carry no UI cursor/epoch. Only fresh, complete endpoint proof may
-        // mint a current-epoch receipt for this SAME opaque connection and process. History
-        // reconciliation can change its epoch without replacing that connection. Never
-        // refresh an old command/cursor, borrow another registration, or retry a failed CAS.
-        let mut current = registered.clone();
-        if let Some(proof) = fresh.as_ref() {
-            if !expected.same_incarnations(proof) || proof.generation < expected.generation {
-                return None;
-            }
-            let inner = self.inner.lock();
-            let session = inner.sessions.get(&registered.session_id)?;
-            if session.snapshot.process_generation != registered.process_generation
-                || session.bridge_disconnect_token != registered.disconnect_token
-                || session.terminal_binding.as_ref() != Some(expected)
-            {
-                return None;
-            }
-            current.snapshot_epoch = session.snapshot.snapshot_epoch;
-        }
-        // Atomic CAS retains the epoch check against the explicitly issued current receipt;
-        // even a concurrent change after issuance refuses rather than replaying the event.
-        self.commit_readonly_hook_association(&current, expected, fresh)
-            .then_some(current)
-    }
-
-    fn commit_readonly_hook_association(
-        &self,
-        registered: &RegisteredAgentSession,
-        expected: &TerminalBinding,
-        fresh: Option<TerminalBinding>,
+        route_id: &str,
+        record: &RouteRecord,
+        fence: &SessionFence,
     ) -> bool {
-        let mut inner = self.inner.lock();
-        let Some(session) = inner.sessions.get_mut(&registered.session_id) else {
-            return false;
-        };
-        if session.snapshot.process_generation != registered.process_generation
-            || session.snapshot.snapshot_epoch != registered.snapshot_epoch
-            || session.bridge_disconnect_token != registered.disconnect_token
-            || session.terminal_binding.as_ref() != Some(expected)
-        {
-            return false;
-        }
-        let Some(fresh) = fresh else {
-            if let Some(old) = inner.sessions.remove(&registered.session_id) {
-                if let Some(route) = old.route_id {
-                    inner.routes.remove(&route);
-                }
-                record_ended_verdict(&mut inner.ended, &registered.session_id);
-            }
-            return false;
-        };
-        // The resolver, not this commit, supplies kernel-peer/foreground/attachment proof.
-        // Only the aggregate selection generation may advance; this is never a route-use
-        // exception. Old tokens are revoked even when both samples surround a focus ABA.
-        if !expected.same_incarnations(&fresh) || fresh.generation < expected.generation {
-            return false;
-        }
-        session.proof_revision = session.proof_revision.saturating_add(1);
-        if fresh != *expected {
-            let revoked = session.route_id.take();
-            session.terminal_binding = Some(fresh.clone());
-            downgrade_route(session, "terminal_binding_changed");
-            if let Some(candidate) = inner.shared_recovery.get_mut(&registered.session_id) {
-                candidate.registration.terminal_binding = Some(fresh);
-                candidate.ticket = random_id();
-            }
-            if let Some(route) = revoked {
-                inner.routes.remove(&route);
-            }
-        }
-        true
-    }
-
-    /// A shared hook's writer may outlive its terminal selection. Keep that independently
-    /// authenticated association live only while its complete generation still agrees.
-    pub(crate) async fn revalidate_terminal_binding(&self, session_id: &str) -> bool {
-        self.revalidate_terminal_binding_with(session_id, |proof, binding| async move {
-            match crate::storage::CiaoPaths::discover() {
-                Ok(paths) => proof.revalidate(&paths, &binding).await,
-                Err(_) => false,
-            }
-        })
-        .await
-    }
-
-    async fn revalidate_terminal_binding_with<F, Fut>(&self, session_id: &str, native: F) -> bool
-    where
-        F: FnOnce(Arc<dyn DerivedAdmissionProof>, TerminalBinding) -> Fut,
-        Fut: std::future::Future<Output = bool>,
-    {
-        let (fence, derived) = {
-            let inner = self.inner.lock();
-            let Some(session) = inner.sessions.get(session_id) else {
-                return false;
-            };
-            (
-                SessionFence::capture(session),
-                session.derived_admission.clone(),
-            )
-        };
-        let Some(binding) = fence.binding.as_ref() else {
+        if fence.route_source != RouteSource::SharedCodexWorkspace {
             return true;
-        };
-        let image_current = match derived {
-            Some(proof) => native(proof, binding.clone()).await,
-            None => true,
-        };
-        if image_current && self.terminal_binding_probe.revalidate(binding).await {
-            return self
-                .inner
-                .lock()
-                .sessions
-                .get(session_id)
-                .is_some_and(|session| fence.matches(session));
         }
-        let _guard = self.shared_hook_guard().await;
-        self.remove_terminal_binding_if_current(&fence);
-        false
-    }
-
-    fn remove_terminal_binding_if_current(&self, fence: &SessionFence) {
-        let session_id = &fence.registered.session_id;
-        let mut inner = self.inner.lock();
-        if !inner
-            .sessions
-            .get(session_id)
-            .is_some_and(|session| fence.matches(session))
+        let Some(workspace) = fence.workspace_path.as_deref() else {
+            self.downgrade_if_current(route_id, fence, "route_invalidated");
+            return false;
+        };
+        match self
+            .shared_tui_probe
+            .unique_tui_for_workspace(Path::new(workspace))
+            .await
         {
-            return;
-        }
-        if let Some(old) = inner.sessions.remove(session_id) {
-            if let Some(route) = old.route_id {
-                inner.routes.remove(&route);
+            SharedTuiLookup::Unique(pid) if pid == record.proof.bridge_pid() => true,
+            SharedTuiLookup::Ambiguous => {
+                self.downgrade_if_current(route_id, fence, "codex_shared_cwd_ambiguous");
+                false
             }
-            record_ended_verdict(&mut inner.ended, session_id);
+            SharedTuiLookup::None | SharedTuiLookup::Unique(_) => {
+                self.downgrade_if_current(route_id, fence, "route_invalidated");
+                false
+            }
+            // Refuses this open/preview without revoking a held route during a transient timeout.
+            SharedTuiLookup::Unanswered => false,
         }
     }
 
@@ -3225,45 +2736,10 @@ impl AgentSessionSupervisor {
     }
 
     /// Revalidates every live route without holding the supervisor lock across provider I/O.
-    /// The daemon calls this periodically so a replaced pane removes native controls even when
-    /// no command or terminal request happens to expose the loss first.
+    /// The daemon calls this periodically so a replaced pane or newly ambiguous shared Codex
+    /// workspace withdraws its route promptly.
     pub(crate) async fn revalidate_live_routes(&self) {
-        let probe = self.terminal_binding_probe.clone();
-        self.revalidate_shared_with(|directory| {
-            let probe = probe.clone();
-            async move { probe.live_bindings(&directory).await }
-        })
-        .await;
         self.revalidate_provider_routes().await;
-    }
-
-    async fn revalidate_shared_with<F, Fut>(&self, mut discover: F)
-    where
-        F: FnMut(PathBuf) -> Fut,
-        Fut: std::future::Future<Output = Vec<TerminalBinding>>,
-    {
-        // A live TUI can change its displayed thread without exiting or moving panes. Such
-        // a change invalidates the observation itself, including rows with no resolved route.
-        let mut directories: HashMap<PathBuf, Vec<_>> = HashMap::new();
-        for (id, session) in &self.inner.lock().sessions {
-            if let Some(binding) = &session.terminal_binding {
-                directories
-                    .entry(binding.status_directory.clone())
-                    .or_default()
-                    .push((id.clone(), SessionFence::capture(session)));
-            }
-        }
-        // A single discovery already inspects every TUI in this directory. Sharing it across
-        // this sweep keeps N live conversations from causing N full process/socket scans.
-        for (directory, recorded) in directories {
-            let current = discover(directory).await;
-            let _guard = self.shared_hook_guard().await;
-            for (_, fence) in recorded {
-                if !current.contains(fence.binding.as_ref().unwrap()) {
-                    self.remove_terminal_binding_if_current(&fence);
-                }
-            }
-        }
     }
 
     async fn revalidate_provider_routes(&self) {
@@ -3301,15 +2777,75 @@ impl AgentSessionSupervisor {
                 })
                 .collect()
         };
+        // Scan each distinct shared Codex workspace at most once per sweep.
+        let mut shared_workspaces: HashMap<String, SharedTuiLookup> = HashMap::new();
+        for (_, _, fence) in &records {
+            if fence.route_source == RouteSource::SharedCodexWorkspace
+                && let Some(workspace) = fence.workspace_path.as_deref()
+                && !shared_workspaces.contains_key(workspace)
+            {
+                let lookup = self
+                    .shared_tui_probe
+                    .unique_tui_for_workspace(Path::new(workspace))
+                    .await;
+                shared_workspaces.insert(workspace.to_owned(), lookup);
+            }
+        }
         let mut checks = JoinSet::new();
         for (route_id, record, fence) in records {
+            let target_pid = match fence.route_source {
+                RouteSource::DirectProcess => fence.process_id,
+                RouteSource::SharedCodexWorkspace => {
+                    let lookup = fence
+                        .workspace_path
+                        .as_deref()
+                        .and_then(|ws| shared_workspaces.get(ws).copied())
+                        .unwrap_or(SharedTuiLookup::None);
+                    match lookup {
+                        SharedTuiLookup::Unique(pid) if pid == record.proof.bridge_pid() => pid,
+                        SharedTuiLookup::Unique(new_pid) => {
+                            match resolve(new_pid).await {
+                                Some(proof) => {
+                                    self.replace_route_if_current(&route_id, &fence, proof);
+                                }
+                                None => {
+                                    self.downgrade_if_current(
+                                        &route_id,
+                                        &fence,
+                                        "route_invalidated",
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        SharedTuiLookup::Ambiguous => {
+                            self.downgrade_if_current(
+                                &route_id,
+                                &fence,
+                                "codex_shared_cwd_ambiguous",
+                            );
+                            continue;
+                        }
+                        SharedTuiLookup::None => {
+                            self.downgrade_if_current(&route_id, &fence, "route_invalidated");
+                            continue;
+                        }
+                        SharedTuiLookup::Unanswered => {
+                            if !self.unanswered_window_open(&route_id, &fence) {
+                                self.downgrade_if_current(&route_id, &fence, "route_unanswered");
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
             let inspection = inspect(record.proof);
             checks.spawn(async move {
                 let verdict = inspection.await;
-                (route_id, fence, verdict)
+                (route_id, fence, target_pid, verdict)
             });
         }
-        while let Some(Ok((route_id, fence, verdict))) = checks.join_next().await {
+        while let Some(Ok((route_id, fence, target_pid, verdict))) = checks.join_next().await {
             match verdict {
                 RouteCheck::Current => {
                     self.inner.lock().unanswered_routes.remove(&route_id);
@@ -3323,11 +2859,7 @@ impl AgentSessionSupervisor {
                 RouteCheck::Disproved => {
                     // Re-resolve now rather than publish `unavailable` and wait for recovery:
                     // an Orca relaunch disproves every held proof while every pane lives on.
-                    // Unlike `refresh_route_for`, this does not recheck a shared Codex binding
-                    // around the resolve. `revalidate_shared_with` checked it earlier in this
-                    // same sweep, and the commit is fenced on the binding captured before the
-                    // inspection.
-                    match resolve(fence.process_id).await {
+                    match resolve(target_pid).await {
                         Some(proof) => self.replace_route_if_current(&route_id, &fence, proof),
                         None => self.downgrade_if_current(&route_id, &fence, "route_invalidated"),
                     }
@@ -3372,55 +2904,6 @@ impl AgentSessionSupervisor {
         }
     }
 
-    /// Test driver for same-TUI peer controls; production polling lives in agent_bridge.
-    #[cfg(test)]
-    async fn recover_known_shared(&self) {
-        let probe = self.terminal_binding_probe.clone();
-        self.recover_shared_with(|directory| {
-            let probe = probe.clone();
-            async move { probe.live_bindings(&directory).await }
-        })
-        .await;
-    }
-
-    #[cfg(test)]
-    async fn recover_shared_with<F, Fut>(&self, mut discover: F)
-    where
-        F: FnMut(PathBuf) -> Fut,
-        Fut: std::future::Future<Output = Vec<TerminalBinding>>,
-    {
-        let mut directories: HashMap<PathBuf, Vec<_>> = HashMap::new();
-        for receipt in self.shared_recovery_receipts() {
-            if let Some(directory) = receipt.directory() {
-                directories
-                    .entry(directory.to_owned())
-                    .or_default()
-                    .push(receipt);
-            }
-        }
-        for (directory, receipts) in directories {
-            let bindings = discover(directory).await;
-            for receipt in receipts {
-                let Some(candidate) = &receipt.candidate else {
-                    continue;
-                };
-                let old = candidate.registration.terminal_binding.as_ref().unwrap();
-                let mut matches = bindings.iter().filter(|fresh| {
-                    old.same_incarnations(fresh) && fresh.generation >= old.generation
-                });
-                let Some(fresh) = matches.next().cloned() else {
-                    continue;
-                };
-                if matches.next().is_some() {
-                    continue;
-                }
-                let mut registration = candidate.registration.clone();
-                registration.terminal_binding = Some(fresh);
-                let _ = self.commit_shared_recovery(&receipt, registration, None);
-            }
-        }
-    }
-
     /// Which agent session each live pane holds, keyed the way a workspace tab row names itself.
     /// The snapshot builder uses this to say "this tab is that conversation", which is the only
     /// thing that lets a terminal attached from the Hosts tab offer the controls a terminal
@@ -3446,10 +2929,19 @@ impl AgentSessionSupervisor {
     }
 
     async fn refresh_route(&self, session_id: &str) {
-        self.refresh_route_for(session_id, None).await;
+        let routes = self.routes.clone();
+        self.refresh_route_with(session_id, |pid| {
+            let routes = routes.clone();
+            async move { routes.resolve(pid).await }
+        })
+        .await;
     }
 
-    async fn refresh_route_for(&self, session_id: &str, expected: Option<&SessionFence>) {
+    async fn refresh_route_with<R, RFut>(&self, session_id: &str, resolve: R)
+    where
+        R: FnOnce(u32) -> RFut,
+        RFut: std::future::Future<Output = Option<AgentRouteProof>>,
+    {
         let captured = {
             let inner = self.inner.lock();
             inner
@@ -3465,17 +2957,43 @@ impl AgentSessionSupervisor {
         let Some((route_fence, expected_route)) = captured else {
             return;
         };
-        if expected.is_some_and(|expected| *expected != route_fence)
-            || !self.revalidate_terminal_binding(session_id).await
-        {
-            return;
-        }
-        let process_id = route_fence.process_id;
-        let proof = self.routes.resolve(process_id).await;
-        if !self.revalidate_terminal_binding(session_id).await {
-            return;
-        }
-        self.commit_route_refresh(session_id, &route_fence, expected_route.as_deref(), proof);
+        let (proof, unavailable_reason) = match route_fence.route_source {
+            RouteSource::DirectProcess => (
+                resolve(route_fence.process_id).await,
+                "durable_context_unavailable",
+            ),
+            RouteSource::SharedCodexWorkspace => {
+                let Some(workspace) = route_fence.workspace_path.as_deref() else {
+                    self.commit_route_refresh_with_reason(
+                        session_id,
+                        &route_fence,
+                        expected_route.as_deref(),
+                        None,
+                        "durable_context_unavailable",
+                    );
+                    return;
+                };
+                match self
+                    .shared_tui_probe
+                    .unique_tui_for_workspace(Path::new(workspace))
+                    .await
+                {
+                    SharedTuiLookup::Unique(tui_pid) => {
+                        (resolve(tui_pid).await, "durable_context_unavailable")
+                    }
+                    SharedTuiLookup::Ambiguous => (None, "codex_shared_cwd_ambiguous"),
+                    SharedTuiLookup::None => (None, "durable_context_unavailable"),
+                    SharedTuiLookup::Unanswered => return,
+                }
+            }
+        };
+        self.commit_route_refresh_with_reason(
+            session_id,
+            &route_fence,
+            expected_route.as_deref(),
+            proof,
+            unavailable_reason,
+        );
     }
 
     /// Commits one resolution as the session's route. `expected_route` is the route the
@@ -3488,6 +3006,23 @@ impl AgentSessionSupervisor {
         route_fence: &SessionFence,
         expected_route: Option<&str>,
         proof: Option<AgentRouteProof>,
+    ) {
+        self.commit_route_refresh_with_reason(
+            session_id,
+            route_fence,
+            expected_route,
+            proof,
+            "durable_context_unavailable",
+        );
+    }
+
+    fn commit_route_refresh_with_reason(
+        &self,
+        session_id: &str,
+        route_fence: &SessionFence,
+        expected_route: Option<&str>,
+        proof: Option<AgentRouteProof>,
+        unavailable_reason: &str,
     ) {
         let process_id = route_fence.process_id;
         let route_verdict = match proof.as_ref() {
@@ -3537,7 +3072,7 @@ impl AgentSessionSupervisor {
                         RouteRecord {
                             session_id: session_id.to_owned(),
                             process_generation: session.snapshot.process_generation,
-                            terminal_binding: session.terminal_binding.clone(),
+                            route_source: session.route_source,
                             proof,
                         },
                     )),
@@ -3547,7 +3082,7 @@ impl AgentSessionSupervisor {
                 TerminalFallback {
                     continuity: "unavailable".into(),
                     route_id: None,
-                    availability_reason: Some("durable_context_unavailable".into()),
+                    availability_reason: Some(unavailable_reason.into()),
                 },
                 None,
             ),
@@ -4898,8 +4433,10 @@ struct IdentityMapping {
     process_nonce_digest: String,
     adapter_family: String,
     adapter_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    backend_lineage: Option<BackendLineage>,
+    /// Retired 2026-12-06 (ADR 006 stock shared-server amendment): tolerated on read so existing
+    /// `agent-metadata.json` files migrate cleanly, and omitted on the next persist.
+    #[serde(default, rename = "backend_lineage", skip_serializing)]
+    _retired_backend_lineage: Option<serde_json::Value>,
     process_generation: u64,
     snapshot_epoch: u64,
     revision_seed: u64,
@@ -4954,10 +4491,6 @@ impl AgentMetadataStore {
                 || mapping.process_generation == 0
                 || mapping.snapshot_epoch == 0
                 || mapping.revision_seed == 0
-                || mapping
-                    .backend_lineage
-                    .as_ref()
-                    .is_some_and(|lineage| !lineage.valid() || mapping.adapter_family != "Codex")
             {
                 bail!("Agent metadata mapping is invalid");
             }
@@ -5011,7 +4544,7 @@ impl AgentMetadataStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn register_with_lineage_in_memory(
+    fn register_in_memory(
         &mut self,
         upstream_identity: &str,
         preferred_session_id: Option<&str>,
@@ -5020,7 +4553,6 @@ impl AgentMetadataStore {
         adapter_version: &str,
         live_revision: Option<u64>,
         now: u64,
-        preserved_lineage: Option<BackendLineage>,
     ) -> Result<(String, u64, u64, u64)> {
         if let Some(preferred) = preferred_session_id {
             valid_opaque_id(preferred).map_err(|_| anyhow!("preferred session ID is invalid"))?;
@@ -5050,11 +4582,6 @@ impl AgentMetadataStore {
             }
             let mapping = &mut self.mappings[position];
             let same_process = mapping.process_nonce_digest == process_nonce_digest;
-            if let Some(lineage) = preserved_lineage {
-                mapping.backend_lineage = Some(lineage);
-            } else if !same_process || mapping.adapter_version != adapter_version {
-                mapping.backend_lineage = None;
-            }
             if !same_process {
                 mapping.process_generation = mapping.process_generation.saturating_add(1).max(1);
             }
@@ -5091,7 +4618,7 @@ impl AgentMetadataStore {
                 process_nonce_digest: process_nonce_digest.into(),
                 adapter_family: adapter_family.into(),
                 adapter_version: adapter_version.into(),
-                backend_lineage: None,
+                _retired_backend_lineage: None,
                 process_generation: 1,
                 snapshot_epoch: nonzero_random_u64(),
                 revision_seed: 1,
@@ -5109,16 +4636,13 @@ impl AgentMetadataStore {
         Ok(values)
     }
 
-    fn record_hook_lineage_in_memory(&mut self, registration: &NormalizedRegistration) {
+    fn record_observer_adapter_in_memory(&mut self, registration: &NormalizedRegistration) {
         let digest = self.digest(&registration.upstream_identity);
         if let Some(mapping) = self
             .mappings
             .iter_mut()
             .find(|m| m.upstream_digest == digest)
         {
-            mapping.backend_lineage = registration.terminal_binding.as_ref().map(|binding| {
-                BackendLineage::from_hook(binding, registration.adapter_version.clone())
-            });
             mapping
                 .adapter_family
                 .clone_from(&registration.adapter_family);
@@ -5126,12 +4650,6 @@ impl AgentMetadataStore {
                 .adapter_version
                 .clone_from(&registration.adapter_version);
         }
-    }
-
-    #[cfg(test)]
-    fn record_hook_lineage(&mut self, registration: &NormalizedRegistration) -> Result<()> {
-        self.record_hook_lineage_in_memory(registration);
-        self.persist()
     }
 
     fn update_revision_in_memory(&mut self, session_id: &str, revision: u64) {
@@ -5365,7 +4883,7 @@ mod tests {
 
     fn registration_with(nonce: &str, upstream: &str, process_id: u32) -> NormalizedRegistration {
         NormalizedRegistration {
-            terminal_binding: None,
+            route_source: RouteSource::DirectProcess,
             history_boundary: None,
             upstream_identity: upstream.into(),
             process_nonce: nonce.into(),
@@ -5655,582 +5173,6 @@ mod tests {
         registration
     }
 
-    fn shared_codex_registration() -> NormalizedRegistration {
-        let mut registration = observer_registration("shared-terminal-nonce");
-        registration.adapter_family = "Codex".into();
-        registration.terminal_binding = Some(crate::codex_terminal_status::TerminalBinding {
-            tui_pid: registration.process_id,
-            tui_identity: "fixture-tui-incarnation".into(),
-            server_pid: registration.process_id.saturating_add(1),
-            server_identity: "fixture-server-incarnation".into(),
-            generation: 1,
-            thread_id: registration.upstream_identity.clone(),
-            status_directory: "/synthetic/missing-tui-status".into(),
-        });
-        registration
-    }
-
-    fn seed_shared_recovery(
-        s: &AgentSessionSupervisor,
-        registration: &NormalizedRegistration,
-    ) -> RegisteredAgentSession {
-        let registered = s.register_new(registration.clone(), None).unwrap();
-        s.metadata.lock().record_hook_lineage(registration).unwrap();
-        s.remember_shared_recovery(&registered.session_id, registration.clone());
-        registered
-    }
-
-    fn recovered_entries() -> Vec<NormalizedTimelineEntry> {
-        vec![entry("codex.history.fixture", 1, "fixture history")]
-    }
-
-    #[tokio::test]
-    async fn idle_terminal_open_original_receipt_survives_neither_spawn_nor_provider_races() {
-        for core in [false, true] {
-            for change in 0..6 {
-                let tmp = tempdir().unwrap();
-                let s = supervisor(&tmp.path().join("metadata.json"));
-                let registered = s
-                    .register_new(observer_registration("closing-fixture"), None)
-                    .unwrap();
-                let old_token = install_fixture_route(&s, &registered);
-                let make_pending = |token: String| {
-                    let inner = s.inner.lock();
-                    PendingAgentTerminal {
-                        plan: if core {
-                            AgentTerminalPlan::Core {
-                                session: "fixture".into(),
-                                tab: "fixture-tab".into(),
-                            }
-                        } else {
-                            AgentTerminalPlan::Command {
-                                program: "/bin/sleep".into(),
-                                args: vec!["60".into()],
-                                provider: crate::host_protocol::ProviderKind::Herdr,
-                            }
-                        },
-                        record: inner.routes[&token].clone(),
-                        fence: SessionFence::capture(&inner.sessions[&registered.session_id]),
-                        route_id: token,
-                    }
-                };
-                let pending = make_pending(old_token.clone());
-                let dimensions = crate::host_protocol::Dimensions {
-                    cols: 80,
-                    rows: 24,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                };
-                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-                let task_s = s.clone();
-                let closing = tokio::spawn(async move {
-                    let mut viewer = crate::terminal_session::TerminalSession::spawn_fixed_argv(
-                        dimensions,
-                        "/bin/sleep".into(),
-                        vec!["60".into()],
-                    )
-                    .await
-                    .unwrap();
-                    let mut exit = viewer.exit_watcher();
-                    let valid = task_s.revalidate_terminal_open_with(&pending, |_| async move {
-                        started_tx.send(()).unwrap();
-                        release_rx.await.unwrap()
-                    });
-                    let result = crate::daemon::terminal_opened_after_spawn(
-                        &mut viewer,
-                        dimensions,
-                        None,
-                        valid,
-                    )
-                    .await;
-                    // Refusal itself must have closed/reaped our viewer before it reports.
-                    assert!(matches!(result, Err(("stale_agent_route", _))));
-                    tokio::time::timeout(std::time::Duration::from_secs(3), exit.wait())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                });
-                started_rx.await.unwrap();
-                {
-                    let mut inner = s.inner.lock();
-                    let live = inner.sessions.get_mut(&registered.session_id).unwrap();
-                    match change {
-                        0 => live.snapshot.snapshot_epoch = nonzero_random_u64(),
-                        1 => live.bridge_disconnect_token = random_id(),
-                        2 => live.proof_revision += 1,
-                        3 => live.snapshot.process_generation += 1,
-                        4 => {
-                            inner.routes.remove(&old_token);
-                        }
-                        _ => {} // provider negative while identity is unchanged
-                    }
-                }
-                release_tx.send(change != 5).unwrap();
-                closing.await.unwrap();
-                assert!(
-                    process_exists(std::process::id()),
-                    "viewer cleanup must not signal owner"
-                );
-                // A freshly minted token and snapshot receipt, never the old pending plan.
-                let current =
-                    SessionFence::capture(&s.inner.lock().sessions[&registered.session_id])
-                        .registered;
-                let fresh_token = install_fixture_route(&s, &current);
-                let fresh = make_pending(fresh_token);
-                let mut viewer = crate::terminal_session::TerminalSession::spawn_fixed_argv(
-                    dimensions,
-                    "/bin/sleep".into(),
-                    vec!["60".into()],
-                )
-                .await
-                .unwrap();
-                let mut exit = viewer.exit_watcher();
-                let result = crate::daemon::terminal_opened_after_spawn(
-                    &mut viewer,
-                    dimensions,
-                    None,
-                    s.revalidate_terminal_open_with(&fresh, |_| std::future::ready(true)),
-                )
-                .await;
-                assert!(matches!(
-                    result,
-                    Ok(crate::host_protocol::TerminalFrame::Opened(_))
-                ));
-                viewer
-                    .cleanup(crate::pty::CleanupReason::ExplicitClose)
-                    .await
-                    .unwrap();
-                exit.wait().await.unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn idle_recreated_row_handoff_restores_history_without_reusing_epoch_or_route() {
-        let tmp = tempdir().unwrap();
-        let s = supervisor(&tmp.path().join("metadata.json"));
-        let mut registration = shared_codex_registration();
-        let first = seed_shared_recovery(&s, &registration);
-        let old_route = install_fixture_route(&s, &first);
-        s.backfill_bridge_history(
-            &first.session_id,
-            Some(first.process_generation),
-            recovered_entries(),
-            true,
-            None,
-        )
-        .unwrap();
-        let receipt = s.shared_recovery_receipts().pop().unwrap();
-        let old_epoch = s.snapshot(&first.session_id).unwrap().snapshot_epoch;
-        registration.terminal_binding.as_mut().unwrap().generation += 2;
-        let row = s
-            .commit_shared_recovery(&receipt, registration.clone(), None)
-            .unwrap();
-        assert_eq!(row.registered.session_id, first.session_id);
-        assert_eq!(row.registered.process_generation, first.process_generation);
-        assert_ne!(row.registered.snapshot_epoch, old_epoch);
-        assert!(s.session_for_route(&old_route).is_none());
-        let current = s
-            .backfill_recovered_shared(&row, recovered_entries(), true)
-            .unwrap();
-        assert_eq!(s.inner.lock().sessions[&first.session_id].history.len(), 1);
-        assert_eq!(
-            s.snapshot(&first.session_id).unwrap().capabilities.history,
-            "full"
-        );
-        assert_eq!(
-            current.fence,
-            SessionFence::capture(&s.inner.lock().sessions[&first.session_id])
-        );
-        let receipt = s.shared_recovery_receipts().pop().unwrap();
-        assert!(
-            s.commit_shared_recovery(&receipt, registration, None)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn idle_final_critical_section_refuses_history_proof_and_candidate_changes() {
-        for change in 0..4 {
-            let tmp = tempdir().unwrap();
-            let s = supervisor(&tmp.path().join("metadata.json"));
-            let mut registration = shared_codex_registration();
-            let first = seed_shared_recovery(&s, &registration);
-            s.upsert_bridge_entry(&first.session_id, entry("live-tail", 1, "live fixture"))
-                .unwrap();
-            let receipt = s.shared_recovery_receipts().pop().unwrap();
-            registration.terminal_binding.as_mut().unwrap().generation += 2;
-            let mut inner = s.inner.lock();
-            // Deterministic final-lock boundary, not a pre-await check. The exact production
-            // commit primitive receives this same lock, held continuously through replacement.
-            match change {
-                0 => {
-                    let _ = s
-                        .reconcile_bridge_history_locked(
-                            &mut inner,
-                            &first.session_id,
-                            Some(first.process_generation),
-                            recovered_entries(),
-                            ReconcileMode::Backfill { complete: true },
-                            None,
-                            TurnScope::default(),
-                            None,
-                        )
-                        .unwrap();
-                }
-                1 => {
-                    inner
-                        .sessions
-                        .get_mut(&first.session_id)
-                        .unwrap()
-                        .bridge_disconnect_token = random_id()
-                }
-                2 => {
-                    inner
-                        .sessions
-                        .get_mut(&first.session_id)
-                        .unwrap()
-                        .proof_revision += 1
-                }
-                _ => {
-                    inner
-                        .shared_recovery
-                        .get_mut(&first.session_id)
-                        .unwrap()
-                        .ticket = random_id()
-                }
-            }
-            assert!(
-                s.commit_shared_recovery_locked(&mut inner, &receipt, registration.clone(), None)
-                    .is_none()
-            );
-            let fence = SessionFence::capture(&inner.sessions[&first.session_id]);
-            drop(inner);
-            assert_eq!(
-                SessionFence::capture(&s.inner.lock().sessions[&first.session_id]),
-                fence
-            );
-            let fresh = s.shared_recovery_receipts().pop().unwrap();
-            let mut inner = s.inner.lock();
-            let other = s.clone();
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(move || assert!(other.inner.try_lock().is_none()))
-                    .join()
-                    .unwrap();
-                assert!(
-                    s.commit_shared_recovery_locked(&mut inner, &fresh, registration, None)
-                        .is_some()
-                );
-                // No remove/reacquire gap: contenders still cannot mutate the replacement.
-                let other = s.clone();
-                scope
-                    .spawn(move || assert!(other.inner.try_lock().is_none()))
-                    .join()
-                    .unwrap();
-            });
-        }
-    }
-
-    #[tokio::test]
-    async fn idle_history_before_and_during_provider_issues_only_exact_successor_receipt() {
-        for during_provider in [false, true] {
-            let tmp = tempdir().unwrap();
-            let s = supervisor(&tmp.path().join("metadata.json"));
-            let mut registration = shared_codex_registration();
-            let first = seed_shared_recovery(&s, &registration);
-            let old_route = install_fixture_route(&s, &first);
-            let proof = s.inner.lock().routes[&old_route].proof.clone();
-            let receipt = s.shared_recovery_receipts().pop().unwrap();
-            registration.terminal_binding.as_mut().unwrap().generation += 2;
-            let row = s
-                .commit_shared_recovery(&receipt, registration, None)
-                .unwrap();
-            s.upsert_bridge_entry(&first.session_id, entry("live-tail", 1, "live fixture"))
-                .unwrap();
-            let (release, withheld) = tokio::sync::oneshot::channel();
-            let pending_s = s.clone();
-            let pending_row = row.clone();
-            let pending_old = s.inner.lock().sessions[&first.session_id].route_id.clone();
-            let pending = tokio::spawn(async move {
-                let proof = withheld.await.unwrap();
-                pending_s.commit_route_refresh(
-                    &pending_row.registered.session_id,
-                    &pending_row.fence,
-                    pending_old.as_deref(),
-                    proof,
-                );
-            });
-            let current = s
-                .backfill_recovered_shared(&row, recovered_entries(), true)
-                .unwrap();
-            assert_ne!(
-                row.registered.snapshot_epoch,
-                current.registered.snapshot_epoch
-            );
-            assert_eq!(
-                row.registered.disconnect_token,
-                current.registered.disconnect_token
-            );
-            assert_eq!(row.binding, current.binding);
-            if during_provider {
-                release.send(Some(proof.clone())).unwrap();
-                pending.await.unwrap();
-                assert!(
-                    s.snapshot(&first.session_id)
-                        .unwrap()
-                        .terminal_fallback
-                        .route_id
-                        .is_none()
-                );
-            } else {
-                drop(release);
-                pending.abort();
-                let _ = pending.await;
-            }
-            // Ordered production handoff begins provider work with this successor. A fresh
-            // positive is immediate, without weakening the fence or waiting 15 ticks.
-            let held = s.inner.lock().sessions[&first.session_id].route_id.clone();
-            s.commit_route_refresh(
-                &first.session_id,
-                &current.fence,
-                held.as_deref(),
-                Some(proof),
-            );
-            assert!(
-                s.snapshot(&first.session_id)
-                    .unwrap()
-                    .terminal_fallback
-                    .route_id
-                    .is_some()
-            );
-            assert!(s.session_for_route(&old_route).is_none());
-            assert!(
-                s.backfill_recovered_shared(&row, recovered_entries(), true)
-                    .is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn idle_withheld_provider_positive_and_negative_cannot_cross_receipt_changes() {
-        for change in 0..3 {
-            for positive in [false, true] {
-                let tmp = tempdir().unwrap();
-                let s = supervisor(&tmp.path().join("metadata.json"));
-                let registered = seed_shared_recovery(&s, &shared_codex_registration());
-                let old = install_fixture_route(&s, &registered);
-                let fence = SessionFence::capture(&s.inner.lock().sessions[&registered.session_id]);
-                let proof = s.inner.lock().routes[&old].proof.clone();
-                let (release, withheld) = tokio::sync::oneshot::channel();
-                let pending_s = s.clone();
-                let id = registered.session_id.clone();
-                let pending_old = old.clone();
-                let pending = tokio::spawn(async move {
-                    pending_s.commit_route_refresh(
-                        &id,
-                        &fence,
-                        Some(&pending_old),
-                        withheld.await.unwrap(),
-                    );
-                });
-                {
-                    let mut inner = s.inner.lock();
-                    let live = inner.sessions.get_mut(&registered.session_id).unwrap();
-                    match change {
-                        0 => live.bridge_disconnect_token = random_id(),
-                        1 => live.snapshot.snapshot_epoch = nonzero_random_u64(),
-                        _ => live.proof_revision += 1,
-                    }
-                }
-                release.send(positive.then_some(proof.clone())).unwrap();
-                pending.await.unwrap();
-                assert!(s.session_for_route(&old).is_some());
-                let current =
-                    SessionFence::capture(&s.inner.lock().sessions[&registered.session_id]);
-                s.commit_route_refresh(&registered.session_id, &current, Some(&old), Some(proof));
-                assert!(s.session_for_route(&old).is_none());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn idle_pending_hook_and_new_tui_without_native_proof_refuse() {
-        let tmp = tempdir().unwrap();
-        let s = supervisor(&tmp.path().join("metadata.json"));
-        let mut registration = shared_codex_registration();
-        seed_shared_recovery(&s, &registration);
-        let receipt = s.shared_recovery_receipts().pop().unwrap();
-        registration.terminal_binding.as_mut().unwrap().generation += 2;
-        let guard = s.shared_hook_guard().await;
-        assert!(
-            s.commit_shared_recovery(&receipt, registration.clone(), None)
-                .is_none()
-        );
-        drop(guard);
-        assert!(
-            s.commit_shared_recovery(&receipt, registration.clone(), None)
-                .is_some()
-        );
-        let receipt = s.shared_recovery_receipts().pop().unwrap();
-        registration.process_nonce.push_str("-new");
-        registration
-            .terminal_binding
-            .as_mut()
-            .unwrap()
-            .tui_identity
-            .push_str("-new");
-        assert!(s.recovery_needs_native(&receipt, &registration));
-        assert!(
-            s.commit_shared_recovery(&receipt, registration, None)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn idle_join_refuses_backend_directory_unknown_thread_and_missing_lineage() {
-        for change in 0..5 {
-            let tmp = tempdir().unwrap();
-            let s = supervisor(&tmp.path().join("metadata.json"));
-            let mut original = shared_codex_registration();
-            seed_shared_recovery(&s, &original);
-            let receipt = s.shared_recovery_receipts().pop().unwrap();
-            original.terminal_binding.as_mut().unwrap().generation += 2;
-            let mut changed = original.clone();
-            let binding = changed.terminal_binding.as_mut().unwrap();
-            match change {
-                0 => binding.server_pid += 1,
-                1 => binding.server_identity.push_str("-replacement"),
-                2 => binding.status_directory = "/synthetic/different-directory".into(),
-                3 => {
-                    binding.thread_id.push_str("-unknown");
-                    changed.upstream_identity.clone_from(&binding.thread_id);
-                }
-                _ => s.metadata.lock().mappings[0].backend_lineage = None,
-            }
-            assert!(s.commit_shared_recovery(&receipt, changed, None).is_none());
-            if change == 4 {
-                assert!(s.shared_recovery_receipts().is_empty());
-                s.metadata.lock().record_hook_lineage(&original).unwrap();
-            }
-            let fresh = s.shared_recovery_receipts().pop().unwrap();
-            assert!(s.commit_shared_recovery(&fresh, original, None).is_some());
-        }
-    }
-
-    #[test]
-    fn idle_legacy_metadata_roundtrip_requires_original_directory_for_new_tui() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("metadata.json");
-        let s = supervisor(&path);
-        let original = shared_codex_registration();
-        seed_shared_recovery(&s, &original);
-        let lineage = s.shared_recovery_receipts()[0].lineage().clone();
-        let mut disk: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        disk["mappings"][0]["backend_lineage"]
-            .as_object_mut()
-            .unwrap()
-            .remove("status_directory");
-        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
-        let legacy = supervisor(&path);
-        let receipt = legacy.shared_recovery_receipts().pop().unwrap();
-        assert!(receipt.lineage().status_directory.is_none());
-        assert!(
-            !receipt
-                .lineage()
-                .admits_native_join(original.terminal_binding.as_ref().unwrap())
-        );
-        // Legacy exact-known-TUI rules survive; no legacy row can grant a new TUI.
-        assert!(receipt.lineage().matches(
-            original.terminal_binding.as_ref().unwrap(),
-            &original.adapter_version
-        ));
-        let mut replacement = original.clone();
-        replacement.process_nonce.push_str("-new");
-        replacement
-            .terminal_binding
-            .as_mut()
-            .unwrap()
-            .tui_identity
-            .push_str("-new");
-        assert!(
-            legacy
-                .commit_shared_recovery(&receipt, replacement, None)
-                .is_none()
-        );
-        legacy
-            .metadata
-            .lock()
-            .record_hook_lineage(&original)
-            .unwrap();
-        assert_eq!(
-            supervisor(&path).shared_recovery_receipts()[0].lineage(),
-            &lineage
-        );
-        let mut disk: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        disk["mappings"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("backend_lineage");
-        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
-        assert!(supervisor(&path).shared_recovery_receipts().is_empty());
-    }
-
-    #[test]
-    fn idle_history_rejects_replaced_token_generation_and_proof() {
-        for change in 0..3 {
-            let tmp = tempdir().unwrap();
-            let s = supervisor(&tmp.path().join("metadata.json"));
-            let mut registration = shared_codex_registration();
-            let first = seed_shared_recovery(&s, &registration);
-            let receipt = s.shared_recovery_receipts().pop().unwrap();
-            registration.terminal_binding.as_mut().unwrap().generation += 2;
-            let row = s
-                .commit_shared_recovery(&receipt, registration, None)
-                .unwrap();
-            {
-                let mut inner = s.inner.lock();
-                let live = inner.sessions.get_mut(&first.session_id).unwrap();
-                match change {
-                    0 => live.bridge_disconnect_token = random_id(),
-                    1 => live.snapshot.process_generation += 1,
-                    _ => live.proof_revision += 1,
-                }
-            }
-            assert!(
-                s.backfill_recovered_shared(&row, recovered_entries(), true)
-                    .is_err()
-            );
-            assert!(
-                s.inner.lock().sessions[&first.session_id]
-                    .history
-                    .is_empty()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn missing_shared_binding_closes_the_observation_without_signalling_a_process() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let registration = shared_codex_registration();
-        registration.validate().unwrap();
-        // Avoid background route work: the test drives the exact invalidation boundary.
-        let registered = supervisor.register_new(registration, None).unwrap();
-        assert!(supervisor.snapshot(&registered.session_id).is_some());
-        assert!(
-            !supervisor
-                .revalidate_terminal_binding(&registered.session_id)
-                .await
-        );
-        assert!(supervisor.snapshot(&registered.session_id).is_none());
-        assert!(process_exists(std::process::id()));
-        assert_eq!(supervisor.active_count(), 0);
-    }
-
     /// How many times a subscriber has been told the session's terminal route is gone.
     fn withdrawn_frames(updates: &mut broadcast::Receiver<AgentServerFrame>) -> usize {
         let mut count = 0;
@@ -6481,7 +5423,7 @@ mod tests {
         let record = RouteRecord {
             session_id: registered.session_id.clone(),
             process_generation: registered.process_generation,
-            terminal_binding: session.terminal_binding.clone(),
+            route_source: session.route_source,
             proof: AgentRouteProof::HerdrCore {
                 bridge_pid: session.process_id,
                 session_name: "fixture".into(),
@@ -6493,1347 +5435,290 @@ mod tests {
         route_id
     }
 
-    #[tokio::test]
-    async fn readonly_hook_history_reconcile_during_proof_issues_current_receipt_only() {
-        for changed_context in 0..5 {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let expected = registration.terminal_binding.clone().unwrap();
-            let registered = supervisor.register_new(registration.clone(), None).unwrap();
-            supervisor
-                .backfill_bridge_history(
-                    &registered.session_id,
-                    None,
-                    vec![entry("history-early", 1, "early")],
-                    true,
-                    None,
-                )
-                .unwrap();
-            supervisor
-                .upsert_bridge_entry(&registered.session_id, entry("live-prompt", 1, "live"))
-                .unwrap();
-            let (release, resolved) = tokio::sync::oneshot::channel();
-            let (waiting, started) = tokio::sync::oneshot::channel();
-            let pending_supervisor = supervisor.clone();
-            let pending_registered = registered.clone();
-            let pending_expected = expected.clone();
-            let pending = tokio::spawn(async move {
-                waiting.send(()).unwrap();
-                let proof = resolved.await.unwrap();
-                pending_supervisor.finish_readonly_hook_association(
-                    &pending_registered,
-                    &pending_expected,
-                    proof,
-                )
-            });
-            started.await.unwrap();
-            // Actual reconciliation, not a synthetic epoch increment: renumber held rows
-            // while the asynchronous endpoint proof is withheld.
-            supervisor
-                .backfill_bridge_history(
-                    &registered.session_id,
-                    Some(registered.process_generation),
-                    vec![entry("history-older", 1, "older")],
-                    true,
-                    None,
-                )
-                .unwrap();
-            let current_epoch = supervisor
-                .snapshot(&registered.session_id)
-                .unwrap()
-                .snapshot_epoch;
-            assert_ne!(current_epoch, registered.snapshot_epoch);
-            match changed_context {
-                1 => {
-                    supervisor
-                        .inner
-                        .lock()
-                        .sessions
-                        .get_mut(&registered.session_id)
-                        .unwrap()
-                        .snapshot
-                        .process_generation += 1
-                }
-                2 => {
-                    supervisor
-                        .refresh_observer_registration(&registration)
-                        .unwrap()
-                        .unwrap();
-                }
-                3 => {
-                    supervisor
-                        .inner
-                        .lock()
-                        .sessions
-                        .get_mut(&registered.session_id)
-                        .unwrap()
-                        .terminal_binding
-                        .as_mut()
-                        .unwrap()
-                        .generation += 1
-                }
-                _ => {}
-            }
-            release
-                .send((changed_context != 4).then_some(expected.clone()))
-                .unwrap();
-            let receipt = pending.await.unwrap();
-            if changed_context == 0 {
-                let receipt = receipt.expect("history-only epoch change refused fresh proof");
-                assert_eq!(receipt.snapshot_epoch, current_epoch);
-                assert_eq!(receipt.process_generation, registered.process_generation);
-                assert_eq!(receipt.disconnect_token, registered.disconnect_token);
-                // The original receipt is not upgraded, and the strict CAS still refuses it.
-                assert!(!supervisor.commit_readonly_hook_association(
-                    &registered,
-                    &expected,
-                    Some(expected.clone())
-                ));
-            } else {
-                assert!(receipt.is_none(), "changed context borrowed a new receipt");
-            }
+    #[derive(Debug)]
+    struct FixedSharedTuiProbe {
+        lookup: Mutex<SharedTuiLookup>,
+    }
+
+    impl FixedSharedTuiProbe {
+        fn new(lookup: SharedTuiLookup) -> Arc<Self> {
+            Arc::new(Self {
+                lookup: Mutex::new(lookup),
+            })
+        }
+
+        fn set(&self, lookup: SharedTuiLookup) {
+            *self.lookup.lock() = lookup;
         }
     }
 
-    #[test]
-    fn readonly_hook_fresh_association_revokes_routes_after_generation_change_and_aba() {
-        for delta in [0, 1, 2] {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let expected = registration.terminal_binding.clone().unwrap();
-            let registered = supervisor.register_new(registration, None).unwrap();
-            let old_route = install_fixture_route(&supervisor, &registered);
-            let before = supervisor.snapshot(&registered.session_id).unwrap();
-            let mut fresh = expected.clone();
-            fresh.generation += delta;
-            assert!(
-                supervisor.commit_readonly_hook_association(
-                    &registered,
-                    &expected,
-                    Some(fresh.clone())
-                ),
-                "fresh read-only proof was rejected"
-            );
-            let after = supervisor.snapshot(&registered.session_id).unwrap();
-            assert_eq!(before.process_generation, after.process_generation);
-            assert_eq!(before.snapshot_epoch, after.snapshot_epoch);
-            assert_eq!(
-                supervisor.session_for_route(&old_route).is_some(),
-                delta == 0
-            );
-            if delta != 0 {
-                assert_eq!(after.terminal_fallback.continuity, "unavailable");
-                assert!(supervisor.commit_readonly_hook_association(
-                    &registered,
-                    &fresh,
-                    Some(fresh.clone())
-                ));
-                assert!(supervisor.session_for_route(&old_route).is_none());
-                let new_route = install_fixture_route(&supervisor, &registered);
-                assert_ne!(old_route, new_route);
-                assert!(supervisor.session_for_route(&new_route).is_some());
-            }
+    impl SharedCodexTuiProbe for FixedSharedTuiProbe {
+        fn unique_tui_for_workspace<'a>(
+            &'a self,
+            _workspace: &'a Path,
+        ) -> ContractFuture<'a, SharedTuiLookup> {
+            let value = *self.lookup.lock();
+            Box::pin(async move { value })
         }
     }
 
-    #[test]
-    fn readonly_hook_commit_never_changes_thread_or_process_incarnation() {
-        for change in 0..7 {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let expected = registration.terminal_binding.clone().unwrap();
-            let registered = supervisor.register_new(registration, None).unwrap();
-            let mut fresh = expected.clone();
-            match change {
-                0 => fresh.tui_pid += 1,
-                1 => fresh.tui_identity.push_str("-replacement"),
-                2 => fresh.server_pid += 1,
-                3 => fresh.server_identity.push_str("-replacement"),
-                4 => fresh.thread_id.push_str("-other"),
-                5 => fresh.status_directory = "/other-status".into(),
-                _ => fresh.generation = 0,
-            }
-            assert!(!supervisor.commit_readonly_hook_association(
-                &registered,
-                &expected,
-                Some(fresh)
-            ));
-            assert_eq!(
-                supervisor.inner.lock().sessions[&registered.session_id].terminal_binding,
-                Some(expected)
-            );
+    fn shared_codex_registration(workspace: &str) -> NormalizedRegistration {
+        let mut reg = observer_registration("shared-codex-nonce");
+        reg.adapter_family = "Codex".into();
+        reg.adapter_version = crate::codex_adapter::PINNED_CODEX_VERSION.into();
+        reg.tested_version = crate::codex_adapter::PINNED_CODEX_VERSION.into();
+        reg.workspace_path = Some(workspace.into());
+        reg.route_source = RouteSource::SharedCodexWorkspace;
+        reg
+    }
+
+    fn core_proof_for(pid: u32, tab: &str) -> AgentRouteProof {
+        AgentRouteProof::HerdrCore {
+            bridge_pid: pid,
+            session_name: "fixture".into(),
+            tab_id: tab.into(),
+            terminal_pid: pid,
         }
     }
 
     #[tokio::test]
-    async fn readonly_hook_cas_refuses_a_registration_replaced_during_resolution() {
-        for success in [false, true] {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let expected = registration.terminal_binding.clone().unwrap();
-            let registered = supervisor.register_new(registration.clone(), None).unwrap();
-            let (release, resolved) = tokio::sync::oneshot::channel();
-            let pending_supervisor = supervisor.clone();
-            let pending_registered = registered.clone();
-            let pending = tokio::spawn(async move {
-                let proof = resolved.await.unwrap();
-                pending_supervisor.commit_readonly_hook_association(
-                    &pending_registered,
-                    &expected,
-                    proof,
-                )
-            });
-            // A different connection registers the SAME association while proof is pending.
-            let current = supervisor
-                .refresh_observer_registration(&registration)
-                .unwrap()
-                .unwrap();
-            assert_ne!(current.disconnect_token, registered.disconnect_token);
-            let current_route = install_fixture_route(&supervisor, &current);
-            release
-                .send(success.then(|| registration.terminal_binding.clone().unwrap()))
-                .unwrap();
-            assert!(!pending.await.unwrap());
-            assert!(supervisor.session_for_route(&current_route).is_some());
-        }
-    }
-
-    #[test]
-    fn readonly_hook_cas_refuses_changed_generation_epoch_binding_and_missing_proof() {
-        for change in 0..4 {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let expected = registration.terminal_binding.clone().unwrap();
-            let registered = supervisor.register_new(registration, None).unwrap();
-            let route = install_fixture_route(&supervisor, &registered);
-            {
-                let mut inner = supervisor.inner.lock();
-                let session = inner.sessions.get_mut(&registered.session_id).unwrap();
-                match change {
-                    0 => session.snapshot.process_generation += 1,
-                    1 => session.snapshot.snapshot_epoch += 1,
-                    2 => session.terminal_binding.as_mut().unwrap().generation += 1,
-                    _ => {}
-                }
-            }
-            assert!(!supervisor.commit_readonly_hook_association(&registered, &expected, None));
-            assert_eq!(
-                supervisor.snapshot(&registered.session_id).is_some(),
-                change != 3
-            );
-            assert_eq!(supervisor.session_for_route(&route).is_some(), change != 3);
-        }
-    }
-
-    #[test]
-    fn fresh_observer_binding_revokes_old_route_even_after_focus_aba() {
-        // No provider/socket timing: reproduce the authenticated registration commit itself.
-        for generation_delta in [1, 2] {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let mut registration = shared_codex_registration();
-            let registered = supervisor.register_new(registration.clone(), None).unwrap();
-            let route = install_fixture_route(&supervisor, &registered);
-            let before = supervisor.snapshot(&registered.session_id).unwrap();
-            registration.terminal_binding.as_mut().unwrap().generation += generation_delta;
-            supervisor
-                .refresh_observer_registration(&registration)
-                .unwrap()
-                .unwrap();
-            assert!(
-                supervisor.session_for_route(&route).is_none(),
-                "old selection token survived a fresh registration"
-            );
-            let after = supervisor.snapshot(&registered.session_id).unwrap();
-            assert_eq!(after.process_generation, before.process_generation);
-            assert_eq!(after.snapshot_epoch, before.snapshot_epoch);
-            assert!(after.revision > before.revision);
-            assert_eq!(after.terminal_fallback.continuity, "unavailable");
-            assert!(after.terminal_fallback.route_id.is_none());
-            supervisor
-                .refresh_observer_registration(&registration)
-                .unwrap()
-                .unwrap();
-            assert!(supervisor.session_for_route(&route).is_none());
-        }
-    }
-
-    #[test]
-    fn route_fence_rejects_replacement_while_inspection_is_pending() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let mut registration = shared_codex_registration();
-        let registered = supervisor.register_new(registration.clone(), None).unwrap();
-        let old_route = install_fixture_route(&supervisor, &registered);
-        // This is the record terminal_plan holds across status/provider awaits. Commit the
-        // competing registration before resuming its final check; no scheduler sleeps.
-        let pending = supervisor.inner.lock().routes[&old_route].clone();
-        assert!(supervisor.route_record_is_current(&old_route, &pending));
-        registration.terminal_binding.as_mut().unwrap().generation += 2;
-        supervisor
-            .refresh_observer_registration(&registration)
-            .unwrap()
-            .unwrap();
-        let new_route = install_fixture_route(&supervisor, &registered);
-        let current = supervisor.inner.lock().routes[&new_route].clone();
-        assert!(!supervisor.route_record_is_current(&old_route, &pending));
-        assert!(!supervisor.route_record_is_current(&new_route, &pending));
-        assert!(supervisor.route_record_is_current(&new_route, &current));
-    }
-
-    #[test]
-    fn route_binding_fence_covers_incarnations_and_association_loss() {
-        for change in 0..5 {
-            let temp = tempdir().unwrap();
-            let supervisor = supervisor(&temp.path().join("metadata.json"));
-            let mut registration = shared_codex_registration();
-            let registered = supervisor.register_new(registration.clone(), None).unwrap();
-            let route = install_fixture_route(&supervisor, &registered);
-            let pending = supervisor.inner.lock().routes[&route].clone();
-            let binding = registration.terminal_binding.as_mut().unwrap();
-            match change {
-                0 => binding.tui_identity.push_str("-reused-pid"),
-                1 => binding.server_identity.push_str("-reused-pid"),
-                2 => binding.server_pid += 1,
-                3 => binding.status_directory = "/synthetic/replaced-status".into(),
-                _ => registration.terminal_binding = None,
-            }
-            supervisor
-                .refresh_observer_registration(&registration)
-                .unwrap()
-                .unwrap();
-            assert!(!supervisor.route_record_is_current(&route, &pending));
-            assert!(supervisor.session_for_route(&route).is_none());
-        }
-    }
-
-    #[test]
-    fn unchanged_observer_binding_keeps_its_current_route() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let registration = shared_codex_registration();
-        let registered = supervisor.register_new(registration.clone(), None).unwrap();
-        let route = install_fixture_route(&supervisor, &registered);
-        supervisor
-            .refresh_observer_registration(&registration)
-            .unwrap()
-            .unwrap();
-        assert!(supervisor.session_for_route(&route).is_some());
-    }
-
-    // Native peer credentials cannot be simulated by an in-process PID assertion. This
-    // bounded owned process ports the independent review's Unix-status reproduction.
-    const RECOVERY_NATIVE_MOCK: &str = r#"
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <signal.h>
-#ifndef VERSION
-#define VERSION "0.169.0"
-#endif
-static void replace_image(int sig) {
- char *p=getenv("IMAGE_REPLACEMENT");
- // exec preserves the handler's blocked signal mask; permit the second real exec.
- sigset_t set;sigemptyset(&set);sigaddset(&set,sig);sigprocmask(SIG_UNBLOCK,&set,NULL);
- if(p){char *args[]={p,"app-server",NULL};execv(p,args);} _exit(4);
-}
-int main(int argc,char **argv) {
- alarm(60); signal(SIGUSR1,replace_image);
- if(argc>1 && !strcmp(argv[1],"--version")){ puts("codex-cli " VERSION);return 0; }
- if(argc>1 && !strcmp(argv[1],"app-server")){ puts("READY");fflush(stdout);for(;;)pause(); }
- char name[104]; if(snprintf(name,sizeof(name),"%s/%d.sock",getenv("STATUS_DIR"),getpid()) >= sizeof(name))return 3;
- int s=socket(AF_UNIX,SOCK_STREAM,0);struct sockaddr_un a={0};a.sun_family=AF_UNIX;strcpy(a.sun_path,name);
- if(bind(s,(struct sockaddr*)&a,sizeof(a))||chmod(name,0600)||listen(s,8))return 2;
- puts("READY");fflush(stdout);
- for(;;){int c=accept(s,0,0);if(c<0)continue;char req[256];read(c,req,sizeof(req));FILE*f=fopen(getenv("STATUS_JSON"),"r");if(f){char b[16385];size_t n=fread(b,1,sizeof(b),f);fclose(f);write(c,b,n);}close(c);}
-}
-"#;
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    #[ignore = "requires explicitly built ordinary Ciao; owns compiled native/status peers"]
-    async fn idle_owned_native_composition_restart_and_actual_hook_lineage() {
-        use crate::{
-            codex_terminal_status::{self as status, DerivedAdmission},
-            native_codex_image as image,
-        };
-        use std::os::unix::fs::PermissionsExt;
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let executable = PathBuf::from(
-            std::env::var_os("CIAO_TEST_NATIVE_IMAGE_CIAO").expect("ordinary Ciao required"),
-        );
-        assert!(executable.is_absolute());
-        let tmp = tempfile::Builder::new()
-            .prefix("cii-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let source = root.join("fixture.c");
-        let binary = root.join("codex");
-        let other_dir = root.join("other");
-        std::fs::create_dir(&other_dir).unwrap();
-        let other = other_dir.join("codex");
-        std::fs::write(&source, RECOVERY_NATIVE_MOCK).unwrap();
-        for (path, version) in [(&binary, "0.169.0"), (&other, "0.168.0")] {
-            assert!(
-                tokio::process::Command::new("cc")
-                    .arg(&source)
-                    .arg(format!("-DVERSION=\"{version}\""))
-                    .arg("-o")
-                    .arg(path)
-                    .status()
-                    .await
-                    .unwrap()
-                    .success()
-            );
-        }
-        let dir = root.join("s");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut paths = crate::storage::CiaoPaths::for_home(&root);
-        paths.run_dir = root.join("run");
-        std::fs::create_dir(&paths.run_dir).unwrap();
-        std::fs::set_permissions(&paths.run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let json = root.join("status.json");
-        let mut backend = tokio::process::Command::new(&binary)
-            .arg("app-server")
-            .env_clear()
-            .env("IMAGE_REPLACEMENT", &other)
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(backend.stdout.take().unwrap());
-        async fn ready(reader: &mut BufReader<tokio::process::ChildStdout>) {
-            let mut line = String::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                reader.read_line(&mut line),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(line, "READY\n");
-        }
-        ready(&mut reader).await;
-        let pid = backend.id().unwrap();
-        let identity = crate::process::terminal_identity(pid).await.unwrap();
-        let thread = "22222222-2222-4222-8222-222222222222";
-        let doc = serde_json::json!({"v":1,"generation":10,"displayed_thread_id":thread,"attached_thread_ids":[thread],"connection":{"kind":"local_daemon","state":"connected","server":{"pid":pid,"identity":identity}}});
-        std::fs::write(&json, format!("{doc}\n")).unwrap();
-        let mut old_tui = recovery_mock(&binary, &dir, &json, false).await;
-        let old_binding = status::resolve_shared(&dir, pid, thread)
-            .await
-            .unwrap()
-            .unwrap();
-        let metadata = root.join("metadata.json");
-        let s = supervisor(&metadata);
-        let mut registration = shared_codex_registration();
-        registration.adapter_version = "0.169.0".into();
-        registration.upstream_identity = thread.into();
-        registration.process_id = old_tui.id().unwrap();
-        registration.process_nonce = "old-owned-tui".into();
-        registration.terminal_binding = Some(old_binding);
-        let old = seed_shared_recovery(&s, &registration);
-        let token = install_fixture_route(&s, &old);
-        old_tui.kill().await.unwrap();
-        old_tui.wait().await.unwrap();
-        let mut tui = recovery_mock(&binary, &dir, &json, false).await;
-        let binding = status::resolve_shared(&dir, pid, thread)
-            .await
-            .unwrap()
-            .unwrap();
-        registration.process_id = tui.id().unwrap();
-        registration.process_nonce = "new-owned-tui".into();
-        registration.terminal_binding = Some(binding.clone());
-        let receipt = s.shared_recovery_receipts().pop().unwrap();
-        let original_lineage = receipt.lineage().clone();
-        assert!(s.recovery_needs_native(&receipt, &registration));
-        assert!(
-            s.commit_shared_recovery(&receipt, registration.clone(), None)
-                .is_none()
-        );
-        let observe = |pid, identity: String| {
-            let paths = paths.clone();
-            let executable = executable.clone();
-            async move { image::observe_fixture(&paths, pid, &identity, executable).await }
-        };
-        // Failure of either helper/identity is not version or association authority.
-        assert!(
-            image::observe_fixture(&paths, pid, &identity, root.join("missing-helper"))
-                .await
-                .is_none()
-        );
-        let backend_fact = observe(pid, identity.clone()).await.unwrap();
-        assert!(observe(pid, format!("{identity}0")).await.is_none());
-        assert!(image::revalidate_fixture(pid, &identity, &backend_fact, executable.clone()).await);
-        let tui_fact = observe(binding.tui_pid, binding.tui_identity.clone())
-            .await
-            .unwrap();
-        assert!(
-            !image::revalidate_fixture(
-                binding.tui_pid,
-                &binding.tui_identity,
-                &backend_fact,
-                executable.clone()
-            )
-            .await
-        );
-        assert!(
-            image::revalidate_fixture(
-                binding.tui_pid,
-                &binding.tui_identity,
-                &tui_fact,
-                executable.clone()
-            )
-            .await
-        );
-        let mut legacy = original_lineage.clone();
-        legacy.status_directory = None;
-        assert!(
-            DerivedAdmission::from_images(
-                &legacy,
-                &binding,
-                backend_fact.clone(),
-                tui_fact.clone()
-            )
-            .is_none()
-        );
-        let proof = DerivedAdmission::from_images(
-            &original_lineage,
-            &binding,
-            backend_fact.clone(),
-            tui_fact.clone(),
+    async fn shared_codex_routes_only_when_workspace_has_a_unique_live_tui() {
+        let tmp = tempdir().unwrap();
+        let probe = FixedSharedTuiProbe::new(SharedTuiLookup::None);
+        let s = AgentSessionSupervisor::load(
+            &tmp.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
         )
-        .unwrap();
-        let mut other_version = registration.clone();
-        other_version.adapter_version = "0.168.0".into();
-        assert!(
-            s.commit_shared_recovery(&receipt, other_version, Some(Arc::new(proof.clone())))
-                .is_none()
-        );
-        assert!(status::revalidate(&binding).await);
-        let row = s
-            .commit_shared_recovery(&receipt, registration.clone(), Some(Arc::new(proof)))
-            .unwrap();
-        assert!(s.session_for_route(&token).is_none());
-        assert!(row.registered.process_generation > old.process_generation);
-        assert_ne!(row.registered.snapshot_epoch, old.snapshot_epoch);
-        assert_eq!(s.shared_recovery_receipts()[0].lineage(), &original_lineage);
-        assert!(s.shared_recovery_receipts()[0].derived().is_some());
-        // Derived evidence is not serialized. Restart reacquires BOTH native facts, retaining
-        // original real-hook lineage instead of rewriting it to the admitted TUI.
-        let restarted = supervisor(&metadata);
-        let receipt = restarted.shared_recovery_receipts().pop().unwrap();
-        assert!(receipt.derived().is_none());
-        assert_eq!(receipt.lineage(), &original_lineage);
-        assert!(
-            restarted
-                .commit_shared_recovery(&receipt, registration.clone(), None)
-                .is_none()
-        );
-        let (backend_now, tui_now) = tokio::join!(
-            observe(pid, identity.clone()),
-            observe(binding.tui_pid, binding.tui_identity.clone())
-        );
-        let proof = DerivedAdmission::from_images(
-            &original_lineage,
-            &binding,
-            backend_now.unwrap(),
-            tui_now.unwrap(),
-        )
-        .unwrap();
-        assert!(status::revalidate(&binding).await);
-        assert!(image::revalidate_fixture(pid, &identity, &backend_fact, executable.clone()).await);
-        assert!(
-            image::revalidate_fixture(
-                binding.tui_pid,
-                &binding.tui_identity,
-                &tui_fact,
-                executable.clone()
-            )
-            .await
-        );
-        assert!(status::revalidate(&binding).await);
-        let recovered = restarted
-            .commit_shared_recovery(&receipt, registration.clone(), Some(Arc::new(proof)))
-            .unwrap();
-        assert_eq!(
-            recovered.registered.process_generation,
-            row.registered.process_generation
-        );
-        assert_ne!(
-            recovered.registered.snapshot_epoch,
-            row.registered.snapshot_epoch
-        );
-        install_fixture_route(&restarted, &recovered.registered);
-        let guard = restarted.shared_hook_guard().await;
-        restarted
-            .register_observer_locked(registration.clone())
-            .unwrap();
-        drop(guard);
-        let hooked = restarted.shared_recovery_receipts().pop().unwrap();
-        assert!(hooked.derived().is_none());
-        assert_eq!(hooked.lineage().tui_pid, binding.tui_pid);
-        assert_ne!(hooked.lineage(), &original_lineage);
-        // Exercise the REAL bounded-cache insertion: choose its actual next victim, then
-        // native-admit that existing key without resizing/reordering the map.
-        let evicted = supervisor(&root.join("eviction-metadata.json"));
-        for index in 0..MAX_IDENTITY_MAPPINGS {
-            let mut known = registration.clone();
-            known.upstream_identity = format!("{index:08x}-2222-4222-8222-222222222222");
-            known.process_id = original_lineage.tui_pid;
-            known.process_nonce = "old-capacity-tui".into();
-            let known_binding = known.terminal_binding.as_mut().unwrap();
-            known_binding.thread_id.clone_from(&known.upstream_identity);
-            known_binding.tui_pid = original_lineage.tui_pid;
-            known_binding
-                .tui_identity
-                .clone_from(&original_lineage.tui_identity);
-            seed_shared_recovery(&evicted, &known);
-        }
-        let victim = evicted
-            .inner
-            .lock()
-            .shared_recovery
-            .keys()
-            .next()
-            .unwrap()
-            .clone();
-        let mut admitted = evicted.inner.lock().shared_recovery[&victim]
-            .registration
-            .clone();
-        let receipt = evicted
-            .shared_recovery_receipts()
-            .into_iter()
-            .find(|r| r.mapping.session_id == victim)
-            .unwrap();
-        let mut victim_doc = doc.clone();
-        victim_doc["displayed_thread_id"] = admitted.upstream_identity.clone().into();
-        victim_doc["attached_thread_ids"] = serde_json::json!([admitted.upstream_identity]);
-        std::fs::write(&json, format!("{victim_doc}\n")).unwrap();
-        let victim_binding = status::resolve_shared(&dir, pid, &admitted.upstream_identity)
-            .await
-            .unwrap()
-            .unwrap();
-        admitted.process_id = victim_binding.tui_pid;
-        admitted.process_nonce = "native-capacity-tui".into();
-        admitted.terminal_binding = Some(victim_binding.clone());
-        let native = DerivedAdmission::from_images(
-            receipt.lineage(),
-            &victim_binding,
-            backend_fact.clone(),
-            tui_fact.clone(),
-        )
-        .unwrap();
-        assert!(image::revalidate_fixture(pid, &identity, &backend_fact, executable.clone()).await);
-        assert!(
-            image::revalidate_fixture(
-                binding.tui_pid,
-                &binding.tui_identity,
-                &tui_fact,
-                executable.clone()
-            )
-            .await
-        );
-        let victim_row = evicted
-            .commit_shared_recovery(&receipt, admitted.clone(), Some(Arc::new(native)))
-            .unwrap();
-        let victim_route = install_fixture_route(&evicted, &victim_row.registered);
-        assert_eq!(
-            evicted.inner.lock().shared_recovery.keys().next(),
-            Some(&victim)
-        );
-        evicted.remember_shared_recovery("ordinary-new-candidate", registration.clone());
-        assert!(!evicted.inner.lock().shared_recovery.contains_key(&victim));
-        assert!(evicted.session_for_route(&victim_route).is_some());
-        assert!(
-            evicted
-                .shared_recovery_receipts()
-                .iter()
-                .find(|r| r.mapping.session_id == victim)
-                .unwrap()
-                .derived()
-                .is_some()
-        );
-        assert!(
-            evicted
-                .revalidate_terminal_binding_with(&victim, |proof, binding| {
-                    let executable = executable.clone();
-                    async move {
-                        proof
-                            .as_any()
-                            .downcast_ref::<DerivedAdmission>()
-                            .unwrap()
-                            .revalidate_fixture(&binding, executable)
-                            .await
-                    }
-                })
-                .await
-        );
-
-        // Same PID/kernel incarnation, genuinely different executable/version. Old image
-        // proof fails; a fresh measured 0.168 pair cannot enter this candidate lane.
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGUSR1,
-        )
-        .unwrap();
-        ready(&mut reader).await;
-        assert_eq!(
-            crate::process::terminal_identity(pid).await.as_ref(),
-            Some(&identity)
-        );
-        assert!(
-            !image::revalidate_fixture(pid, &identity, &backend_fact, executable.clone()).await
-        );
-        assert!(
-            status::revalidate(&victim_binding).await,
-            "status alone survives exec"
-        );
-        assert!(
-            !evicted
-                .revalidate_terminal_binding_with(&victim, |proof, binding| {
-                    let executable = executable.clone();
-                    async move {
-                        proof
-                            .as_any()
-                            .downcast_ref::<DerivedAdmission>()
-                            .unwrap()
-                            .revalidate_fixture(&binding, executable)
-                            .await
-                    }
-                })
-                .await,
-            "capacity eviction must not convert native-required authority to hook authority"
-        );
-        assert!(evicted.session_for_route(&victim_route).is_none());
-        let replaced = observe(pid, identity.clone()).await.unwrap();
-        assert_eq!(replaced.version().as_str(), "0.168.0");
-        assert!(
-            DerivedAdmission::from_images(&original_lineage, &binding, replaced, tui_fact.clone())
-                .is_none()
-        );
-        assert!(
-            image::revalidate_fixture(
-                binding.tui_pid,
-                &binding.tui_identity,
-                &tui_fact,
-                executable.clone()
-            )
-            .await
-        );
-        // Return through a real exec to A and prove a complete fresh admission, not merely
-        // another negative nor a reused cached hook/version. Only owned fixture paths change.
-        let replacement = root.join("replacement");
-        std::fs::copy(&binary, &replacement).unwrap();
-        std::fs::rename(&replacement, &other).unwrap();
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGUSR1,
-        )
-        .unwrap();
-        ready(&mut reader).await;
-        let backend_again = observe(pid, identity.clone()).await.unwrap();
-        assert_eq!(backend_again.version().as_str(), "0.169.0");
-        let mut doc = doc;
-        doc["generation"] = 12.into();
-        std::fs::write(&json, format!("{doc}\n")).unwrap();
-        let binding = status::resolve_shared(&dir, pid, thread)
-            .await
-            .unwrap()
-            .unwrap();
-        let proof = DerivedAdmission::from_images(
-            &original_lineage,
-            &binding,
-            backend_again.clone(),
-            tui_fact.clone(),
-        )
-        .unwrap();
-        assert!(
-            image::revalidate_fixture(pid, &identity, &backend_again, executable.clone()).await
-        );
-        assert!(
-            image::revalidate_fixture(
-                binding.tui_pid,
-                &binding.tui_identity,
-                &tui_fact,
-                executable.clone()
-            )
-            .await
-        );
-        assert!(status::revalidate(&binding).await);
-        registration.terminal_binding = Some(binding);
-        let receipt = s.shared_recovery_receipts().pop().unwrap();
-        assert!(
-            s.commit_shared_recovery(&receipt, registration, Some(Arc::new(proof)))
-                .is_some()
-        );
-        victim_doc["generation"] = 14.into();
-        std::fs::write(&json, format!("{victim_doc}\n")).unwrap();
-        let victim_binding = status::resolve_shared(&dir, pid, &admitted.upstream_identity)
-            .await
-            .unwrap()
-            .unwrap();
-        admitted.terminal_binding = Some(victim_binding.clone());
-        for helper_available in [true, false, true] {
-            if evicted.snapshot(&victim).is_none() {
-                let receipt = evicted
-                    .shared_recovery_receipts()
-                    .into_iter()
-                    .find(|r| r.mapping.session_id == victim)
-                    .unwrap();
-                let proof = DerivedAdmission::from_images(
-                    receipt.lineage(),
-                    &victim_binding,
-                    backend_again.clone(),
-                    tui_fact.clone(),
-                )
-                .unwrap();
-                assert!(
-                    proof
-                        .revalidate_fixture(&victim_binding, executable.clone())
-                        .await
-                );
-                assert!(status::revalidate(&victim_binding).await);
-                let row = evicted
-                    .commit_shared_recovery(&receipt, admitted.clone(), Some(Arc::new(proof)))
-                    .unwrap();
-                install_fixture_route(&evicted, &row.registered);
-            }
-            let helper = if helper_available {
-                executable.clone()
-            } else {
-                root.join("missing-helper")
-            };
-            let valid = evicted
-                .revalidate_terminal_binding_with(&victim, |proof, binding| async move {
-                    proof
-                        .as_any()
-                        .downcast_ref::<DerivedAdmission>()
-                        .unwrap()
-                        .revalidate_fixture(&binding, helper)
-                        .await
-                })
-                .await;
-            assert_eq!(valid, helper_available);
-        }
-        tui.kill().await.unwrap();
-        tui.wait().await.unwrap();
-        backend.kill().await.unwrap();
-        backend.wait().await.unwrap();
-        assert!(
-            std::fs::read_dir(paths.run_dir.join(if cfg!(target_os = "macos") {
-                "native-codex-image-v1"
-            } else {
-                "native-codex-linux-v1"
-            }))
-            .unwrap()
-            .all(|entry| entry.unwrap().file_name() == "lock")
-        );
-        println!(
-            "owned native facts: both images; helper/identity/legacy refusals; new TUI, restart, actual hook; same-PID exec refusal; children reaped"
-        );
-    }
-
-    async fn recovery_mock(
-        binary: &Path,
-        dir: &Path,
-        json: &Path,
-        backend: bool,
-    ) -> tokio::process::Child {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut command = tokio::process::Command::new(binary);
-        if backend {
-            command.arg("app-server");
-        }
-        let mut child = command
-            .env_clear()
-            .env("STATUS_DIR", dir)
-            .env("STATUS_JSON", json)
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
-        )
-        .await
         .unwrap()
-        .unwrap();
-        assert_eq!(line.trim(), "READY");
-        child
-    }
+        .with_shared_tui_probe(probe.clone());
+        let registered = s
+            .register_new(shared_codex_registration("/synthetic/repo-a"), None)
+            .unwrap();
 
-    #[tokio::test]
-    async fn recovery_real_same_tui_aba_and_status_negatives() {
-        use std::os::unix::fs::PermissionsExt;
-        // Short root is intentional: Darwin sockaddr_un has a 104-byte pathname bound.
-        let tmp = tempfile::Builder::new()
-            .prefix("cr-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let source = tmp.path().join("mock.c");
-        let binary = tmp.path().join("codex");
-        std::fs::write(&source, RECOVERY_NATIVE_MOCK).unwrap();
-        assert!(
-            tokio::process::Command::new("cc")
-                .arg(&source)
-                .arg("-o")
-                .arg(&binary)
-                .status()
-                .await
-                .unwrap()
-                .success()
-        );
-        let dir = tmp.path().join("s");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let json = tmp.path().join("response.json");
-        let mut backend = recovery_mock(&binary, &dir, &json, true).await;
-        let pid = backend.id().unwrap();
-        let identity = crate::process::terminal_identity(pid).await.unwrap();
-        let thread = "22222222-2222-4222-8222-222222222222";
-        let mut doc = serde_json::json!({"v":1,"generation":10,"displayed_thread_id":thread,"attached_thread_ids":[thread],"connection":{"kind":"local_daemon","state":"connected","server":{"pid":pid,"identity":identity}}});
-        let save = |value: &serde_json::Value| std::fs::write(&json, format!("{value}\n")).unwrap();
-        save(&doc);
-        let mut tui = recovery_mock(&binary, &dir, &json, false).await;
-        let binding = crate::codex_terminal_status::resolve_shared(&dir, pid, thread)
-            .await
-            .unwrap()
-            .unwrap();
-        let s = supervisor(&tmp.path().join("metadata.json"));
-        let mut registration = shared_codex_registration();
-        registration.upstream_identity = thread.into();
-        registration.process_id = tui.id().unwrap();
-        registration.terminal_binding = Some(binding.clone());
-        let registered = s.register_observer(registration).await.unwrap();
-        let old = install_fixture_route(&s, &registered);
-        doc["generation"] = 12.into();
-        save(&doc);
-        s.revalidate_live_routes().await;
-        assert!(s.session_for_route(&old).is_none());
-        assert!(s.snapshot(&registered.session_id).is_none());
-        assert!(
-            s.inner
-                .lock()
-                .shared_recovery
-                .contains_key(&registered.session_id)
-        );
-        s.recover_known_shared().await;
-        s.recover_missing_routes().await;
-        assert!(
-            s.snapshot(&registered.session_id).is_some(),
-            "known candidate must survive the sweep and recover without a hook"
-        );
+        // 0 live TUIs -> settled unavailable without calling provider resolver.
+        s.refresh_route_with(&registered.session_id, |_| async {
+            panic!("provider resolver must not be called when no unique TUI exists");
+        })
+        .await;
+        let snap = s.snapshot(&registered.session_id).unwrap();
+        assert_eq!(snap.terminal_fallback.continuity, "unavailable");
         assert_eq!(
-            s.inner.lock().sessions[&registered.session_id]
-                .terminal_binding
-                .as_ref()
-                .unwrap()
-                .generation,
-            12
+            snap.terminal_fallback.availability_reason.as_deref(),
+            Some("durable_context_unavailable")
         );
-        assert!(
-            s.session_for_route(&old).is_none(),
-            "ABA must never resurrect a token"
-        );
-        let association = crate::codex_terminal_status::HookAssociation {
-            binding,
-            peer_pid: pid,
-            peer_identity: identity.clone(),
-        };
-        assert!(association.resolve().await.is_some());
-        for case in 0..7 {
-            let mut bad = doc.clone();
-            match case {
-                0 => bad["displayed_thread_id"] = serde_json::Value::Null,
-                1 => bad["attached_thread_ids"] = serde_json::json!([]),
-                2 => bad["connection"]["kind"] = "remote".into(),
-                3 => bad["connection"]["state"] = "disconnected".into(),
-                4 => bad["connection"]["server"]["identity"] = format!("{identity}0").into(),
-                5 => bad["displayed_thread_id"] = "33333333-3333-4333-8333-333333333333".into(),
-                _ => bad["generation"] = 9.into(),
-            }
-            save(&bad);
-            assert!(association.resolve().await.is_none(), "negative {case}");
-            save(&doc);
-            assert!(
-                association.resolve().await.is_some(),
-                "restored control {case}"
-            );
-        }
-        let mut duplicate = recovery_mock(&binary, &dir, &json, false).await;
-        assert!(association.resolve().await.is_none());
-        duplicate.kill().await.unwrap();
-        duplicate.wait().await.unwrap();
-        assert!(association.resolve().await.is_some());
-        let mut wrong = association.clone();
-        wrong.peer_identity.push('0');
-        assert!(wrong.resolve().await.is_none());
-        wrong = association.clone();
-        wrong.binding.server_identity.push('0');
-        assert!(wrong.resolve().await.is_none());
-        tui.kill().await.unwrap();
-        tui.wait().await.unwrap();
-        assert!(association.resolve().await.is_none());
-        backend.kill().await.unwrap();
-        backend.wait().await.unwrap();
-    }
 
-    #[tokio::test]
-    async fn recovery_withheld_discovery_cannot_erase_new_hook_or_history_epoch() {
-        for change in 0..3 {
-            let tmp = tempdir().unwrap();
-            let s = supervisor(&tmp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let original = s.register_new(registration.clone(), None).unwrap();
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-            let task_s = s.clone();
-            let pending = tokio::spawn(async move {
-                let mut channels = Some((started_tx, release_rx));
-                task_s
-                    .revalidate_shared_with(|_| {
-                        let (started, release) = channels.take().unwrap();
-                        async move {
-                            started.send(()).unwrap();
-                            release.await.unwrap();
-                            Vec::new()
-                        }
-                    })
-                    .await;
-            });
-            started_rx.await.unwrap();
-            match change {
-                0 => {
-                    s.refresh_observer_registration(&registration)
-                        .unwrap()
-                        .unwrap();
-                }
-                1 => {
-                    s.inner
-                        .lock()
-                        .sessions
-                        .get_mut(&original.session_id)
-                        .unwrap()
-                        .snapshot
-                        .snapshot_epoch += 1;
-                }
-                _ => {
-                    let binding = registration.terminal_binding.as_ref().unwrap();
-                    assert!(s.commit_readonly_hook_association(
-                        &original,
-                        binding,
-                        Some(binding.clone())
-                    ));
-                }
-            }
-            let route = install_fixture_route(&s, &original);
-            release_tx.send(()).unwrap();
-            pending.await.unwrap();
-            assert!(s.snapshot(&original.session_id).is_some());
-            assert!(s.session_for_route(&route).is_some());
-        }
-    }
-
-    #[tokio::test]
-    async fn recovery_withheld_provider_negative_is_registration_and_epoch_fenced() {
-        for change_epoch in [false, true] {
-            let tmp = tempdir().unwrap();
-            let s = supervisor(&tmp.path().join("metadata.json"));
-            let registration = shared_codex_registration();
-            let original = s.register_new(registration.clone(), None).unwrap();
-            let route = install_fixture_route(&s, &original);
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-            let task_s = s.clone();
-            let task = tokio::spawn(async move {
-                let mut channels = Some((started_tx, release_rx));
-                task_s
-                    .revalidate_providers_with(
-                        |_| {
-                            let (started, release) = channels.take().unwrap();
-                            async move {
-                                started.send(()).unwrap();
-                                release.await.unwrap();
-                                RouteCheck::Disproved
-                            }
-                        },
-                        |_| async { None },
-                    )
-                    .await;
-            });
-            started_rx.await.unwrap();
-            if change_epoch {
-                s.inner
-                    .lock()
-                    .sessions
-                    .get_mut(&original.session_id)
-                    .unwrap()
-                    .snapshot
-                    .snapshot_epoch += 1;
-            } else {
-                s.refresh_observer_registration(&registration)
-                    .unwrap()
-                    .unwrap();
-            }
-            release_tx.send(()).unwrap();
-            task.await.unwrap();
-            assert!(
-                s.session_for_route(&route).is_some(),
-                "obsolete provider negative erased renewed authority"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn recovery_pending_hook_and_unchanged_polling_preserve_stop_receipt() {
-        let tmp = tempdir().unwrap();
-        let s = supervisor(&tmp.path().join("metadata.json"));
-        let registration = shared_codex_registration();
-        let binding = registration.terminal_binding.clone().unwrap();
-        let (receipt, guard) = s
-            .register_shared_observer(registration.clone())
-            .await
-            .unwrap();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let task_s = s.clone();
-        let discovered = binding.clone();
-        let task = tokio::spawn(async move {
-            let mut channels = Some((started_tx, release_rx));
-            task_s
-                .recover_shared_with(|_| {
-                    let (started, release) = channels.take().unwrap();
-                    let discovered = discovered.clone();
-                    async move {
-                        started.send(()).unwrap();
-                        release.await.unwrap();
-                        vec![discovered]
-                    }
-                })
-                .await;
-        });
-        started_rx.await.unwrap();
-        release_tx.send(()).unwrap();
-        // A history epoch changes while the same hook waits. Its fresh proof may issue a
-        // current receipt, but neither polling nor startup may borrow its connection.
-        s.inner
-            .lock()
-            .sessions
-            .get_mut(&receipt.session_id)
-            .unwrap()
-            .snapshot
-            .snapshot_epoch += 1;
-        let current = s
-            .finish_readonly_hook_association(&receipt, &binding, Some(binding.clone()))
-            .unwrap();
-        assert_eq!(current.disconnect_token, receipt.disconnect_token);
-        assert_ne!(current.snapshot_epoch, receipt.snapshot_epoch);
-        drop(guard);
-        task.await.unwrap();
-        let after = SessionFence::capture(&s.inner.lock().sessions[&receipt.session_id]).registered;
-        assert_eq!(after, current);
-        assert!(s.commit_readonly_hook_association(&current, &binding, Some(binding.clone())));
-        let completed = TurnState::Completed {
-            run_id: Some("recovered-stop".into()),
-        };
-        s.note_bridge_turn(&current.session_id, completed.clone())
-            .unwrap();
-        assert_eq!(s.snapshot(&current.session_id).unwrap().turn, completed);
-        assert!(!s.commit_readonly_hook_association(
-            &receipt,
-            registration.terminal_binding.as_ref().unwrap(),
-            registration.terminal_binding.clone()
-        ));
-    }
-
-    #[tokio::test]
-    async fn recovery_withheld_positive_cannot_overwrite_new_registration() {
-        let tmp = tempdir().unwrap();
-        let s = supervisor(&tmp.path().join("metadata.json"));
-        let registration = shared_codex_registration();
-        // Typed commit-boundary test: no background real provider discovery against the
-        // intentionally synthetic endpoint (the native test above covers that layer).
-        let original = s.register_new(registration.clone(), None).unwrap();
-        s.metadata
-            .lock()
-            .record_hook_lineage(&registration)
-            .unwrap();
-        s.remember_shared_recovery(&original.session_id, registration.clone());
-        let mut fresh = registration.terminal_binding.clone().unwrap();
-        fresh.generation += 2;
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let task_s = s.clone();
-        let task = tokio::spawn(async move {
-            let mut channels = Some((started_tx, release_rx));
-            task_s
-                .recover_shared_with(|_| {
-                    let (started, release) = channels.take().unwrap();
-                    let fresh = fresh.clone();
-                    async move {
-                        started.send(()).unwrap();
-                        release.await.unwrap();
-                        vec![fresh]
-                    }
-                })
-                .await;
-        });
-        started_rx.await.unwrap();
-        let replacement = s
-            .refresh_observer_registration(&registration)
-            .unwrap()
-            .unwrap();
-        s.remember_shared_recovery(&replacement.session_id, registration);
-        assert_ne!(original.disconnect_token, replacement.disconnect_token);
-        release_tx.send(()).unwrap();
-        task.await.unwrap();
+        // 2 live TUIs -> ambiguous refusal.
+        probe.set(SharedTuiLookup::Ambiguous);
+        s.refresh_route_with(&registered.session_id, |_| async {
+            panic!("provider resolver must not be called when workspace is ambiguous");
+        })
+        .await;
+        let snap = s.snapshot(&registered.session_id).unwrap();
+        assert_eq!(snap.terminal_fallback.continuity, "unavailable");
         assert_eq!(
-            SessionFence::capture(&s.inner.lock().sessions[&original.session_id]).registered,
-            replacement
+            snap.terminal_fallback.availability_reason.as_deref(),
+            Some("codex_shared_cwd_ambiguous")
         );
+
+        // 1 unique live TUI -> resolves against that TUI's PID (not the app-server PID).
+        let tui_pid = std::process::id().saturating_add(10);
+        probe.set(SharedTuiLookup::Unique(tui_pid));
+        s.refresh_route_with(&registered.session_id, |pid| async move {
+            assert_eq!(pid, tui_pid);
+            Some(core_proof_for(pid, "codex-tab"))
+        })
+        .await;
+        let snap = s.snapshot(&registered.session_id).unwrap();
+        assert_eq!(snap.terminal_fallback.continuity, "workspace_only");
+        assert!(snap.terminal_fallback.route_id.is_some());
     }
 
     #[tokio::test]
-    async fn recovery_startup_sample_cannot_regress_retained_generation_after_erasure() {
+    async fn shared_codex_route_withdraws_when_second_tui_opens_in_same_workspace() {
         let tmp = tempdir().unwrap();
-        let s = supervisor(&tmp.path().join("metadata.json"));
-        let old = shared_codex_registration();
-        let mut newer = old.clone();
-        newer.terminal_binding.as_mut().unwrap().generation += 2;
-        let receipt = s.register_new(newer.clone(), None).unwrap();
-        s.metadata.lock().record_hook_lineage(&newer).unwrap();
-        s.remember_shared_recovery(&receipt.session_id, newer.clone());
-        let fence = SessionFence::capture(&s.inner.lock().sessions[&receipt.session_id]);
-        s.remove_terminal_binding_if_current(&fence);
-        assert!(s.rediscover_observer(old).await.is_err());
-        assert!(s.snapshot(&receipt.session_id).is_none());
-        assert!(s.rediscover_observer(newer).await.is_ok());
-    }
+        let tui_pid = std::process::id().saturating_add(11);
+        let probe = FixedSharedTuiProbe::new(SharedTuiLookup::Unique(tui_pid));
+        let s = AgentSessionSupervisor::load(
+            &tmp.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap()
+        .with_shared_tui_probe(probe.clone());
+        let registered = s
+            .register_new(shared_codex_registration("/synthetic/repo-b"), None)
+            .unwrap();
+        s.refresh_route_with(&registered.session_id, |pid| async move {
+            Some(core_proof_for(pid, "tab-1"))
+        })
+        .await;
+        let route = s
+            .snapshot(&registered.session_id)
+            .unwrap()
+            .terminal_fallback
+            .route_id
+            .unwrap();
 
-    #[tokio::test]
-    async fn recovery_lineage_roundtrip_and_legacy_fail_closed() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("metadata.json");
-        let registration = shared_codex_registration();
-        let s = supervisor(&path);
-        s.register_observer(registration.clone()).await.unwrap();
-        let lineage = s
-            .registered_backend_lineage(
-                &registration.upstream_identity,
-                &registration.process_nonce,
+        // A second Codex TUI opens in the same cwd: at-use open refuses AND withdraws.
+        probe.set(SharedTuiLookup::Ambiguous);
+        let plan = s
+            .terminal_plan_with(
+                &route,
+                &registered.session_id,
+                registered.process_generation,
+                |_| async { panic!("must refuse ambiguous shared workspace before provider open") },
             )
-            .unwrap();
-        let loaded = supervisor(&path);
+            .await;
+        assert!(plan.is_none());
+        let snap = s.snapshot(&registered.session_id).unwrap();
+        assert_eq!(snap.terminal_fallback.continuity, "unavailable");
         assert_eq!(
-            loaded.registered_backend_lineage(
-                &registration.upstream_identity,
-                &registration.process_nonce
-            ),
-            Some(lineage)
+            snap.terminal_fallback.availability_reason.as_deref(),
+            Some("codex_shared_cwd_ambiguous")
         );
+
+        // Second TUI closes -> unique again -> route recovers; then sweep catches new ambiguity.
+        probe.set(SharedTuiLookup::Unique(tui_pid));
+        s.refresh_route_with(&registered.session_id, |pid| async move {
+            Some(core_proof_for(pid, "tab-1"))
+        })
+        .await;
         assert!(
-            loaded
-                .rediscover_observer(registration.clone())
-                .await
-                .is_ok()
-        );
-        let mut disk: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        disk["mappings"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("backend_lineage");
-        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
-        let legacy = supervisor(&path);
-        assert!(
-            legacy
-                .rediscover_observer(registration.clone())
-                .await
-                .is_err()
-        );
-        legacy
-            .register_observer(registration.clone())
-            .await
-            .unwrap();
-        assert!(
-            legacy
-                .registered_backend_lineage(
-                    &registration.upstream_identity,
-                    &registration.process_nonce
-                )
+            s.snapshot(&registered.session_id)
+                .unwrap()
+                .terminal_fallback
+                .route_id
                 .is_some()
         );
-        assert!(legacy.rediscover_observer(registration).await.is_ok());
-        let valid: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for invalid in [serde_json::json!(null), serde_json::json!(0)] {
-            let mut bad = valid.clone();
-            bad["mappings"][0]["backend_lineage"]["backend_pid"] = invalid;
-            std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
-            assert!(
-                AgentSessionSupervisor::load(&path, WorkspaceConfig::with_binary_dirs(Vec::new()))
-                    .is_err()
-            );
-        }
+        probe.set(SharedTuiLookup::Ambiguous);
+        s.revalidate_providers_with(|_| async { RouteCheck::Current }, |_| async { None })
+            .await;
+        let snap = s.snapshot(&registered.session_id).unwrap();
+        assert_eq!(snap.terminal_fallback.continuity, "unavailable");
+        assert_eq!(
+            snap.terminal_fallback.availability_reason.as_deref(),
+            Some("codex_shared_cwd_ambiguous")
+        );
     }
 
-    #[test]
-    fn recovery_stale_sweep_cannot_remove_new_same_binding_hook() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let registration = shared_codex_registration();
-        let first = supervisor.register_new(registration.clone(), None).unwrap();
-        let pending = SessionFence::capture(&supervisor.inner.lock().sessions[&first.session_id]);
-        let current = supervisor
-            .refresh_observer_registration(&registration)
-            .unwrap()
+    #[tokio::test]
+    async fn shared_codex_route_switches_when_unique_tui_is_replaced() {
+        let tmp = tempdir().unwrap();
+        let old_tui = std::process::id().saturating_add(20);
+        let new_tui = std::process::id().saturating_add(21);
+        let probe = FixedSharedTuiProbe::new(SharedTuiLookup::Unique(old_tui));
+        let s = AgentSessionSupervisor::load(
+            &tmp.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap()
+        .with_shared_tui_probe(probe.clone());
+        let registered = s
+            .register_new(shared_codex_registration("/synthetic/repo-c"), None)
             .unwrap();
-        assert_ne!(first.disconnect_token, current.disconnect_token);
-        let route = install_fixture_route(&supervisor, &current);
-        supervisor.remove_terminal_binding_if_current(&pending);
-        assert!(supervisor.snapshot(&current.session_id).is_some());
-        assert!(supervisor.session_for_route(&route).is_some());
+        s.refresh_route_with(&registered.session_id, |pid| async move {
+            Some(core_proof_for(pid, "old-tab"))
+        })
+        .await;
+        let old_route = s
+            .snapshot(&registered.session_id)
+            .unwrap()
+            .terminal_fallback
+            .route_id
+            .unwrap();
+
+        probe.set(SharedTuiLookup::Unique(new_tui));
+        s.revalidate_providers_with(
+            |_| async { RouteCheck::Current },
+            |pid| async move {
+                assert_eq!(pid, new_tui);
+                Some(core_proof_for(pid, "new-tab"))
+            },
+        )
+        .await;
+        let new_route = s
+            .snapshot(&registered.session_id)
+            .unwrap()
+            .terminal_fallback
+            .route_id
+            .unwrap();
+        assert_ne!(old_route, new_route);
+        assert_eq!(
+            s.inner.lock().routes[&new_route].proof.bridge_pid(),
+            new_tui
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_codex_unanswered_tui_probe_refuses_open_without_revoking_held_route() {
+        let tmp = tempdir().unwrap();
+        let tui_pid = std::process::id().saturating_add(30);
+        let probe = FixedSharedTuiProbe::new(SharedTuiLookup::Unique(tui_pid));
+        let s = AgentSessionSupervisor::load(
+            &tmp.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap()
+        .with_shared_tui_probe(probe.clone());
+        let registered = s
+            .register_new(shared_codex_registration("/synthetic/repo-d"), None)
+            .unwrap();
+        s.refresh_route_with(&registered.session_id, |pid| async move {
+            Some(core_proof_for(pid, "tab-d"))
+        })
+        .await;
+        let route = s
+            .snapshot(&registered.session_id)
+            .unwrap()
+            .terminal_fallback
+            .route_id
+            .unwrap();
+
+        probe.set(SharedTuiLookup::Unanswered);
+        let plan = s
+            .terminal_plan_with(
+                &route,
+                &registered.session_id,
+                registered.process_generation,
+                |_| async { panic!("must refuse open when shared probe is unanswered") },
+            )
+            .await;
+        assert!(plan.is_none());
+        assert!(
+            s.session_for_route(&route).is_some(),
+            "transient unanswered probe must not revoke held route"
+        );
     }
 
     #[test]
-    fn old_terminal_binding_verdict_cannot_remove_a_new_selection_generation() {
-        let temp = tempdir().unwrap();
-        let supervisor = supervisor(&temp.path().join("metadata.json"));
-        let registration = shared_codex_registration();
-        let old = registration.terminal_binding.clone().unwrap();
-        let registered = supervisor.register_new(registration, None).unwrap();
-        let pending =
-            SessionFence::capture(&supervisor.inner.lock().sessions[&registered.session_id]);
-        let mut current = old.clone();
-        current.generation += 1;
-        supervisor
-            .inner
-            .lock()
-            .sessions
-            .get_mut(&registered.session_id)
-            .unwrap()
-            .terminal_binding = Some(current.clone());
-        supervisor.remove_terminal_binding_if_current(&pending);
-        assert_eq!(supervisor.active_count(), 1);
-        let current =
-            SessionFence::capture(&supervisor.inner.lock().sessions[&registered.session_id]);
-        supervisor.remove_terminal_binding_if_current(&current);
-        assert_eq!(supervisor.active_count(), 0);
-        assert!(process_exists(std::process::id()));
+    fn legacy_metadata_with_retired_backend_lineage_loads_cleanly() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("agent-metadata.json");
+        let initial = supervisor(&path);
+        let _ = initial
+            .register_new(shared_codex_registration("/synthetic/repo-legacy"), None)
+            .unwrap();
+        drop(initial);
+
+        let mut on_disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        on_disk["mappings"][0]["backend_lineage"] = serde_json::json!({
+            "backend_pid": 100,
+            "backend_identity": "legacy-backend",
+            "adapter_version": "0.173.0",
+            "tui_pid": 200,
+            "tui_identity": "legacy-tui",
+            "status_directory": "/synthetic/.codex/tui-status"
+        });
+        atomic_write_private(&path, &serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+        let reloaded = supervisor(&path);
+        assert_eq!(reloaded.metadata.lock().mappings.len(), 1);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            rewritten["mappings"][0].get("backend_lineage").is_none(),
+            "retired backend_lineage must be stripped when metadata persists"
+        );
     }
 
     fn text_delta(
@@ -8145,9 +6030,7 @@ int main(int argc,char **argv) {
     fn supervisor(path: &Path) -> AgentSessionSupervisor {
         AgentSessionSupervisor::load(path, WorkspaceConfig::with_binary_dirs(Vec::new()))
             .unwrap()
-            .with_terminal_binding_probe(Arc::new(
-                crate::codex_terminal_status::CodexTerminalBindingProbe,
-            ))
+            .with_shared_tui_probe(Arc::new(crate::codex_adapter::CodexSharedTuiProbe))
     }
 
     /// The `Notification` hook has to move the row the phone shows, or the alert and the session

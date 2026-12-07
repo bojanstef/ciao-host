@@ -1124,7 +1124,7 @@ exec "$dir/bin/tmux" -f /dev/null -S "$dir/socket" "$@""#,
         )
         .unwrap();
         let reg = NormalizedRegistration {
-            terminal_binding: None,
+            route_source: crate::agent_protocol::RouteSource::DirectProcess,
             history_boundary: None,
             upstream_identity: "claude-route-1".into(),
             process_nonce: "nonce-route-1".into(),

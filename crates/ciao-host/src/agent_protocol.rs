@@ -2816,118 +2816,38 @@ pub struct NotificationFacts {
     pub reply: Option<String>,
 }
 
-/// Point-in-time binding between a shared Codex backend and one interactive terminal displaying
-/// a thread. Host-only value type owned by `host.agent_contract` so `host.agent_runtime` never
-/// depends upward on `host.codex_identity`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerminalBinding {
-    pub(crate) tui_pid: u32,
-    pub(crate) tui_identity: String,
-    pub(crate) server_pid: u32,
-    pub(crate) server_identity: String,
-    pub(crate) generation: u64,
-    pub(crate) thread_id: String,
-    pub(crate) status_directory: std::path::PathBuf,
+/// How the supervisor resolves a terminal route for an attached session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RouteSource {
+    /// The registered process is the interactive TUI itself (exact process ancestry).
+    #[default]
+    DirectProcess,
+    /// Hooks arrived from stock Codex's local shared `codex app-server`; passive terminal
+    /// routing and previews resolve via the unique live interactive Codex TUI whose canonical
+    /// working directory matches the session workspace (ADR 006 amendment 2026-12-06).
+    SharedCodexWorkspace,
 }
 
-impl TerminalBinding {
-    pub(crate) fn same_incarnations(&self, other: &Self) -> bool {
-        self.tui_pid == other.tui_pid
-            && self.tui_identity == other.tui_identity
-            && self.server_pid == other.server_pid
-            && self.server_identity == other.server_identity
-            && self.thread_id == other.thread_id
-            && self.status_directory == other.status_directory
-    }
+/// Outcome of probing live interactive Codex TUIs for one canonical workspace path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharedTuiLookup {
+    /// Exactly one live interactive Codex TUI is running in this workspace.
+    Unique(u32),
+    /// No live interactive Codex TUI is running in this workspace.
+    None,
+    /// Two or more live interactive Codex TUIs share this workspace; refuse to guess.
+    Ambiguous,
+    /// Process inspection was incomplete or timed out; fail closed without revoking a held route.
+    Unanswered,
 }
 
-/// Prior ancestry-authenticated hook producer, persisted beside the keyed conversation and
-/// TUI nonce. This is lineage, NOT measurement of the current executable or its version.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BackendLineage {
-    pub(crate) backend_pid: u32,
-    pub(crate) backend_identity: String,
-    pub(crate) adapter_version: String,
-    pub(crate) tui_pid: u32,
-    pub(crate) tui_identity: String,
-    /// Original hook directory. Legacy records cannot admit a new TUI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) status_directory: Option<std::path::PathBuf>,
-}
-
-impl BackendLineage {
-    pub(crate) fn from_hook(binding: &TerminalBinding, adapter_version: String) -> Self {
-        Self {
-            backend_pid: binding.server_pid,
-            backend_identity: binding.server_identity.clone(),
-            adapter_version,
-            tui_pid: binding.tui_pid,
-            tui_identity: binding.tui_identity.clone(),
-            status_directory: Some(binding.status_directory.clone()),
-        }
-    }
-
-    pub(crate) fn valid(&self) -> bool {
-        self.backend_pid > 0
-            && self.tui_pid > 0
-            && self.backend_pid != self.tui_pid
-            && [&self.backend_identity, &self.tui_identity]
-                .iter()
-                .all(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
-            && valid_token(&self.adapter_version).is_ok()
-            && self.status_directory.as_ref().is_none_or(|directory| {
-                directory.is_absolute() && directory.as_os_str().len() <= 4096
-            })
-    }
-
-    pub(crate) fn matches_backend(&self, binding: &TerminalBinding) -> bool {
-        self.valid()
-            && self.backend_pid == binding.server_pid
-            && self.backend_identity == binding.server_identity
-    }
-
-    pub(crate) fn admits_native_join(&self, binding: &TerminalBinding) -> bool {
-        self.matches_backend(binding)
-            && self.status_directory.as_ref() == Some(&binding.status_directory)
-    }
-
-    pub(crate) fn matches(&self, binding: &TerminalBinding, version: &str) -> bool {
-        self.valid()
-            && self.backend_pid == binding.server_pid
-            && self.backend_identity == binding.server_identity
-            && self.tui_pid == binding.tui_pid
-            && self.tui_identity == binding.tui_identity
-            && self.adapter_version == version
-            && self
-                .status_directory
-                .as_ref()
-                .is_none_or(|directory| directory == &binding.status_directory)
-    }
-}
-
-/// Memory-only native executable proof carried through `host.agent_runtime` behind a trait so
-/// the canonical supervisor never depends upward on `host.codex_identity`.
-pub(crate) trait DerivedAdmissionProof: Send + Sync + std::fmt::Debug {
-    fn covers(&self, lineage: &BackendLineage, binding: &TerminalBinding) -> bool;
-    fn versions(&self) -> (&str, &str);
-    fn revalidate<'a>(
+/// Read-only probe for finding the unique live interactive Codex TUI in a workspace, injected
+/// into the supervisor so `host.agent_runtime` never depends upward on `host.agent_vendor`.
+pub(crate) trait SharedCodexTuiProbe: Send + Sync + std::fmt::Debug {
+    fn unique_tui_for_workspace<'a>(
         &'a self,
-        paths: &'a crate::storage::CiaoPaths,
-        binding: &'a TerminalBinding,
-    ) -> ContractFuture<'a, bool>;
-    #[cfg(test)]
-    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
-}
-
-/// Read-only terminal status probe injected into the supervisor so `host.agent_runtime` never
-/// depends upward on `host.codex_identity`.
-pub(crate) trait TerminalBindingProbe: Send + Sync + std::fmt::Debug {
-    fn revalidate<'a>(&'a self, binding: &'a TerminalBinding) -> ContractFuture<'a, bool>;
-    fn live_bindings<'a>(
-        &'a self,
-        directory: &'a std::path::Path,
-    ) -> ContractFuture<'a, Vec<TerminalBinding>>;
+        workspace: &'a std::path::Path,
+    ) -> ContractFuture<'a, SharedTuiLookup>;
 }
 
 #[cfg(test)]
