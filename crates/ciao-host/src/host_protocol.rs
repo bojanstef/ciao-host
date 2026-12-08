@@ -177,6 +177,7 @@ pub const MIN_VALID_USAGE_UNIX_SECONDS: u64 = 86_401;
 pub const METHOD_WORKSPACE_SNAPSHOT_V4: &str = "workspace.snapshot.v4";
 pub const METHOD_WORKSPACE_SNAPSHOT_V5: &str = "workspace.snapshot.v5";
 pub const METHOD_WORKSPACE_SNAPSHOT_V6: &str = "workspace.snapshot.v6";
+pub const METHOD_WORKSPACE_SNAPSHOT_V7: &str = "workspace.snapshot.v7";
 pub const METHOD_WORKSPACE_SNAPSHOT_V3: &str = "workspace.snapshot.v3";
 /// Spec 029 §2 bounds: one entry per agent the host detects, and short `[a-z_]` tokens.
 pub const MAX_AGENT_INTEGRATION_ENTRIES: usize = 8;
@@ -1382,6 +1383,7 @@ impl WorkspaceSnapshotRequest {
                 | METHOD_WORKSPACE_SNAPSHOT_V4
                 | METHOD_WORKSPACE_SNAPSHOT_V5
                 | METHOD_WORKSPACE_SNAPSHOT_V6
+                | METHOD_WORKSPACE_SNAPSHOT_V7
         ) {
             return Err(HostProtocolError::UnsupportedMethod);
         }
@@ -1756,7 +1758,8 @@ pub mod rex_protocol {
 
     use super::{
         HostProtocolError, MAX_SESSIONS_PER_PROVIDER, MAX_TABS_PER_SESSION,
-        valid_live_activity_session_id, valid_tab_label, validate_provider_version,
+        valid_live_activity_session_id, valid_tab_agent, valid_tab_label, valid_tab_status,
+        validate_provider_version,
     };
 
     pub const MAX_SESSIONS: usize = MAX_SESSIONS_PER_PROVIDER;
@@ -1801,6 +1804,10 @@ pub mod rex_protocol {
         pub id: String,
         pub label: String,
         pub focused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub agent_session_id: Option<String>,
     }
@@ -1875,6 +1882,8 @@ pub mod rex_protocol {
                         if !valid_block_id(&block.id)
                             || !seen_blocks.insert(block.id.as_str())
                             || !valid_tab_label(&block.label)
+                            || !block.status.as_deref().is_none_or(valid_tab_status)
+                            || !block.agent.as_deref().is_none_or(valid_tab_agent)
                             || !block
                                 .agent_session_id
                                 .as_deref()
@@ -3124,7 +3133,8 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
         | METHOD_WORKSPACE_SNAPSHOT_V3
         | METHOD_WORKSPACE_SNAPSHOT_V4
         | METHOD_WORKSPACE_SNAPSHOT_V5
-        | METHOD_WORKSPACE_SNAPSHOT_V6 => {
+        | METHOD_WORKSPACE_SNAPSHOT_V6
+        | METHOD_WORKSPACE_SNAPSHOT_V7 => {
             let request: WorkspaceSnapshotRequest =
                 serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
             request.validate()?;
@@ -6274,6 +6284,41 @@ mod tests {
             serde_json::to_value(&*snap_resp).unwrap(),
             fixture["snapshot_response"]
         );
+
+        let v7_req_bytes = serde_json::to_vec(&fixture["snapshot_v7_request"]).unwrap();
+        let RpcRequest::WorkspaceSnapshot(v7_req) = decode_rpc_request(&v7_req_bytes).unwrap()
+        else {
+            panic!("expected WorkspaceSnapshot for v7");
+        };
+        assert_eq!(v7_req.method, METHOD_WORKSPACE_SNAPSHOT_V7);
+
+        let v7_resp_bytes = serde_json::to_vec(&fixture["snapshot_v7_response"]).unwrap();
+        let SnapshotRpcResponse::Snapshot(mut v7_resp) =
+            decode_snapshot_response(&v7_resp_bytes).unwrap()
+        else {
+            panic!("expected Snapshot response for v7");
+        };
+        v7_resp.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&*v7_resp).unwrap(),
+            fixture["snapshot_v7_response"]
+        );
+
+        // Reject invalid status or agent tokens on RexBlock.
+        let mut bad_status = v7_resp.clone();
+        if let Some(rex_protocol::RexSnapshot::Available { sessions, .. }) =
+            bad_status.result.providers.rex.as_deref_mut()
+        {
+            sessions[0].windows[1].blocks[1].status = Some("Working!".into());
+        }
+        assert!(bad_status.validate().is_err());
+
+        if let Some(rex_protocol::RexSnapshot::Available { sessions, .. }) =
+            v7_resp.result.providers.rex.as_deref_mut()
+        {
+            sessions[0].windows[1].blocks[1].agent = Some("Bad Agent".into());
+        }
+        assert!(v7_resp.validate().is_err());
 
         for state_key in ["not_running", "unsupported", "unavailable"] {
             let state: rex_protocol::RexSnapshot =

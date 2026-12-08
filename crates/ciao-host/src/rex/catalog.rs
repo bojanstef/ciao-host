@@ -1,13 +1,14 @@
-//! Rex workspace catalog (`workspace.snapshot.v6`, Spec 036 §4).
+//! Rex workspace catalog (`workspace.snapshot.v6` / `v7`, Spec 036 §4).
 //!
 //! Uses one short-lived `cli` control connection, filters to local terminal blocks only,
 //! enforces Spec 021/036 bounds, preserves Rex's window and block order, annotates live agent
-//! routes, and closes with WebSocket status 1000.
+//! routes, optionally probes live block `process` + `program_status` (v7), and closes with
+//! WebSocket status 1000.
 
 use std::{collections::BTreeSet, time::Duration};
 
 use serde_json::{Value, json};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::{
     host_protocol::{
@@ -23,20 +24,36 @@ use crate::{
 use super::{
     RexConfig, RexError, TERMINAL_CREATOR,
     control::{ClientRole, RexControl, RexMethod},
-    note_drift,
+    detect_block, note_drift,
 };
 
 const SNAPSHOT_BUDGET: Duration = Duration::from_secs(4);
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const DETECTION_BUDGET: Duration = Duration::from_millis(1500);
+const BLOCK_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_DETECTION_BLOCKS: usize = 64;
 
-pub(crate) async fn snapshot(config: &RexConfig, agents: Option<&AgentTabIndex>) -> RexSnapshot {
-    match timeout(SNAPSHOT_BUDGET, snapshot_inner(config, agents)).await {
+pub(crate) async fn snapshot(
+    config: &RexConfig,
+    agents: Option<&AgentTabIndex>,
+    include_detection: bool,
+) -> RexSnapshot {
+    match timeout(
+        SNAPSHOT_BUDGET,
+        snapshot_inner(config, agents, include_detection),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => RexSnapshot::Unavailable,
     }
 }
 
-async fn snapshot_inner(config: &RexConfig, agents: Option<&AgentTabIndex>) -> RexSnapshot {
+async fn snapshot_inner(
+    config: &RexConfig,
+    agents: Option<&AgentTabIndex>,
+    include_detection: bool,
+) -> RexSnapshot {
     let mut control = match RexControl::connect(config, ClientRole::Cli).await {
         Ok(control) => control,
         Err(RexError::NotRunning) => return RexSnapshot::NotRunning,
@@ -44,7 +61,7 @@ async fn snapshot_inner(config: &RexConfig, agents: Option<&AgentTabIndex>) -> R
         Err(_) => return RexSnapshot::Unavailable,
     };
 
-    let result = read_catalog(&mut control, agents).await;
+    let result = read_catalog(&mut control, agents, include_detection).await;
     control.close().await;
     match result {
         Ok(snap) => snap,
@@ -57,6 +74,7 @@ async fn snapshot_inner(config: &RexConfig, agents: Option<&AgentTabIndex>) -> R
 async fn read_catalog(
     control: &mut RexControl,
     agents: Option<&AgentTabIndex>,
+    include_detection: bool,
 ) -> Result<RexSnapshot, RexError> {
     let status = control
         .call(RexMethod::ServerStatus, None, RPC_TIMEOUT)
@@ -132,8 +150,12 @@ async fn read_catalog(
         }
     }
 
-    let (sessions, parse_omitted) = build_catalog(&host_id, &version, &views, agents);
+    let (mut sessions, parse_omitted) = build_catalog(&host_id, &version, &views, agents);
     omitted = omitted.saturating_add(parse_omitted);
+
+    if include_detection {
+        populate_block_detection(control, &version, &mut sessions).await;
+    }
 
     Ok(RexSnapshot::Available {
         version,
@@ -141,6 +163,86 @@ async fn read_catalog(
         sessions,
         omitted,
     })
+}
+
+/// Probes `process` and `program_status` on the open `attach_all` connection for admitted local
+/// terminal blocks (`workspace.snapshot.v7`, Spec 036 §4). Bounded by `MAX_DETECTION_BLOCKS` and
+/// `DETECTION_BUDGET`; per-block RPC failures never fail the catalog.
+async fn populate_block_detection(
+    control: &mut RexControl,
+    version: &str,
+    sessions: &mut [RexSession],
+) {
+    let deadline = Instant::now() + DETECTION_BUDGET;
+    let mut probed = 0_usize;
+
+    for session in sessions {
+        for window in &mut session.windows {
+            for block in &mut window.blocks {
+                if probed >= MAX_DETECTION_BLOCKS {
+                    return;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                if rem.is_zero() {
+                    return;
+                }
+                probed += 1;
+                let call_timeout = rem.min(BLOCK_PROBE_TIMEOUT);
+                let payload = json!({
+                    "session_id": session.id,
+                    "block_id": block.id,
+                    "args": {},
+                });
+
+                let proc_val = match control
+                    .call(
+                        RexMethod::TerminalProcess,
+                        Some(payload.clone()),
+                        call_timeout,
+                    )
+                    .await
+                {
+                    Ok(val) => Some(val),
+                    Err(RexError::Rpc { .. } | RexError::Timeout) => None,
+                    Err(_) => return,
+                };
+
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    let detection = detect_block(proc_val.as_ref(), None, Some(version));
+                    block.status = detection.status;
+                    block.agent = detection.agent;
+                    return;
+                };
+                let status_val = if rem.is_zero() {
+                    None
+                } else {
+                    match control
+                        .call(
+                            RexMethod::TerminalProgramStatus,
+                            Some(payload),
+                            rem.min(BLOCK_PROBE_TIMEOUT),
+                        )
+                        .await
+                    {
+                        Ok(val) => Some(val),
+                        Err(RexError::Rpc { .. } | RexError::Timeout) => None,
+                        Err(_) => {
+                            let detection = detect_block(proc_val.as_ref(), None, Some(version));
+                            block.status = detection.status;
+                            block.agent = detection.agent;
+                            return;
+                        }
+                    }
+                };
+
+                let detection = detect_block(proc_val.as_ref(), status_val.as_ref(), Some(version));
+                block.status = detection.status;
+                block.agent = detection.agent;
+            }
+        }
+    }
 }
 
 /// Pure catalog projection from Rex `session.view` payloads, keeping Rex's order, enforcing
@@ -266,6 +368,8 @@ pub(crate) fn build_catalog(
                         id: block_id.to_owned(),
                         label,
                         focused,
+                        status: None,
+                        agent: None,
                         agent_session_id,
                     });
                 }

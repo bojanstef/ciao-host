@@ -338,7 +338,7 @@ pub(crate) async fn block_pane_facts(
     block_id: &str,
 ) -> PaneFacts {
     let mut facts = PaneFacts::default();
-    if let Ok(proc_val) = control
+    let proc_val = control
         .call(
             RexMethod::TerminalProcess,
             Some(json!({
@@ -349,8 +349,24 @@ pub(crate) async fn block_pane_facts(
             SHORT_CALL_TIMEOUT,
         )
         .await
+        .ok();
+    if let Some(ref val) = proc_val {
+        facts = extract_process_facts(val);
+    }
+    if facts.agent.is_none()
+        && let Ok(status_val) = control
+            .call(
+                RexMethod::TerminalProgramStatus,
+                Some(json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "args": {}
+                })),
+                SHORT_CALL_TIMEOUT,
+            )
+            .await
     {
-        facts = extract_process_facts(&proc_val);
+        facts.agent = detect_block(proc_val.as_ref(), Some(&status_val), None).agent;
     }
     if facts.cwd.is_none()
         && let Ok(pwd_val) = control
@@ -371,6 +387,246 @@ pub(crate) async fn block_pane_facts(
     facts
 }
 
+/// Live program status and detected agent for one Rex terminal block (Spec 036 §4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BlockDetection {
+    pub(crate) status: Option<String>,
+    pub(crate) agent: Option<String>,
+}
+
+/// Combines `com.superlogical.terminal.process` and `com.superlogical.terminal.program_status`
+/// into verified `(status, agent)` detection for one Rex block (Spec 036 §4, Appendix B).
+///
+/// Rex retains `done`/`error` `program_status` records after their reporting process exits back to
+/// a shell. Every owned record is therefore admitted only when `last_exit` is null and `(pid, name)`
+/// matches a live process in `foreground`, `ancestors`, or `child`.
+pub(crate) fn detect_block(
+    process_val: Option<&Value>,
+    program_status_val: Option<&Value>,
+    version: Option<&str>,
+) -> BlockDetection {
+    if process_val.is_some_and(process_has_exited) {
+        return BlockDetection::default();
+    }
+
+    let live_procs = process_val.map(extract_live_processes).unwrap_or_default();
+    let process_agent = process_val.and_then(detect_agent_from_process);
+
+    let mut chosen_score: Option<(u8, bool, usize)> = None;
+    let mut chosen_status: Option<&str> = None;
+    let mut chosen_app: Option<String> = None;
+    let mut fallback_live_app: Option<String> = None;
+
+    if let Some(status_val) = program_status_val {
+        audit_unknown_fields(status_val, &["records"], "program_status", version);
+        if let Some(records) = status_val.get("records").and_then(Value::as_array) {
+            for (idx, record) in records.iter().enumerate() {
+                audit_unknown_fields(
+                    record,
+                    &[
+                        "id",
+                        "state",
+                        "kind",
+                        "progress",
+                        "app",
+                        "effective_app",
+                        "title",
+                        "msg",
+                        "updated_at",
+                        "owner",
+                    ],
+                    "program_status_record",
+                    version,
+                );
+                if let Some(kind) = record.get("kind").and_then(Value::as_str)
+                    && !matches!(kind, "permission" | "question" | "auth")
+                {
+                    note_drift("program_status", "unknown_enum", kind, version);
+                }
+                let state = match record.get("state").and_then(Value::as_str) {
+                    Some(s @ ("idle" | "working" | "blocked" | "error" | "done")) => Some(s),
+                    Some(other) => {
+                        note_drift("program_status", "unknown_enum", other, version);
+                        None
+                    }
+                    None => None,
+                };
+
+                let is_live = match record.get("owner") {
+                    Some(owner) if owner.is_object() => {
+                        audit_unknown_fields(
+                            owner,
+                            &["pid", "name"],
+                            "program_status_owner",
+                            version,
+                        );
+                        let pid = owner.get("pid").and_then(Value::as_u64);
+                        let name = owner.get("name").and_then(Value::as_str);
+                        match (pid, name) {
+                            (Some(pid), Some(name)) if pid > 0 && !name.is_empty() => {
+                                live_procs.iter().any(|(live_pid, live_name)| {
+                                    *live_pid == pid && *live_name == name
+                                })
+                            }
+                            _ => false,
+                        }
+                    }
+                    Some(Value::Null) | None => {
+                        matches!(state, Some("working" | "blocked")) || process_agent.is_some()
+                    }
+                    Some(_) => false,
+                };
+                if !is_live {
+                    continue;
+                }
+
+                let app = record
+                    .get("effective_app")
+                    .and_then(Value::as_str)
+                    .or_else(|| record.get("app").and_then(Value::as_str))
+                    .and_then(normalize_reported_app);
+                if fallback_live_app.is_none()
+                    && let Some(ref found) = app
+                {
+                    fallback_live_app = Some(found.clone());
+                }
+
+                let priority = state.map(status_priority).unwrap_or(0);
+                if priority == 0 && app.is_none() {
+                    continue;
+                }
+                let score = (priority, app.is_some(), idx);
+                if chosen_score.is_none_or(|best| score > best) {
+                    chosen_score = Some(score);
+                    chosen_status = state;
+                    chosen_app = app;
+                }
+            }
+        }
+    }
+
+    BlockDetection {
+        status: chosen_status.map(str::to_owned),
+        agent: chosen_app.or(fallback_live_app).or(process_agent),
+    }
+}
+
+fn audit_unknown_fields(value: &Value, known: &[&str], surface: &str, version: Option<&str>) {
+    if let Some(object) = value.as_object() {
+        for key in object.keys().filter(|key| !known.contains(&key.as_str())) {
+            note_drift(surface, "unknown_field", key, version);
+        }
+    }
+}
+
+fn process_has_exited(val: &Value) -> bool {
+    val.get("last_exit").is_some_and(|v| !v.is_null())
+}
+
+fn extract_live_processes(val: &Value) -> Vec<(u64, &str)> {
+    fn push_proc<'a>(out: &mut Vec<(u64, &'a str)>, proc_obj: &'a Value) {
+        if let Some(pid) = proc_obj
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|p| *p > 0)
+            && let Some(name) = proc_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            out.push((pid, name));
+        }
+    }
+    if process_has_exited(val) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(fg) = val.get("foreground") {
+        push_proc(&mut out, fg);
+    }
+    if let Some(ancestors) = val.get("ancestors").and_then(Value::as_array) {
+        for ancestor in ancestors {
+            push_proc(&mut out, ancestor);
+        }
+    }
+    if let Some(child) = val.get("child") {
+        push_proc(&mut out, child);
+    }
+    out
+}
+
+fn status_priority(state: &str) -> u8 {
+    match state {
+        "blocked" => 5,
+        "error" => 4,
+        "working" => 3,
+        "done" => 2,
+        "idle" => 1,
+        _ => 0,
+    }
+}
+
+fn normalize_reported_app(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let canonical = match normalized.as_str() {
+        "claude-code" => "claude",
+        "antigravity" | "antigravity-cli" => "agy",
+        "open-code" => "opencode",
+        other => other,
+    };
+    crate::host_protocol::valid_tab_agent(canonical).then(|| canonical.to_owned())
+}
+
+fn known_agent_from_token(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim().trim_start_matches('-');
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "claude" | "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "agy" | "antigravity" | "antigravity-cli" => Some("agy"),
+        "pi" => Some("pi"),
+        "opencode" | "open-code" => Some("opencode"),
+        _ => None,
+    }
+}
+
+fn detect_agent_from_process_object(proc_obj: &Value) -> Option<String> {
+    for key in ["script", "invoked_path", "argv0", "name"] {
+        if let Some(agent) = proc_obj
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(known_agent_from_token)
+        {
+            return Some(agent.to_owned());
+        }
+    }
+    None
+}
+
+fn detect_agent_from_process(val: &Value) -> Option<String> {
+    if process_has_exited(val) {
+        return None;
+    }
+    if let Some(agent) = val
+        .get("foreground")
+        .and_then(detect_agent_from_process_object)
+    {
+        return Some(agent);
+    }
+    if let Some(ancestors) = val.get("ancestors").and_then(Value::as_array) {
+        for ancestor in ancestors {
+            if let Some(agent) = detect_agent_from_process_object(ancestor) {
+                return Some(agent);
+            }
+        }
+    }
+    val.get("child").and_then(detect_agent_from_process_object)
+}
+
 fn extract_process_facts(val: &Value) -> PaneFacts {
     let cwd = val
         .get("foreground")
@@ -383,44 +639,8 @@ fn extract_process_facts(val: &Value) -> PaneFacts {
                 .and_then(Value::as_str)
                 .and_then(valid_absolute_path)
         });
-    let agent = detect_claude_agent(val).then(|| "claude".to_owned());
+    let agent = detect_agent_from_process(val);
     PaneFacts { cwd, agent }
-}
-
-fn detect_claude_agent(val: &Value) -> bool {
-    let check_proc = |proc_obj: &Value| -> bool {
-        let is_claude_token = |raw: &str| -> bool {
-            let trimmed = raw.trim().trim_start_matches('-');
-            let base = Path::new(trimmed)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(trimmed);
-            base == "claude"
-        };
-        proc_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(is_claude_token)
-            || proc_obj
-                .get("script")
-                .and_then(Value::as_str)
-                .is_some_and(is_claude_token)
-            || proc_obj
-                .get("argv0")
-                .and_then(Value::as_str)
-                .is_some_and(is_claude_token)
-    };
-    if val.get("foreground").is_some_and(check_proc) {
-        return true;
-    }
-    if val
-        .get("ancestors")
-        .and_then(Value::as_array)
-        .is_some_and(|list| list.iter().any(check_proc))
-    {
-        return true;
-    }
-    val.get("child").is_some_and(check_proc)
 }
 
 pub(crate) fn valid_absolute_path(raw: &str) -> Option<String> {
@@ -648,6 +868,164 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    fn detect_block_verifies_owner_prioritizes_states_and_suppresses_ghosts() {
+        // 1. Live agent with program_status normalizes app aliases (claude-code, antigravity, etc.).
+        let live_agy_proc = json!({
+            "child": {"pid": 100, "user_id": 501, "name": "login"},
+            "ancestors": [{"pid": 101, "user_id": 501, "name": "zsh"}],
+            "foreground": {"pid": 200, "user_id": 501, "name": "agy"},
+            "last_exit": null
+        });
+        let live_agy_status = json!({
+            "records": [
+                {
+                    "state": "working",
+                    "app": "antigravity",
+                    "effective_app": "antigravity",
+                    "updated_at": "2026-12-08T16:00:00Z",
+                    "owner": {"pid": 200, "name": "agy"}
+                }
+            ]
+        });
+        assert_eq!(
+            detect_block(Some(&live_agy_proc), Some(&live_agy_status), Some("1.0.1")),
+            BlockDetection {
+                status: Some("working".into()),
+                agent: Some("agy".into()),
+            }
+        );
+
+        // 2. While agent runs a foreground child command (git/bash), owner in `ancestors` stays live.
+        let running_tool_proc = json!({
+            "child": {"pid": 100, "user_id": 501, "name": "login"},
+            "ancestors": [
+                {"pid": 200, "user_id": 501, "name": "agy"},
+                {"pid": 101, "user_id": 501, "name": "zsh"}
+            ],
+            "foreground": {"pid": 300, "user_id": 501, "name": "git"},
+            "last_exit": null
+        });
+        let multi_record_status = json!({
+            "records": [
+                {
+                    "state": "working",
+                    "app": "antigravity",
+                    "effective_app": "antigravity",
+                    "updated_at": "2026-12-08T16:00:00Z",
+                    "owner": {"pid": 200, "name": "agy"}
+                },
+                {
+                    "id": "tool/git",
+                    "state": "blocked",
+                    "kind": "permission",
+                    "effective_app": "antigravity",
+                    "updated_at": "2026-12-08T16:00:01Z",
+                    "owner": {"pid": 200, "name": "agy"}
+                }
+            ]
+        });
+        assert_eq!(
+            detect_block(
+                Some(&running_tool_proc),
+                Some(&multi_record_status),
+                Some("1.0.1")
+            ),
+            BlockDetection {
+                status: Some("blocked".into()),
+                agent: Some("agy".into()),
+            }
+        );
+
+        // 3. Exited agent leaves a retained `done` record in Rex -> owner no longer live -> suppressed!
+        let shell_after_exit = json!({
+            "child": {"pid": 100, "user_id": 501, "name": "login"},
+            "ancestors": [],
+            "foreground": {"pid": 101, "user_id": 501, "name": "zsh"},
+            "last_exit": null
+        });
+        let stale_done = json!({
+            "records": [
+                {
+                    "state": "done",
+                    "app": "claude-code",
+                    "effective_app": "claude-code",
+                    "updated_at": "2026-12-08T16:00:05Z",
+                    "owner": {"pid": 810, "name": "2.1.337"}
+                }
+            ]
+        });
+        assert_eq!(
+            detect_block(Some(&shell_after_exit), Some(&stale_done), Some("1.0.1")),
+            BlockDetection::default()
+        );
+
+        // 4. PID reuse with different process name is also rejected.
+        let pid_reused = json!({
+            "child": {"pid": 100, "user_id": 501, "name": "zsh"},
+            "ancestors": [],
+            "foreground": {"pid": 810, "user_id": 501, "name": "vim"},
+            "last_exit": null
+        });
+        assert_eq!(
+            detect_block(Some(&pid_reused), Some(&stale_done), Some("1.0.1")),
+            BlockDetection::default()
+        );
+
+        // 5. Fallback to process inspection when program_status is empty (e.g. version-named Claude
+        //    installed via symlink, or Codex/Pi before OSC 7501). Status stays None (never invented).
+        let claude_no_osc = json!({
+            "child": {"pid": 100, "user_id": 1000, "name": "zsh"},
+            "ancestors": [],
+            "foreground": {
+                "pid": 810,
+                "user_id": 1000,
+                "name": "2.1.337",
+                "invoked_path": "/home/user/.local/bin/claude"
+            },
+            "last_exit": null
+        });
+        assert_eq!(
+            detect_block(
+                Some(&claude_no_osc),
+                Some(&json!({"records": []})),
+                Some("1.0.1")
+            ),
+            BlockDetection {
+                status: None,
+                agent: Some("claude".into()),
+            }
+        );
+
+        let pi_script = json!({
+            "child": {"pid": 100, "user_id": 1000, "name": "zsh"},
+            "foreground": {
+                "pid": 900,
+                "user_id": 1000,
+                "name": "node",
+                "script": "/opt/homebrew/bin/pi"
+            },
+            "last_exit": null
+        });
+        assert_eq!(
+            detect_block(Some(&pi_script), None, Some("1.0.1")),
+            BlockDetection {
+                status: None,
+                agent: Some("pi".into()),
+            }
+        );
+
+        // 6. Exited terminal (`last_exit` non-null) never reports an agent or status.
+        let exited_term = json!({
+            "foreground": {"pid": 200, "user_id": 501, "name": "agy"},
+            "last_exit": {"exit_code": 0}
+        });
+        assert_eq!(
+            detect_block(Some(&exited_term), Some(&live_agy_status), Some("1.0.1")),
+            BlockDetection::default()
+        );
+    }
+
+    #[test]
     fn parse_pwd_handles_file_urls_and_plain_paths() {
         assert_eq!(
             parse_pwd_path("file://example.local/home/user/my%20repo"),
@@ -807,7 +1185,7 @@ mod tests {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
             loop {
                 if let RexSnapshot::Available { version, host, .. } =
-                    catalog::snapshot(config, None).await
+                    catalog::snapshot(config, None, false).await
                 {
                     return (version, host);
                 }
@@ -845,7 +1223,7 @@ mod tests {
         let config = RexConfig::at(sock.clone());
 
         assert_eq!(
-            catalog::snapshot(&config, None).await,
+            catalog::snapshot(&config, None, false).await,
             RexSnapshot::NotRunning
         );
 
@@ -891,7 +1269,8 @@ mod tests {
         let block2 = t1["block"].as_str().unwrap().to_owned();
         assert_ne!(block1, block2);
 
-        let RexSnapshot::Available { sessions, .. } = catalog::snapshot(&config, None).await else {
+        let RexSnapshot::Available { sessions, .. } = catalog::snapshot(&config, None, false).await
+        else {
             panic!("expected available catalog");
         };
         assert_eq!(sessions.len(), 1);
@@ -996,6 +1375,90 @@ mod tests {
         assert!(!prev.2.is_empty());
         let facts = pane_facts(&config, &session_id, &block1, &host).await;
         assert!(facts.cwd.is_some());
+
+        // 4b. Live OSC 7501 program_status detection in v7 catalog, absent in v6, and ghost
+        //     suppression once the reporting subprocess exits back to the shell.
+        viewer
+            .input()
+            .send(
+                b"sh -c 'printf \"\\033]7501;state=working:app=claude-code\\007\"; sleep 2'\n"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let detect_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_live_working = false;
+        while tokio::time::Instant::now() < detect_deadline {
+            if let RexSnapshot::Available {
+                sessions: v7_sessions,
+                ..
+            } = catalog::snapshot(&config, None, true).await
+                && let Some(blk) = v7_sessions
+                    .iter()
+                    .flat_map(|s| s.windows.iter())
+                    .flat_map(|w| w.blocks.iter())
+                    .find(|b| b.id == block1)
+                && blk.status.as_deref() == Some("working")
+                && blk.agent.as_deref() == Some("claude")
+            {
+                saw_live_working = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_live_working,
+            "v7 catalog must expose live OSC 7501 status and normalized agent"
+        );
+        // v6 (`include_detection = false`) must omit status and agent.
+        if let RexSnapshot::Available {
+            sessions: v6_sessions,
+            ..
+        } = catalog::snapshot(&config, None, false).await
+        {
+            let blk = v6_sessions
+                .iter()
+                .flat_map(|s| s.windows.iter())
+                .flat_map(|w| w.blocks.iter())
+                .find(|b| b.id == block1)
+                .unwrap();
+            assert_eq!(blk.status, None);
+            assert_eq!(blk.agent, None);
+        }
+
+        // Wait for the working child to exit, then emit `done` from a child that exits immediately
+        // and confirm Rex's retained `done` record does NOT produce a ghost agent. Use printf with
+        // a split format so `read_until` matches command output rather than echoed input.
+        viewer
+            .input()
+            .send(
+                b"sh -c 'printf \"\\033]7501;state=done:app=claude-code\\007\"'; printf 'GHOST_%s_DONE\\n' CHECK\n"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let _ = read_until(&mut viewer, "GHOST_CHECK_DONE").await;
+        let RexSnapshot::Available {
+            sessions: after_exit_sessions,
+            ..
+        } = catalog::snapshot(&config, None, true).await
+        else {
+            panic!("expected available v7 catalog after exit");
+        };
+        let blk_after = after_exit_sessions
+            .iter()
+            .flat_map(|s| s.windows.iter())
+            .flat_map(|w| w.blocks.iter())
+            .find(|b| b.id == block1)
+            .unwrap();
+        assert_eq!(
+            blk_after.status, None,
+            "retained done record after child exit must not leak as a ghost status"
+        );
+        assert_eq!(
+            blk_after.agent, None,
+            "retained done record after child exit must not leak as a ghost agent"
+        );
 
         // 5. Agent route proof on the shell running inside block1.
         let proc_val = desktop
@@ -1113,7 +1576,7 @@ mod tests {
         // 7. Restart Rex server on the same state-dir -> saved route survives restore!
         server.stop();
         assert_eq!(
-            catalog::snapshot(&config, None).await,
+            catalog::snapshot(&config, None, false).await,
             RexSnapshot::NotRunning
         );
 
@@ -1123,7 +1586,7 @@ mod tests {
 
         let RexSnapshot::Available {
             sessions: restored, ..
-        } = catalog::snapshot(&config, None).await
+        } = catalog::snapshot(&config, None, false).await
         else {
             panic!("expected catalog after restart");
         };
@@ -1165,7 +1628,7 @@ mod tests {
         let RexSnapshot::Available {
             sessions: after_last_close,
             ..
-        } = catalog::snapshot(&config, None).await
+        } = catalog::snapshot(&config, None, false).await
         else {
             panic!("expected available catalog");
         };

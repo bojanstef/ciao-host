@@ -2313,8 +2313,10 @@ async fn ready_phase_rpc(
                 }
                 Ok(guard) => {
                     let capture_began = Instant::now();
-                    let include_rex =
-                        request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V6;
+                    let include_rex_detection =
+                        request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V7;
+                    let include_rex = include_rex_detection
+                        || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V6;
                     let include_folders = include_rex
                         || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V5;
                     let v4 = include_folders
@@ -2352,6 +2354,7 @@ async fn ready_phase_rpc(
                                     crate::rex::catalog::snapshot(
                                         &state.workspace.rex,
                                         agents.as_ref(),
+                                        include_rex_detection && request.params.tabs,
                                     )
                                     .await,
                                 )

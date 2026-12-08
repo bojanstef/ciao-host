@@ -77,6 +77,88 @@
       "omitted_sessions": 0
     }
   },
+  "snapshot_v7_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "method": "workspace.snapshot.v7",
+    "params": {
+      "tabs": true
+    }
+  },
+  "snapshot_v7_response": {
+    "v": 1,
+    "type": "response",
+    "request_id": "AAECAwQFBgcICQoLDA0ODw",
+    "result": {
+      "v": 1,
+      "providers": {
+        "tmux": {
+          "state": "available",
+          "version": "3.5a",
+          "sessions": []
+        },
+        "herdr": {
+          "state": "not_installed"
+        },
+        "herdr_core": {
+          "state": "not_installed"
+        },
+        "orca": {
+          "state": "unavailable"
+        },
+        "rex": {
+          "state": "available",
+          "version": "1.0.1",
+          "host": "00000000-0000-7000-8000-000000000000",
+          "sessions": [
+            {
+              "id": "session:00000000-0000-7000-8000-000000000001",
+              "label": "workspace",
+              "windows": [
+                {
+                  "id": "window:00000000-0000-7000-8000-000000000002",
+                  "label": "shell",
+                  "active": true,
+                  "blocks": [
+                    {
+                      "id": "block:00000000-0000-7000-8000-000000000003",
+                      "label": "shell",
+                      "focused": true
+                    }
+                  ]
+                },
+                {
+                  "id": "window:00000000-0000-7000-8000-000000000004",
+                  "label": "split",
+                  "active": false,
+                  "blocks": [
+                    {
+                      "id": "block:00000000-0000-7000-8000-000000000005",
+                      "label": "editor",
+                      "focused": true,
+                      "status": "working",
+                      "agent": "claude",
+                      "agent_session_id": "agent_example_1"
+                    },
+                    {
+                      "id": "block:00000000-0000-7000-8000-000000000006",
+                      "label": "agent",
+                      "focused": false,
+                      "status": "blocked",
+                      "agent": "agy"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "omitted": 0
+        }
+      },
+      "omitted_sessions": 0
+    }
+  },
   "rex_states": {
     "not_running": {
       "state": "not_running"
