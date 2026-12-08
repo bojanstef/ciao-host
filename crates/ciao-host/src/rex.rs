@@ -1460,6 +1460,32 @@ mod tests {
             "retained done record after child exit must not leak as a ghost agent"
         );
 
+        // 4c. Rex Server answers VT queries directly to the PTY while streaming raw PTY bytes on
+        //     `/api/data`. Run a tiny raw-mode reader so Rex Server's own immediate replies are
+        //     consumed cleanly (proving Rex answered locally) while asserting Ciao's Rex stream
+        //     strips those queries before forwarding to remote viewers (preventing duplicate
+        //     replies such as `agy` `/exit` CPR `\x1b[6n` -> `;3R`).
+        viewer
+            .input()
+            .send(
+                b"python3 -c 'import os,select,sys,termios,time,tty;fd=sys.stdin.fileno();old=termios.tcgetattr(fd);tty.setraw(fd);os.write(1,b\"VTQ_\"+b\"START\\x1b[6n\\x1b[?2026$p\\x1b]7501;?\\x07\\x1b[?uVTQ_\"+b\"END\");b=b\"\";e=time.monotonic()+0.3\nwhile time.monotonic()<e:\n r,_,_=select.select([fd],[],[],0.05)\n if r:b+=os.read(fd,4096)\ntermios.tcsetattr(fd,termios.TCSADRAIN,old);print(\"\\r\\nVTQ_GOT_\"+\"CPR=\"+str(b\"R\" in b))'\n"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let vtq_out = read_until(&mut viewer, "VTQ_GOT_CPR=True").await;
+        let vtq_start = vtq_out
+            .rfind("VTQ_START")
+            .expect("expected VTQ_START marker");
+        let vtq_end = vtq_out[vtq_start..]
+            .find("VTQ_END")
+            .expect("expected VTQ_END marker");
+        let vtq_between = &vtq_out[vtq_start + "VTQ_START".len()..vtq_start + vtq_end];
+        assert!(
+            vtq_between.is_empty(),
+            "Rex stream must strip all server-answered VT queries between markers, got: {vtq_between:?}"
+        );
+
         // 5. Agent route proof on the shell running inside block1.
         let proc_val = desktop
             .call(

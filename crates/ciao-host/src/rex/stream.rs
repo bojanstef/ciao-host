@@ -172,6 +172,7 @@ impl RexSession {
         };
 
         let mut filter = RexStreamFilter::new(nonce, None);
+        let mut sanitizer = VtQuerySanitizer::new();
         let mut post_marker_bytes = Vec::new();
         let mut saw_child_exited: Option<i64> = None;
         let mut block_closed_during_open = false;
@@ -181,6 +182,7 @@ impl RexSession {
             &mut data_ws,
             &mut control,
             &mut filter,
+            &mut sanitizer,
             &mut post_marker_bytes,
             &mut saw_child_exited,
         )
@@ -235,6 +237,7 @@ impl RexSession {
                 &mut data_ws,
                 &mut control,
                 &mut filter,
+                &mut sanitizer,
                 size,
                 &mut post_marker_bytes,
                 &mut saw_child_exited,
@@ -273,8 +276,12 @@ impl RexSession {
             }
         };
 
+        let mut first_screen_sanitizer = VtQuerySanitizer::new();
+        let mut sanitized_first_screen = first_screen_sanitizer.push(&first_screen);
+        sanitized_first_screen.extend_from_slice(&first_screen_sanitizer.finish());
+
         let mut initial_output = VecDeque::new();
-        push_chunked(&mut initial_output, &first_screen);
+        push_chunked(&mut initial_output, &sanitized_first_screen);
         push_chunked(&mut initial_output, &post_marker_bytes);
 
         let (input, input_rx) = InputQueue::new();
@@ -290,6 +297,7 @@ impl RexSession {
             control,
             data_ws,
             filter,
+            sanitizer,
             session_id: resolved_session,
             block_id: block,
             initial_output,
@@ -368,6 +376,7 @@ struct LiveLoopArgs {
     control: RexControl,
     data_ws: WebSocketStream<UnixStream>,
     filter: RexStreamFilter,
+    sanitizer: VtQuerySanitizer,
     session_id: String,
     block_id: String,
     initial_output: VecDeque<Vec<u8>>,
@@ -595,9 +604,10 @@ async fn run_live_loop(mut args: LiveLoopArgs) {
                         for seg in segments {
                             match seg {
                                 StreamSegment::Output(out) => {
-                                    if !out.is_empty() {
+                                    let clean = args.sanitizer.push(&out);
+                                    if !clean.is_empty() {
                                         produced_output = true;
-                                        push_chunked(&mut pending_output, &out);
+                                        push_chunked(&mut pending_output, &clean);
                                     }
                                 }
                                 StreamSegment::Apc(apc) => match apc {
@@ -627,7 +637,9 @@ async fn run_live_loop(mut args: LiveLoopArgs) {
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.map(|f| u16::from(f.code)).unwrap_or(1006);
                         if code == 4000 {
-                            let trailing = args.filter.finish_ground();
+                            let trailing_raw = args.filter.finish_ground();
+                            let mut trailing = args.sanitizer.push(&trailing_raw);
+                            trailing.extend_from_slice(&args.sanitizer.finish());
                             if !trailing.is_empty() {
                                 drop(data_ready_permit.take());
                                 for chunk in trailing.chunks(MAX_DATA_PAYLOAD) {
@@ -927,6 +939,7 @@ async fn skip_snapshot(
     data_ws: &mut WebSocketStream<UnixStream>,
     control: &mut RexControl,
     filter: &mut RexStreamFilter,
+    sanitizer: &mut VtQuerySanitizer,
     post_marker_bytes: &mut Vec<u8>,
     saw_child_exited: &mut Option<i64>,
 ) -> Result<InitialResize, RexError> {
@@ -956,7 +969,8 @@ async fn skip_snapshot(
                                 }
                                 StreamSegment::Output(out) => {
                                     if found_resize.is_some() {
-                                        append_bounded(post_marker_bytes, &out)?;
+                                        let clean = sanitizer.push(&out);
+                                        append_bounded(post_marker_bytes, &clean)?;
                                     }
                                 }
                                 StreamSegment::Apc(RexApc::Theme | RexApc::Unknown) => {}
@@ -996,6 +1010,7 @@ async fn wait_for_resize_marker(
     data_ws: &mut WebSocketStream<UnixStream>,
     control: &mut RexControl,
     filter: &mut RexStreamFilter,
+    sanitizer: &mut VtQuerySanitizer,
     target: Dimensions,
     post_marker_bytes: &mut Vec<u8>,
     saw_child_exited: &mut Option<i64>,
@@ -1021,13 +1036,15 @@ async fn wait_for_resize_marker(
                                 {
                                     // Drop bytes from before our resize; Step 6's `format(vt)` covers them.
                                     post_marker_bytes.clear();
+                                    sanitizer.reset();
                                     matched = true;
                                 }
                                 StreamSegment::Apc(RexApc::ChildExited { exit_code }) => {
                                     *saw_child_exited = Some(exit_code);
                                 }
                                 StreamSegment::Output(out) => {
-                                    append_bounded(post_marker_bytes, &out)?;
+                                    let clean = sanitizer.push(&out);
+                                    append_bounded(post_marker_bytes, &clean)?;
                                 }
                                 StreamSegment::Apc(_) => {}
                             }
@@ -1563,6 +1580,864 @@ impl Utf8Carry {
     }
 }
 
+/// Maximum CSI bytes buffered while checking whether a sequence is a terminal query.
+const MAX_CSI_BYTES: usize = 256;
+/// Maximum OSC bytes buffered for color-query inspection (`OSC 4/5/10..19/21`).
+const MAX_OSC_BUFFERED_BYTES: usize = 4096;
+/// Maximum bytes skipped in a single dropped OSC/DCS/APC string before returning to ground.
+const MAX_DROPPED_STRING_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SanitizerState {
+    Ground,
+    Esc,
+    Csi {
+        buf: Vec<u8>,
+    },
+    OscHead {
+        buf: Vec<u8>,
+    },
+    OscBuffer {
+        code: u32,
+        payload_start: usize,
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+    OscDrop {
+        saw_esc: bool,
+        dropped: usize,
+    },
+    OscPassthrough {
+        saw_esc: bool,
+    },
+    DcsHead {
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+    DcsDrop {
+        saw_esc: bool,
+        dropped: usize,
+    },
+    DcsPassthrough {
+        saw_esc: bool,
+    },
+    ApcHead {
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+    ApcDrop {
+        saw_esc: bool,
+        dropped: usize,
+    },
+    ApcPassthrough {
+        saw_esc: bool,
+    },
+}
+
+/// Streaming VT query sanitizer for Rex's `/api/data` terminal stream.
+///
+/// Rex Server runs its own server-side libghostty terminal emulator that answers every VT query
+/// (`DSR 5n/6n/DECXCPR`, `DECRQM`, `OSC 4/5/10..19/21`, `OSC 52;?`, `OSC 7501;?`, `OSC 5522`,
+/// `OSC 72`, Kitty keyboard `?u`, `DA1/DA2/DA3`, `DECID`, `XTVERSION`, `DECRQSS`, `XTGETTCAP`,
+/// `DECRQCRA`, `XTWINOPS` reports, mode 2033/2048 reports, Kitty graphics/glyph APCs) directly to
+/// the PTY while forwarding raw PTY output verbatim to connected `/api/data` clients. Leaving those
+/// queries in the stream causes remote Ciao clients (`GhosttyVTEngine`) to send duplicate replies
+/// one RTT later — e.g. `agy`'s `/exit` emits `CSI 6 n`, receives Rex's immediate reply, exits back
+/// to the shell, and Ciao's late `CSI <row>;<col> R` lands directly in `zsh`.
+///
+/// Every state-mutating and display sequence — including `OSC 7501` status reports, `OSC 52`
+/// clipboard writes, `OSC 8` hyperlinks, `OSC 7` pwd, `OSC 133` semantic prompts, `CSI >4n`,
+/// `CSI !p`, `CSI >5u`/`<1u`, `CSI 0 q`, and non-query APCs — passes through untouched.
+#[derive(Debug)]
+pub(crate) struct VtQuerySanitizer {
+    state: SanitizerState,
+}
+
+impl VtQuerySanitizer {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: SanitizerState::Ground,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.state = SanitizerState::Ground;
+    }
+
+    pub(crate) fn push(&mut self, incoming: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(incoming.len());
+        let mut i = 0;
+        while i < incoming.len() {
+            if matches!(self.state, SanitizerState::Ground) {
+                let rest = &incoming[i..];
+                match rest.iter().position(|&b| b == 0x1b) {
+                    Some(pos) => {
+                        out.extend_from_slice(&rest[..pos]);
+                        i += pos + 1;
+                        self.state = SanitizerState::Esc;
+                    }
+                    None => {
+                        out.extend_from_slice(rest);
+                        break;
+                    }
+                }
+                continue;
+            }
+            let b = incoming[i];
+            i += 1;
+            self.step(b, &mut out);
+        }
+        out
+    }
+
+    /// Flushes any buffered incomplete sequence when the stream closes cleanly.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match std::mem::replace(&mut self.state, SanitizerState::Ground) {
+            SanitizerState::Ground
+            | SanitizerState::OscDrop { .. }
+            | SanitizerState::DcsDrop { .. }
+            | SanitizerState::ApcDrop { .. } => {}
+            SanitizerState::Esc => out.push(0x1b),
+            SanitizerState::Csi { buf } | SanitizerState::OscHead { buf } => {
+                out.extend_from_slice(&buf);
+            }
+            SanitizerState::OscBuffer { buf, saw_esc, .. }
+            | SanitizerState::DcsHead { buf, saw_esc }
+            | SanitizerState::ApcHead { buf, saw_esc } => {
+                out.extend_from_slice(&buf);
+                if saw_esc {
+                    out.push(0x1b);
+                }
+            }
+            SanitizerState::OscPassthrough { saw_esc }
+            | SanitizerState::DcsPassthrough { saw_esc }
+            | SanitizerState::ApcPassthrough { saw_esc } => {
+                if saw_esc {
+                    out.push(0x1b);
+                }
+            }
+        }
+        out
+    }
+
+    fn step(&mut self, b: u8, out: &mut Vec<u8>) {
+        // Loop only when an unexpected ESC aborts an in-progress string and hands the following
+        // byte directly to `Esc` (at most one re-dispatch per input byte).
+        loop {
+            match std::mem::replace(&mut self.state, SanitizerState::Ground) {
+                SanitizerState::Ground => {
+                    if b == 0x1b {
+                        self.state = SanitizerState::Esc;
+                    } else {
+                        out.push(b);
+                    }
+                    return;
+                }
+                SanitizerState::Esc => {
+                    match b {
+                        b'[' => {
+                            let mut buf = Vec::with_capacity(16);
+                            buf.extend_from_slice(b"\x1b[");
+                            self.state = SanitizerState::Csi { buf };
+                        }
+                        b']' => {
+                            let mut buf = Vec::with_capacity(32);
+                            buf.extend_from_slice(b"\x1b]");
+                            self.state = SanitizerState::OscHead { buf };
+                        }
+                        b'P' => {
+                            let mut buf = Vec::with_capacity(8);
+                            buf.extend_from_slice(b"\x1bP");
+                            self.state = SanitizerState::DcsHead {
+                                buf,
+                                saw_esc: false,
+                            };
+                        }
+                        b'_' => {
+                            let mut buf = Vec::with_capacity(12);
+                            buf.extend_from_slice(b"\x1b_");
+                            self.state = SanitizerState::ApcHead {
+                                buf,
+                                saw_esc: false,
+                            };
+                        }
+                        // DECID (ESC Z): primary device attributes query.
+                        b'Z' => {}
+                        0x1b => {
+                            out.push(0x1b);
+                            self.state = SanitizerState::Esc;
+                        }
+                        other => {
+                            out.push(0x1b);
+                            out.push(other);
+                        }
+                    }
+                    return;
+                }
+                SanitizerState::Csi { mut buf } => {
+                    match b {
+                        0x1b => {
+                            out.extend_from_slice(&buf);
+                            self.state = SanitizerState::Esc;
+                        }
+                        0x18 | 0x1a => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                        }
+                        0x00..=0x17 | 0x19 | 0x1c..=0x1f => {
+                            // ECMA-48 executes C0 controls inside CSI without ending the sequence.
+                            out.push(b);
+                            self.state = SanitizerState::Csi { buf };
+                        }
+                        0x20..=0x3f => {
+                            buf.push(b);
+                            if buf.len() >= MAX_CSI_BYTES {
+                                out.extend_from_slice(&buf);
+                            } else {
+                                self.state = SanitizerState::Csi { buf };
+                            }
+                        }
+                        0x40..=0x7e => {
+                            buf.push(b);
+                            filter_csi(&buf, out);
+                        }
+                        _ => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                        }
+                    }
+                    return;
+                }
+                SanitizerState::OscHead { mut buf } => {
+                    let digits = buf.len().saturating_sub(2);
+                    if b.is_ascii_digit() && digits < 8 {
+                        buf.push(b);
+                        self.state = SanitizerState::OscHead { buf };
+                        return;
+                    }
+                    if b == b';' && digits > 0 {
+                        let code = std::str::from_utf8(&buf[2..])
+                            .ok()
+                            .and_then(|s| s.parse::<u32>().ok());
+                        buf.push(b';');
+                        match code {
+                            // Kitty DnD (OSC 72) and Kitty Clipboard (OSC 5522) always reply via write_pty.
+                            Some(72 | 5522) => {
+                                self.state = SanitizerState::OscDrop {
+                                    saw_esc: false,
+                                    dropped: buf.len(),
+                                };
+                            }
+                            Some(code @ (4 | 5 | 10..=19 | 21 | 52 | 7501)) => {
+                                let payload_start = buf.len();
+                                self.state = SanitizerState::OscBuffer {
+                                    code,
+                                    payload_start,
+                                    buf,
+                                    saw_esc: false,
+                                };
+                            }
+                            _ => {
+                                out.extend_from_slice(&buf);
+                                self.state = SanitizerState::OscPassthrough { saw_esc: false };
+                            }
+                        }
+                        return;
+                    }
+                    match b {
+                        0x07 | 0x18 | 0x1a => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                        }
+                        0x1b => {
+                            out.extend_from_slice(&buf);
+                            self.state = SanitizerState::Esc;
+                        }
+                        _ => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                            self.state = SanitizerState::OscPassthrough { saw_esc: false };
+                        }
+                    }
+                    return;
+                }
+                SanitizerState::OscBuffer {
+                    code,
+                    payload_start,
+                    mut buf,
+                    saw_esc,
+                } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => {
+                                filter_osc(code, payload_start, &buf, b"\x1b\\", out);
+                                return;
+                            }
+                            0x1b => {
+                                out.extend_from_slice(&buf);
+                                out.push(0x1b);
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                // Aborted OSC followed by a fresh ESC sequence: flush the aborted
+                                // bytes and re-dispatch `b` in `Esc`.
+                                out.extend_from_slice(&buf);
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x07 => {
+                            filter_osc(code, payload_start, &buf, b"\x07", out);
+                            return;
+                        }
+                        0x18 | 0x1a => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::OscBuffer {
+                                code,
+                                payload_start,
+                                buf,
+                                saw_esc: true,
+                            };
+                            return;
+                        }
+                        _ => {
+                            // Fast-passthrough for non-query `OSC 7501` reports and `OSC 52` writes
+                            // so large clipboard copies or status reports are streamed immediately.
+                            let payload = &buf[payload_start..];
+                            let must_passthrough = match code {
+                                7501 => !payload.is_empty() || b != b'?',
+                                52 => {
+                                    if let Some(sep) = payload.iter().position(|&c| c == b';') {
+                                        let data = &payload[sep + 1..];
+                                        !data.is_empty() || b != b'?'
+                                    } else {
+                                        payload.len() >= 64
+                                    }
+                                }
+                                _ => buf.len() >= MAX_OSC_BUFFERED_BYTES,
+                            };
+                            if must_passthrough {
+                                out.extend_from_slice(&buf);
+                                out.push(b);
+                                self.state = SanitizerState::OscPassthrough { saw_esc: false };
+                            } else {
+                                buf.push(b);
+                                self.state = SanitizerState::OscBuffer {
+                                    code,
+                                    payload_start,
+                                    buf,
+                                    saw_esc: false,
+                                };
+                            }
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::OscDrop { saw_esc, dropped } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => return,
+                            0x1b => {
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x07 => return,
+                        0x18 | 0x1a => {
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::OscDrop {
+                                saw_esc: true,
+                                dropped: dropped.saturating_add(1),
+                            };
+                            return;
+                        }
+                        _ => {
+                            let next = dropped.saturating_add(1);
+                            if next < MAX_DROPPED_STRING_BYTES {
+                                self.state = SanitizerState::OscDrop {
+                                    saw_esc: false,
+                                    dropped: next,
+                                };
+                            }
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::OscPassthrough { saw_esc } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => {
+                                out.extend_from_slice(b"\x1b\\");
+                                return;
+                            }
+                            0x1b => {
+                                out.push(0x1b);
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x07 | 0x18 | 0x1a => {
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::OscPassthrough { saw_esc: true };
+                            return;
+                        }
+                        _ => {
+                            out.push(b);
+                            self.state = SanitizerState::OscPassthrough { saw_esc: false };
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::DcsHead { mut buf, saw_esc } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => {
+                                out.extend_from_slice(&buf);
+                                out.extend_from_slice(b"\x1b\\");
+                                return;
+                            }
+                            0x1b => {
+                                out.extend_from_slice(&buf);
+                                out.push(0x1b);
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                out.extend_from_slice(&buf);
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x18 | 0x1a => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::DcsHead { buf, saw_esc: true };
+                            return;
+                        }
+                        _ => {
+                            buf.push(b);
+                            let payload = &buf[2..];
+                            // DECRQSS (`ESC P $ q`) and XTGETTCAP (`ESC P + q`).
+                            if payload == b"$q" || payload == b"+q" {
+                                self.state = SanitizerState::DcsDrop {
+                                    saw_esc: false,
+                                    dropped: buf.len(),
+                                };
+                            } else if b"$q".starts_with(payload) || b"+q".starts_with(payload) {
+                                self.state = SanitizerState::DcsHead {
+                                    buf,
+                                    saw_esc: false,
+                                };
+                            } else {
+                                out.extend_from_slice(&buf);
+                                self.state = SanitizerState::DcsPassthrough { saw_esc: false };
+                            }
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::DcsDrop { saw_esc, dropped } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => return,
+                            0x1b => {
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x18 | 0x1a => {
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::DcsDrop {
+                                saw_esc: true,
+                                dropped: dropped.saturating_add(1),
+                            };
+                            return;
+                        }
+                        _ => {
+                            let next = dropped.saturating_add(1);
+                            if next < MAX_DROPPED_STRING_BYTES {
+                                self.state = SanitizerState::DcsDrop {
+                                    saw_esc: false,
+                                    dropped: next,
+                                };
+                            }
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::DcsPassthrough { saw_esc } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => {
+                                out.extend_from_slice(b"\x1b\\");
+                                return;
+                            }
+                            0x1b => {
+                                out.push(0x1b);
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x18 | 0x1a => {
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::DcsPassthrough { saw_esc: true };
+                            return;
+                        }
+                        _ => {
+                            out.push(b);
+                            self.state = SanitizerState::DcsPassthrough { saw_esc: false };
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::ApcHead { mut buf, saw_esc } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => {
+                                out.extend_from_slice(&buf);
+                                out.extend_from_slice(b"\x1b\\");
+                                return;
+                            }
+                            0x1b => {
+                                out.extend_from_slice(&buf);
+                                out.push(0x1b);
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                out.extend_from_slice(&buf);
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x18 | 0x1a => {
+                            out.extend_from_slice(&buf);
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::ApcHead { buf, saw_esc: true };
+                            return;
+                        }
+                        _ => {
+                            buf.push(b);
+                            let payload = &buf[2..];
+                            // Kitty graphics (`ESC _ G ...`) and Ghostty glyph protocol (`ESC _ 25a1;...`).
+                            if payload == b"G" || payload == b"25a1;" {
+                                self.state = SanitizerState::ApcDrop {
+                                    saw_esc: false,
+                                    dropped: buf.len(),
+                                };
+                            } else if b"25a1;".starts_with(payload) {
+                                self.state = SanitizerState::ApcHead {
+                                    buf,
+                                    saw_esc: false,
+                                };
+                            } else {
+                                out.extend_from_slice(&buf);
+                                self.state = SanitizerState::ApcPassthrough { saw_esc: false };
+                            }
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::ApcDrop { saw_esc, dropped } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => return,
+                            0x1b => {
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x18 | 0x1a => {
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::ApcDrop {
+                                saw_esc: true,
+                                dropped: dropped.saturating_add(1),
+                            };
+                            return;
+                        }
+                        _ => {
+                            let next = dropped.saturating_add(1);
+                            if next < MAX_DROPPED_STRING_BYTES {
+                                self.state = SanitizerState::ApcDrop {
+                                    saw_esc: false,
+                                    dropped: next,
+                                };
+                            }
+                            return;
+                        }
+                    }
+                }
+                SanitizerState::ApcPassthrough { saw_esc } => {
+                    if saw_esc {
+                        match b {
+                            b'\\' => {
+                                out.extend_from_slice(b"\x1b\\");
+                                return;
+                            }
+                            0x1b => {
+                                out.push(0x1b);
+                                self.state = SanitizerState::Esc;
+                                return;
+                            }
+                            _ => {
+                                self.state = SanitizerState::Esc;
+                                continue;
+                            }
+                        }
+                    }
+                    match b {
+                        0x18 | 0x1a => {
+                            out.push(b);
+                            return;
+                        }
+                        0x1b => {
+                            self.state = SanitizerState::ApcPassthrough { saw_esc: true };
+                            return;
+                        }
+                        _ => {
+                            out.push(b);
+                            self.state = SanitizerState::ApcPassthrough { saw_esc: false };
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn filter_csi(seq: &[u8], out: &mut Vec<u8>) {
+    debug_assert!(seq.len() >= 3 && seq[0] == 0x1b && seq[1] == b'[');
+    let final_byte = seq[seq.len() - 1];
+    let body = &seq[2..seq.len() - 1];
+    let (prefix, rest) = match body.first() {
+        Some(&p @ (b'<' | b'=' | b'>' | b'?')) => (Some(p), &body[1..]),
+        _ => (None, body),
+    };
+    let param_end = rest
+        .iter()
+        .position(|b| !matches!(b, b'0'..=b'9' | b';' | b':'))
+        .unwrap_or(rest.len());
+    let params = &rest[..param_end];
+    let intermediates = &rest[param_end..];
+    if !intermediates.iter().all(|b| (0x20..=0x2f).contains(b)) {
+        out.extend_from_slice(seq);
+        return;
+    }
+
+    match final_byte {
+        // DSR / CPR / DECXCPR / color-scheme / visibility queries (`CSI 5n`, `CSI 6n`, `CSI ?6n`,
+        // `CSI ?996n`, `CSI ?2033n`). Preserves `CSI >...n` (modifyOtherKeys).
+        b'n' if intermediates.is_empty() && matches!(prefix, None | Some(b'?')) => return,
+        // DECRQM (`CSI ...$p`, `CSI ?...$p`). Preserves `CSI !p` (DECSTR).
+        b'p' if intermediates == b"$" && matches!(prefix, None | Some(b'?')) => return,
+        // DA1 / DA2 / DA3 (`CSI c`, `CSI >c`, `CSI =c`).
+        b'c' if intermediates.is_empty() && matches!(prefix, None | Some(b'>') | Some(b'=')) => {
+            return;
+        }
+        // XTVERSION (`CSI >q`, `CSI >0q`). Preserves DECSCUSR (`CSI n SP q`) & DECSCA (`CSI n " q`).
+        b'q' if intermediates.is_empty() && prefix == Some(b'>') => return,
+        // Kitty keyboard query (`CSI ?u`). Preserves `CSI u`, `CSI >...u`, `CSI <...u`, `CSI =...u`.
+        b'u' if intermediates.is_empty() && prefix == Some(b'?') => return,
+        // XTWINOPS pixel/cell/char/screen/title report queries (`CSI 14/16/18/19/21 t`).
+        b't' if intermediates.is_empty()
+            && prefix.is_none()
+            && matches!(params, b"14" | b"16" | b"18" | b"19" | b"21") =>
+        {
+            return;
+        }
+        // DECRQCRA rectangular checksum query (`CSI ...*y`). Preserves XTCHECKSUM (`CSI ...#y`).
+        b'y' if intermediates == b"*" && prefix.is_none() => return,
+        // DECSET / DECRQM-restore of modes that immediately emit reports on enable (`?2033`
+        // visibility and `?2048` in-band size reports). Filter only those numbers from multi-mode
+        // sequences so sibling modes (`CSI ?1049;2033h`) remain intact.
+        b'h' | b'r'
+            if intermediates.is_empty()
+                && prefix == Some(b'?')
+                && !params.is_empty()
+                && params.iter().all(|b| b.is_ascii_digit() || *b == b';') =>
+        {
+            let has_reporting_mode = params
+                .split(|&c| c == b';')
+                .any(|p| p == b"2033" || p == b"2048");
+            if has_reporting_mode {
+                let kept: Vec<&[u8]> = params
+                    .split(|&c| c == b';')
+                    .filter(|p| !p.is_empty() && *p != b"2033" && *p != b"2048")
+                    .collect();
+                if !kept.is_empty() {
+                    out.extend_from_slice(b"\x1b[?");
+                    for (idx, mode) in kept.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(b';');
+                        }
+                        out.extend_from_slice(mode);
+                    }
+                    out.push(final_byte);
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
+
+    out.extend_from_slice(seq);
+}
+
+fn filter_osc(code: u32, payload_start: usize, buf: &[u8], term: &[u8], out: &mut Vec<u8>) {
+    let payload = &buf[payload_start..];
+    match code {
+        // OSC 7501 support query (`ESC ] 7501 ; ?`). Reports (`state=...`) pass through.
+        7501 => {
+            if payload == b"?" {
+                return;
+            }
+        }
+        // OSC 52 clipboard read query (`ESC ] 52 ; <sel> ; ?`). Writes pass through.
+        52 => {
+            if let Some(sep) = payload.iter().position(|&c| c == b';')
+                && &payload[sep + 1..] == b"?"
+            {
+                return;
+            }
+        }
+        // Xterm palette/special color operations (`OSC 4;idx;spec;...` and `OSC 5;idx;spec;...`).
+        4 | 5 => {
+            let parts: Vec<&[u8]> = payload.split(|&c| c == b';').collect();
+            let (pairs, remainder) = parts.as_chunks::<2>();
+            if !pairs.is_empty() && remainder.is_empty() {
+                let has_query = pairs.iter().any(|[_, spec]| *spec == b"?");
+                if has_query {
+                    let kept: Vec<&[u8]> = pairs
+                        .iter()
+                        .filter(|[_, spec]| *spec != b"?")
+                        .flat_map(|[idx, spec]| [*idx, *spec])
+                        .collect();
+                    if !kept.is_empty() {
+                        out.extend_from_slice(&buf[..payload_start]);
+                        for (idx, part) in kept.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(b';');
+                            }
+                            out.extend_from_slice(part);
+                        }
+                        out.extend_from_slice(term);
+                    }
+                    return;
+                }
+            }
+        }
+        // Xterm dynamic color operations (`OSC 10..19;spec0;spec1;...`).
+        10..=19 => {
+            let specs: Vec<&[u8]> = payload.split(|&c| c == b';').collect();
+            if specs.contains(&b"?".as_slice()) {
+                for (offset, spec) in specs.iter().enumerate() {
+                    if spec.is_empty() || *spec == b"?" {
+                        continue;
+                    }
+                    let target = code.saturating_add(offset as u32);
+                    if target <= 19 {
+                        out.extend_from_slice(format!("\x1b]{target};").as_bytes());
+                        out.extend_from_slice(spec);
+                        out.extend_from_slice(term);
+                    }
+                }
+                return;
+            }
+        }
+        // Kitty color protocol (`OSC 21;key=val;...`). Drop only `key=?` queries.
+        21 => {
+            let entries: Vec<&[u8]> = payload.split(|&c| c == b';').collect();
+            let is_query = |entry: &&[u8]| {
+                entry
+                    .iter()
+                    .position(|&c| c == b'=')
+                    .is_some_and(|eq| entry[eq + 1..].trim_ascii() == b"?")
+            };
+            if entries.iter().any(is_query) {
+                let kept: Vec<&[u8]> = entries.into_iter().filter(|e| !is_query(e)).collect();
+                if !kept.is_empty() {
+                    out.extend_from_slice(&buf[..payload_start]);
+                    for (idx, entry) in kept.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(b';');
+                        }
+                        out.extend_from_slice(entry);
+                    }
+                    out.extend_from_slice(term);
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
+    out.extend_from_slice(buf);
+    out.extend_from_slice(term);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1939,5 +2814,142 @@ mod tests {
         session.cleanup().await.unwrap();
         assert_eq!(events_rx.recv().await.as_deref(), Some("ctrl_close_1000"));
         server.await.unwrap();
+    }
+
+    fn sanitize_all_at_once(input: &[u8]) -> Vec<u8> {
+        let mut s = VtQuerySanitizer::new();
+        let mut out = s.push(input);
+        out.extend_from_slice(&s.finish());
+        out
+    }
+
+    fn sanitize_byte_by_byte(input: &[u8]) -> Vec<u8> {
+        let mut s = VtQuerySanitizer::new();
+        let mut out = Vec::new();
+        for &b in input {
+            out.extend_from_slice(&s.push(&[b]));
+        }
+        out.extend_from_slice(&s.finish());
+        out
+    }
+
+    #[test]
+    fn sanitizer_strips_agy_startup_and_exit_queries_while_keeping_display_and_status() {
+        let stream = concat!(
+            // agy startup queries
+            "\x1b[?2026$p\x1b[?2027$p\x1b]11;?\x07\x1b]7501;?\x07",
+            // agy mode & keyboard setup (must survive!)
+            "\x1b[>4m\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[>4;2m\x1b[>5u",
+            // kitty keyboard query (must be stripped!)
+            "\x1b[?u",
+            // OSC 7501 status report (must survive!)
+            "\x1b]7501;state=working:app=antigravity\x07",
+            "hello",
+            // agy /exit burst: DSR CPR query (must be stripped!) followed by cleanup (must survive!)
+            "\x1b[6n\x1b[>4m\x1b[<1u\r\n\n\x1b[J\x1b[0 q\x1b[?2027l",
+            "\x1b]7501;state=idle:app=antigravity\x07",
+        )
+        .as_bytes();
+
+        let expected = concat!(
+            "\x1b[>4m\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[>4;2m\x1b[>5u",
+            "\x1b]7501;state=working:app=antigravity\x07",
+            "hello",
+            "\x1b[>4m\x1b[<1u\r\n\n\x1b[J\x1b[0 q\x1b[?2027l",
+            "\x1b]7501;state=idle:app=antigravity\x07",
+        )
+        .as_bytes();
+
+        assert_eq!(sanitize_all_at_once(stream), expected);
+        assert_eq!(sanitize_byte_by_byte(stream), expected);
+    }
+
+    #[test]
+    fn sanitizer_strips_all_vt_query_families_and_preserves_lookalikes() {
+        let stream = concat!(
+            // Queries (all must be stripped)
+            "A",
+            "\x1b[5n\x1b[6n\x1b[?6n\x1b[?996n\x1b[?2033n",
+            "\x1b[4$p\x1b[?2026$p",
+            "\x1b[c\x1b[0c\x1b[>c\x1b[>0c\x1b[=c\x1b[=0c\x1bZ",
+            "\x1b[>q\x1b[>0q",
+            "\x1b[?u",
+            "\x1b[14t\x1b[16t\x1b[18t\x1b[19t\x1b[21t",
+            "\x1b[1;0;1;1;24;80*y",
+            "\x1b[?2033h\x1b[?2048h",
+            "\x1b]7501;?\x07\x1b]7501;?\x1b\\",
+            "\x1b]52;c;?\x07\x1b]52;;?\x1b\\",
+            "\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]10;?;?;?\x07",
+            "\x1b]4;0;?\x07\x1b]21;foreground=?;background=?\x1b\\",
+            "\x1b]5522;type=read:id=r1;dGV4dC9wbGFpbg==\x1b\\",
+            "\x1b]72;t=q\x07",
+            "\x1bP$qm\x1b\\\x1bP+q544e\x1b\\",
+            "\x1b_Ga=q,i=1,s=1,v=1;AAAA\x1b\\",
+            "\x1b_25a1;s\x1b\\",
+            "B",
+            // Lookalikes and state mutations (all must survive verbatim!)
+            "\x1b[>4n",                              // disable modifyOtherKeys (NOT DSR!)
+            "\x1b[!p",                               // DECSTR soft reset (NOT DECRQM!)
+            "\x1b[2 q\x1b[0\"q",                     // DECSCUSR & DECSCA (NOT XTVERSION!)
+            "\x1b[u\x1b[>5u\x1b[<1u\x1b[=1;1u",      // restore cursor & kitty push/pop/set
+            "\x1b[8;24;80t\x1b[22;0t\x1b[23;0t",     // XTWINOPS resize / title stack
+            "\x1b[1#y",                              // XTCHECKSUM (NOT DECRQCRA!)
+            "\x1b[?1049;2033;2004h", // multi-mode DECSET: keeps 1049 & 2004, drops 2033
+            "\x1b]52;c;Y2lhbw==\x07", // OSC 52 clipboard WRITE
+            "\x1b]7501;state=done:app=claude\x1b\\", // OSC 7501 report
+            "\x1b]0;Window Title\x07", // OSC 0 title
+            "\x1b]8;;https://example.com\x1b\\", // OSC 8 hyperlink
+            "\x1b]11;#000000\x07",   // OSC 11 color SET
+            "\x1b]10;?;#112233\x07", // mixed dynamic color: drops 10 query, keeps 11 set
+            "\x1b]4;0;?;1;#ff0000\x07", // mixed palette: drops 0 query, keeps 1 set
+            "\x1b]21;foreground=?;background=#000000\x1b\\", // mixed kitty color: keeps background set
+            "\x1b_rex1;11111;{\"type\":\"resize\"}\x1b\\",   // forged non-matching APC
+            "\x1bPother\x1b\\",                              // non-query DCS
+            "C",
+        )
+        .as_bytes();
+
+        let expected = concat!(
+            "AB",
+            "\x1b[>4n",
+            "\x1b[!p",
+            "\x1b[2 q\x1b[0\"q",
+            "\x1b[u\x1b[>5u\x1b[<1u\x1b[=1;1u",
+            "\x1b[8;24;80t\x1b[22;0t\x1b[23;0t",
+            "\x1b[1#y",
+            "\x1b[?1049;2004h",
+            "\x1b]52;c;Y2lhbw==\x07",
+            "\x1b]7501;state=done:app=claude\x1b\\",
+            "\x1b]0;Window Title\x07",
+            "\x1b]8;;https://example.com\x1b\\",
+            "\x1b]11;#000000\x07",
+            "\x1b]11;#112233\x07",
+            "\x1b]4;1;#ff0000\x07",
+            "\x1b]21;background=#000000\x1b\\",
+            "\x1b_rex1;11111;{\"type\":\"resize\"}\x1b\\",
+            "\x1bPother\x1b\\",
+            "C",
+        )
+        .as_bytes();
+
+        assert_eq!(sanitize_all_at_once(stream), expected);
+        assert_eq!(sanitize_byte_by_byte(stream), expected);
+    }
+
+    #[test]
+    fn sanitizer_streams_large_osc52_write_without_buffering_and_handles_aborted_osc() {
+        let big_payload = "A".repeat(60 * 1024);
+        let osc52_write = format!("\x1b]52;c;{big_payload}\x07");
+        let mut s = VtQuerySanitizer::new();
+        // Feed everything before the terminator — must stream out immediately, not buffer 60 KiB.
+        let before_term = s.push(&osc52_write.as_bytes()[..osc52_write.len() - 1]);
+        assert_eq!(before_term.len(), osc52_write.len() - 1);
+        let term = s.push(b"\x07");
+        assert_eq!(term, b"\x07");
+
+        // An aborted OSC immediately followed by a CSI 6n query must still strip the CSI 6n.
+        let aborted = b"\x1b]0;unterminated\x1b[6nafter";
+        assert_eq!(sanitize_all_at_once(aborted), b"\x1b]0;unterminatedafter");
+        assert_eq!(sanitize_byte_by_byte(aborted), b"\x1b]0;unterminatedafter");
     }
 }
