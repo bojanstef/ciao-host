@@ -1165,14 +1165,15 @@ mod tests {
             .unwrap();
         assert_eq!(program.line().await, "got-int");
         assert_eq!(program.outcome().await, Outcome::Status(7));
-        // TERM reaches a background child too, which shares the program's group. (A
-        // non-interactive shell starts background jobs with INT ignored, so INT would not.)
+        // TERM reaches a background child too. Have the child report its own PID. With
+        // `echo $!` the parent can signal readiness before the child has reset the
+        // inherited TERM trap, leaving sleep alive with the output pipe open.
         let mut program = start(
             &lab.socket,
             exec(&[
                 "sh",
                 "-c",
-                "trap 'echo got-term; exit 9' TERM; sleep 60 & echo $!; wait",
+                "trap 'echo got-term; exit 9' TERM; sh -c 'echo $$; exec sleep 60' & wait",
             ]),
         );
         let child: i32 = program.line().await.parse().unwrap();

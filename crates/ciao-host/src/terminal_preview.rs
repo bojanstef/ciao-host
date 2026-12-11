@@ -972,7 +972,7 @@ exec "$dir/bin/tmux" -f /dev/null -S "$dir/socket" "$@""#,
         let mut ready = false;
         for _ in 0..30 {
             let cap = tmux.run(&["capture-pane", "-p", "-t", &format!("=work:{win1}")]);
-            if cap.contains("unfocused-agent-1") {
+            if cap.contains("second-row") {
                 ready = true;
                 break;
             }
@@ -1018,14 +1018,19 @@ exec "$dir/bin/tmux" -f /dev/null -S "$dir/socket" "$@""#,
             .decode(result.screen_b64.as_deref().expect("non-empty screen"))
             .unwrap();
         let screen_text = std::str::from_utf8(&screen).unwrap();
-        assert!(
-            screen_text.contains("\x1b[32munfocused-agent-1"),
-            "ANSI color must be preserved: {screen_text:?}"
-        );
-        assert!(
-            screen_text.contains("\r\nsecond-row"),
+        // tmux 3.3a emits the color reset at the start of row two. Other versions
+        // put it at the end of row one. The row boundary is the same for both.
+        let rows: Vec<_> = screen_text.split("\r\n").collect();
+        assert_eq!(
+            rows.len(),
+            2,
             "lines must be joined by CRLF: {screen_text:?}"
         );
+        assert!(
+            rows[0].contains("\x1b[32munfocused-agent-1"),
+            "ANSI color must be preserved: {screen_text:?}"
+        );
+        assert!(rows[1].ends_with("second-row"), "{screen_text:?}");
 
         let active_after = tmux.run(&[
             "list-windows",
