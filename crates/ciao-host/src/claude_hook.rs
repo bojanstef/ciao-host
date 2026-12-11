@@ -31,7 +31,9 @@ use crate::{
         TimelineBody, ToolTimelineBody, TurnState, classify_vendor_version, valid_opaque_id,
         valid_token,
     },
-    claude_adapter::{CLAUDE_HOOK_PROTOCOL_VERSION, ClaudeHookEventFrame, PINNED_CLAUDE_VERSION},
+    claude_adapter::{
+        CLAUDE_HOOK_PROTOCOL_VERSION, ClaudeHookEventFrame, ClaudeInvocation, PINNED_CLAUDE_VERSION,
+    },
     claude_integration::parse_claude_version_output,
     hook_common::{
         HOOK_DELIVERY_TIMEOUT, bounded_preview, bounded_text, deliver, emit_prompt_context,
@@ -127,13 +129,16 @@ async fn observe(paths: &CiaoPaths, event: &mut String) -> Result<()> {
     let hook_event_name = required_string(object(&value)?, "hook_event_name")?;
     event.clear();
     event.push_str(hook_event_name);
-    let adapter_version = adapter_version_for_process(
+    let Some(adapter_version) = adapter_version_for_process(
         paths,
         session_id,
         process_id,
         hook_event_name == "SessionStart",
     )
-    .await?;
+    .await?
+    else {
+        return Ok(());
+    };
     let process_nonce = process_nonce(process_id);
     let facts = HookRuntimeFacts {
         observed_us,
@@ -184,13 +189,21 @@ async fn adapter_version_for_process(
     session_id: &str,
     process_id: u32,
     force_refresh: bool,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let cache_path = version_cache_path(paths, session_id, process_id);
     if !force_refresh && let Some(version) = read_version_cache(&cache_path)? {
-        return Ok(version);
+        return Ok(Some(version));
     }
-    let probe = timeout(
-        HOOK_VERSION_TIMEOUT,
+    // Skip known batch jobs before spawning a version probe or connecting. Stay inside
+    // the existing cold-probe budget. The daemon independently checks every registration.
+    let deadline = tokio::time::Instant::now() + HOOK_VERSION_TIMEOUT;
+    if let Ok(ClaudeInvocation::Headless) =
+        tokio::time::timeout_at(deadline, ClaudeInvocation::inspect(process_id)).await
+    {
+        return Ok(None);
+    }
+    let probe = tokio::time::timeout_at(
+        deadline,
         tokio::process::Command::new("claude")
             .arg("--version")
             .kill_on_drop(true)
@@ -216,7 +229,7 @@ async fn adapter_version_for_process(
     };
     write_version_cache(paths, &cache_path, &version)?;
     write_version_cache(paths, &last_known, &version)?;
-    Ok(version)
+    Ok(Some(version))
 }
 
 /// Host-wide, deliberately not keyed by session or process: its whole job is to answer for a

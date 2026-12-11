@@ -54,15 +54,29 @@ const DIALECT: AttachedHookDialect = AttachedHookDialect {
 
 pub(crate) struct ClaudeAttachedAdapter;
 
-/// A Claude hook can report a batch invocation. Only a TUI may register an attached session.
-pub(crate) async fn process_is_interactive(pid: u32) -> bool {
-    let Some(command) = crate::process::command(pid).await else {
-        return false;
-    };
-    !command
-        .split_ascii_whitespace()
-        .skip(1)
-        .any(is_noninteractive_claude_argument)
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeInvocation {
+    Interactive,
+    Headless,
+    Unknown,
+}
+
+impl ClaudeInvocation {
+    pub(crate) async fn inspect(pid: u32) -> Self {
+        let Some(args) = crate::process::arguments(pid).await else {
+            return Self::Unknown;
+        };
+        // A single prompt argument may contain the text of a headless flag.
+        if args
+            .iter()
+            .skip(1)
+            .any(|arg| is_noninteractive_claude_argument(arg))
+        {
+            Self::Headless
+        } else {
+            Self::Interactive
+        }
+    }
 }
 
 fn is_noninteractive_claude_argument(argument: &str) -> bool {
@@ -199,7 +213,9 @@ impl AttachedAgentAdapter for ClaudeAttachedAdapter {
     }
 
     fn is_interactive_process(&self, pid: u32) -> HarnessFuture<'_, bool> {
-        Box::pin(process_is_interactive(pid))
+        Box::pin(
+            async move { ClaudeInvocation::inspect(pid).await == ClaudeInvocation::Interactive },
+        )
     }
 
     fn discover_live_sightings(&self) -> HarnessFuture<'_, Vec<AgentSighting>> {
@@ -435,6 +451,37 @@ mod tests {
             "workspace_path": "/private/synthetic/Fixture workspace"
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_prompt_mentioning_print_is_not_a_headless_flag() {
+        use std::process::Stdio;
+
+        // Both command lines look identical when rendered by ps. The pipe keeps
+        // the child alive until we have inspected its original argument vector.
+        for (args, interactive) in [
+            (vec!["explain --print please"], true),
+            (vec!["explain", "--print", "please"], false),
+        ] {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "echo ready; read line", "fixture"])
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut ready = [0; 6];
+            tokio::io::AsyncReadExt::read_exact(child.stdout.as_mut().unwrap(), &mut ready)
+                .await
+                .unwrap();
+            let observed = ClaudeAttachedAdapter
+                .is_interactive_process(child.id().unwrap())
+                .await;
+            child.wait().await.unwrap();
+            assert_eq!(observed, interactive);
+        }
+        assert!(!ClaudeAttachedAdapter.is_interactive_process(u32::MAX).await);
     }
 
     #[test]

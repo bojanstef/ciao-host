@@ -169,19 +169,12 @@ pub(crate) enum ProcessAnswer<T> {
 
 /// One bounded `ps -o <field>= -p <pid>` read, trimmed, separating a real answer (including the
 /// process no longer existing) from a timed-out or truncated `ps` invocation.
-async fn ps_field_answer(
-    pid: u32,
-    extra: &[&str],
-    field: &str,
-    strict: bool,
-) -> ProcessAnswer<Option<String>> {
+async fn ps_field_answer(pid: u32, field: &str, strict: bool) -> ProcessAnswer<Option<String>> {
     let Some(binary) = ps_binary() else {
         return ProcessAnswer::Unanswered;
     };
     let pid_arg = pid.to_string();
-    let mut args: Vec<&str> = Vec::with_capacity(extra.len() + 4);
-    args.extend_from_slice(extra);
-    args.extend_from_slice(&["-o", field, "-p", &pid_arg]);
+    let args = ["-o", field, "-p", &pid_arg];
     let Ok(output) = run_bounded(binary, &args).await else {
         return ProcessAnswer::Unanswered;
     };
@@ -202,21 +195,6 @@ async fn ps_field_answer(
         return ProcessAnswer::Unanswered;
     };
     ProcessAnswer::Answered(Some(text.trim().to_owned()))
-}
-
-/// One bounded `ps -o <field>= -p <pid>` read, trimmed, or `None` if it cannot be read.
-///
-/// `extra` carries the flags a field needs before `-o` — `-ww` for an unwrapped command line —
-/// and is a fixed vocabulary chosen by this module, never remote input.
-///
-/// `strict` additionally refuses a read where `ps` wrote a diagnostic or printed nothing at all.
-/// Fields whose value identifies the process (its argv, its start time) take it; fields where a
-/// blank answer is a legitimate one — a process with no controlling terminal — do not.
-async fn ps_field(pid: u32, extra: &[&str], field: &str, strict: bool) -> Option<String> {
-    match ps_field_answer(pid, extra, field, strict).await {
-        ProcessAnswer::Answered(value) => value,
-        ProcessAnswer::Unanswered => None,
-    }
 }
 
 /// This account's processes whose executable file is named `name` — the running copies of one
@@ -411,7 +389,7 @@ pub(crate) async fn cwd(pid: u32) -> Option<std::path::PathBuf> {
 
 /// Controlling terminal query preserving `Unanswered` when `ps` times out or cannot run.
 pub(crate) async fn tty_answer(pid: u32) -> ProcessAnswer<Option<String>> {
-    match ps_field_answer(pid, &[], "tty=", false).await {
+    match ps_field_answer(pid, "tty=", false).await {
         ProcessAnswer::Unanswered => ProcessAnswer::Unanswered,
         ProcessAnswer::Answered(None) => ProcessAnswer::Answered(None),
         ProcessAnswer::Answered(Some(token)) => {
@@ -435,13 +413,8 @@ pub(crate) async fn tty(pid: u32) -> Option<String> {
     }
 }
 
-/// The full command line of a process, bounded, or `None` if it cannot be read.
-pub(crate) async fn command(pid: u32) -> Option<String> {
-    ps_field(pid, &["-ww"], "command=", true).await
-}
-
-/// The original argument boundaries of a process, without shell/display quoting or environment
-/// values. Role authentication must use this instead of splitting `command`'s presentation text.
+/// The original argument boundaries of a process, without shell/display quoting or
+/// environment values. Use these for role checks instead of splitting ps output.
 pub(crate) async fn arguments(pid: u32) -> Option<Vec<String>> {
     if pid == 0 || i32::try_from(pid).is_err() {
         return None;
@@ -505,7 +478,10 @@ pub(crate) async fn start_fingerprint(pid: u32, max_bytes: usize) -> Option<Stri
     #[cfg(target_os = "linux")]
     let value = linux_start_fingerprint(Path::new("/proc"), pid).await?;
     #[cfg(not(target_os = "linux"))]
-    let value = ps_field(pid, &[], "lstart=", true).await?;
+    let value = match ps_field_answer(pid, "lstart=", true).await {
+        ProcessAnswer::Answered(value) => value?,
+        ProcessAnswer::Unanswered => return None,
+    };
     (!value.is_empty()
         && value.len() <= max_bytes
         && value
@@ -691,7 +667,7 @@ impl Drop for ExecutableFixture {
 }
 
 pub(crate) async fn parent_answer(pid: u32) -> ProcessAnswer<Option<u32>> {
-    match ps_field_answer(pid, &[], "ppid=", false).await {
+    match ps_field_answer(pid, "ppid=", false).await {
         ProcessAnswer::Unanswered => ProcessAnswer::Unanswered,
         ProcessAnswer::Answered(None) => ProcessAnswer::Answered(None),
         ProcessAnswer::Answered(Some(text)) if text.is_empty() => ProcessAnswer::Answered(None),
@@ -938,22 +914,6 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-    }
-
-    #[tokio::test]
-    async fn command_reads_the_argv_of_a_live_process_only() {
-        let mut child = spawn_sleeper();
-        let pid = child.id();
-
-        let line = command(pid).await.expect("a live child has a command line");
-        assert!(line.contains("sleep 30"), "unexpected command line: {line}");
-
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(
-            command(u32::MAX).await.is_none(),
-            "an impossible pid must not yield a command line"
-        );
     }
 
     #[test]
