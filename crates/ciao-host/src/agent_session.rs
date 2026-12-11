@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -362,6 +362,9 @@ struct LiveSession {
     next_sequence: u64,
     updated_at: u64,
     route_id: Option<String>,
+    /// Only the task doing provider I/O owns the fence. Completion or cancellation
+    /// releases the claim without a cleanup task or a timer.
+    resolving_route: Weak<SessionFence>,
     in_flight_commands: HashSet<String>,
     updates: broadcast::Sender<AgentServerFrame>,
     /// What this conversation's agent was last told about where its person is (Spec 025).
@@ -491,12 +494,8 @@ impl AgentSessionSupervisor {
         }
         let registered = match self.refresh_observer_registration(&registration)? {
             Some(registered) => registered,
-            None => self.register_new(registration.clone(), None)?,
+            None => self.register_new(registration, None)?,
         };
-        self.metadata
-            .lock()
-            .record_observer_adapter_in_memory(&registration);
-        self.flush_metadata()?;
         if self
             .inner
             .lock()
@@ -593,7 +592,6 @@ impl AgentSessionSupervisor {
             return Ok(None);
         };
         let now = unix_now();
-        let mut revision_to_persist = None;
         let registered = {
             let mut inner = self.inner.lock();
             // An event arrived for this process: it is alive, so any observed end is stale.
@@ -607,10 +605,10 @@ impl AgentSessionSupervisor {
                 return Ok(None);
             }
 
-            let revoked_route = if session.route_source != registration.route_source {
+            let source_changed = session.route_source != registration.route_source;
+            let revoked_route = if source_changed {
                 let route = session.route_id.take();
                 downgrade_route(session, "route_invalidated");
-                revision_to_persist = Some(session.snapshot.revision);
                 route
             } else {
                 None
@@ -685,12 +683,16 @@ impl AgentSessionSupervisor {
                 session.snapshot.observation = registration.observation.clone();
                 session.snapshot.capabilities = capabilities;
                 bump_revision(session);
-                revision_to_persist = Some(session.snapshot.revision);
                 let _ = session.updates.send(AgentServerFrame::ResyncRequired {
                     v: AGENT_PROTOCOL_VERSION,
                     session_id: session_id.clone(),
                     reason_code: "adapter_facts_changed".into(),
                 });
+            }
+            if facts_changed || source_changed {
+                self.metadata
+                    .lock()
+                    .update_revision_in_memory(&session.snapshot);
             }
             let registered = RegisteredAgentSession {
                 session_id: session_id.clone(),
@@ -703,22 +705,24 @@ impl AgentSessionSupervisor {
             }
             registered
         };
-        if let Some(revision) = revision_to_persist {
-            self.metadata
-                .lock()
-                .update_revision_in_memory(&session_id, revision);
-            self.flush_metadata()?;
-        }
+        // An unchanged heartbeat still retries a previously failed write.
+        self.flush_metadata()?;
         Ok(Some(registered))
     }
 
     fn flush_metadata(&self) -> Result<()> {
         let _persist = self.metadata_persist.lock();
         let (path, encoded) = {
-            let metadata = self.metadata.lock();
-            metadata.encode_for_persist()?
+            let mut metadata = self.metadata.lock();
+            if !metadata.dirty {
+                return Ok(());
+            }
+            let snapshot = metadata.encode_for_persist()?;
+            // Claim only this snapshot. Mutations during I/O mark the store dirty again.
+            metadata.dirty = false;
+            snapshot
         };
-        atomic_write_private(&path, &encoded)
+        atomic_write_private(&path, &encoded).inspect_err(|_| self.metadata.lock().dirty = true)
     }
 
     fn register_new(
@@ -744,10 +748,6 @@ impl AgentSessionSupervisor {
             .validate()
             .map_err(|_| anyhow!("normalized adapter registration is invalid"))?;
         let now = unix_now();
-        let process_nonce_digest = {
-            let metadata = self.metadata.lock();
-            metadata.digest(&registration.process_nonce)
-        };
         let mapped_session_id = self
             .metadata
             .lock()
@@ -780,19 +780,15 @@ impl AgentSessionSupervisor {
         } else {
             None
         };
-        // Attached upstream IDs are vendor identities and stay behind a random Ciao mapping.
-        // An adopted (peer-created Codex) registration is different: its upstream identity is
-        // already a random Ciao ID, and preserving it keeps the peer's follow stream on one
-        // stable session identity.
-        let preferred_session_id =
-            (registration.topology == "adopted").then_some(registration.upstream_identity.as_str());
         let (session_id, process_generation, snapshot_epoch, revision) =
             self.metadata.lock().register_in_memory(
-                &registration.upstream_identity,
-                preferred_session_id,
-                &process_nonce_digest,
-                &registration.adapter_family,
-                &registration.adapter_version,
+                &registration,
+                |id| {
+                    inner
+                        .sessions
+                        .get(id)
+                        .is_some_and(|session| session.adapter_active)
+                },
                 live_revision,
                 now,
             )?;
@@ -870,9 +866,8 @@ impl AgentSessionSupervisor {
         };
         let (updates, _) = broadcast::channel(SUBSCRIPTION_FRAME_CAPACITY);
         {
-            // A re-registering process supersedes any other bridge-less session it left
-            // behind: an identity change across reconnects would otherwise orphan the old
-            // session forever, since its process never reports a clean exit for it.
+            // A direct process switching identity leaves an orphan. A shared app-server
+            // produces independent hooks for several live threads on the same PID.
             let superseded: Vec<String> = inner
                 .sessions
                 .iter()
@@ -880,6 +875,8 @@ impl AgentSessionSupervisor {
                     session.bridge_sender.is_none()
                         && session.process_id == registration.process_id
                         && id.as_str() != session_id
+                        && (session.route_source == RouteSource::DirectProcess
+                            || registration.route_source == RouteSource::DirectProcess)
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -945,6 +942,7 @@ impl AgentSessionSupervisor {
                 next_sequence,
                 updated_at: now,
                 route_id: None,
+                resolving_route: Weak::new(),
                 in_flight_commands: HashSet::new(),
                 updates,
                 whereabouts,
@@ -1163,7 +1161,7 @@ impl AgentSessionSupervisor {
             });
             self.metadata
                 .lock()
-                .update_revision_in_memory(session_id, session.snapshot.revision);
+                .update_revision_in_memory(&session.snapshot);
         }
         self.flush_metadata()?;
         Ok(())
@@ -1405,7 +1403,7 @@ impl AgentSessionSupervisor {
         });
         self.metadata
             .lock()
-            .update_revision_in_memory(session_id, session.snapshot.revision);
+            .update_revision_in_memory(&session.snapshot);
         Ok(true)
     }
 
@@ -2374,7 +2372,7 @@ impl AgentSessionSupervisor {
 
     pub(crate) fn end_observed_session(&self, session_id: &str, process_generation: u64) {
         let mut inner = self.inner.lock();
-        let route_id = {
+        let (route_id, source) = {
             let Some(session) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -2386,14 +2384,16 @@ impl AgentSessionSupervisor {
             session.adapter_active = false;
             let route_id = session.route_id.take();
             downgrade_session(session, "session_ended");
-            route_id
+            (route_id, session.route_source)
         };
         if let Some(route_id) = route_id {
             inner.routes.remove(&route_id);
         }
-        // The row stays in the map for the Agents list, but its turn is now `Unknown` forever.
-        // The verdict is what lets a Live Activity row say `stopped` instead — the vendor
-        // announced this end; `/clear` keeps the process alive, so the pid sweep never would.
+        // A shared server can outlive every TUI. Reclaim the ended thread now, while
+        // retaining its stopped verdict for Live Activities just as on process exit.
+        if source == RouteSource::SharedCodexWorkspace {
+            inner.sessions.remove(session_id);
+        }
         record_ended_verdict(&mut inner.ended, session_id);
     }
 
@@ -2875,16 +2875,7 @@ impl AgentSessionSupervisor {
         unanswered_routes.retain(|route_id, _| routes.contains_key(route_id));
     }
 
-    /// Retries sessions that are live but hold no route. Resolution is attempted exactly once,
-    /// at registration, and an observer re-registers into `refresh_observer_registration`, which
-    /// returns before reaching it — so a single lost attempt left the session with no Continue in
-    /// Terminal and no terminal-preferring notification for the rest of its life. Measured
-    /// 2026-08-19: the same pid and pane resolved, failed, then resolved again across three
-    /// daemon starts, and the failing one stuck.
-    ///
-    /// Bounded by the caller's interval rather than per-session state: a session with genuinely
-    /// no pane costs one resolve per interval, against the per-second revalidation that every
-    /// session holding a route already pays.
+    /// Retry a missing pane even when the session has gone quiet since its last hook.
     pub(crate) async fn recover_missing_routes(&self) {
         let candidates: Vec<String> = {
             let inner = self.inner.lock();
@@ -2912,13 +2903,22 @@ impl AgentSessionSupervisor {
     /// Read off `routes`, which `revalidate_live_routes` clears of a disproved route at once and
     /// of an unanswered one after `ROUTE_UNANSWERED_WINDOW`. So a pane can stay annotated for
     /// that window while its provider cannot answer. Opening it still requires fresh proof.
-    /// A pane the proof cannot name a tab for is simply absent; the tab lists unannotated.
+    /// Missing and conflicting proofs both leave the tab unannotated. A shared server can
+    /// have several conversations in one workspace, and a tmux window can have several panes.
     pub(crate) fn agent_tabs(&self) -> AgentTabIndex {
-        self.inner
-            .lock()
-            .routes
-            .values()
-            .filter_map(|record| Some((record.proof.tab_key()?, record.session_id.clone())))
+        let inner = self.inner.lock();
+        let mut owners = HashMap::new();
+        for route in inner.routes.values() {
+            if let Some(key) = route.proof.tab_key() {
+                owners
+                    .entry(key)
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(&route.session_id));
+            }
+        }
+        owners
+            .into_iter()
+            .filter_map(|(key, id)| Some((key, id?.clone())))
             .collect()
     }
 
@@ -2942,20 +2942,24 @@ impl AgentSessionSupervisor {
         R: FnOnce(u32) -> RFut,
         RFut: std::future::Future<Output = Option<AgentRouteProof>>,
     {
-        let captured = {
-            let inner = self.inner.lock();
-            inner
-                .sessions
-                .get(session_id)
-                // Adopted continuity is structural (Spec 013 §9): granted at registration,
-                // revoked only by release. The resolver can never prove a pane behind the
-                // daemon's own vendor child, and its None verdict must not rewrite the grant
-                // — one adopted-and-unavailable row makes phones reject the whole list.
-                .filter(|session| session.adapter_active && session.snapshot.topology != "adopted")
-                .map(|session| (SessionFence::capture(session), session.route_id.clone()))
-        };
-        let Some((route_fence, expected_route)) = captured else {
-            return;
+        let (route_fence, expected_route) = {
+            let mut inner = self.inner.lock();
+            let Some(session) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            // Adopted continuity is structural (Spec 013 §9). No pane lookup may revoke it.
+            if !session.adapter_active || session.snapshot.topology == "adopted" {
+                return;
+            }
+            let fence = SessionFence::capture(session);
+            // Hooks and recovery can overlap. A changed workspace or incarnation gets
+            // a fresh lookup immediately, even if the old provider hasn't answered.
+            if session.resolving_route.upgrade().as_deref() == Some(&fence) {
+                return;
+            }
+            let fence = Arc::new(fence);
+            session.resolving_route = Arc::downgrade(&fence);
+            (fence, session.route_id.clone())
         };
         let (proof, unavailable_reason) = match route_fence.route_source {
             RouteSource::DirectProcess => (
@@ -4449,6 +4453,7 @@ struct AgentMetadataStore {
     key: [u8; 32],
     mappings: Vec<IdentityMapping>,
     receipts: Vec<CommandReceipt>,
+    dirty: bool,
 }
 
 impl AgentMetadataStore {
@@ -4506,6 +4511,7 @@ impl AgentMetadataStore {
             key,
             mappings: file.mappings,
             receipts,
+            dirty: false,
         };
         store.persist()?;
         Ok(store)
@@ -4543,21 +4549,21 @@ impl AgentMetadataStore {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn register_in_memory(
         &mut self,
-        upstream_identity: &str,
-        preferred_session_id: Option<&str>,
-        process_nonce_digest: &str,
-        adapter_family: &str,
-        adapter_version: &str,
+        registration: &NormalizedRegistration,
+        is_live: impl Fn(&str) -> bool,
         live_revision: Option<u64>,
         now: u64,
     ) -> Result<(String, u64, u64, u64)> {
+        // Only an adopted upstream identity is already a random, peer-created Ciao ID.
+        let preferred_session_id =
+            (registration.topology == "adopted").then_some(registration.upstream_identity.as_str());
         if let Some(preferred) = preferred_session_id {
             valid_opaque_id(preferred).map_err(|_| anyhow!("preferred session ID is invalid"))?;
         }
-        let upstream_digest = self.digest(upstream_identity);
+        let upstream_digest = self.digest(&registration.upstream_identity);
+        let process_nonce_digest = self.digest(&registration.process_nonce);
         let position = self
             .mappings
             .iter()
@@ -4595,9 +4601,13 @@ impl AgentMetadataStore {
                 .max(live_revision.unwrap_or(0))
                 .saturating_add(1)
                 .max(1);
-            mapping.process_nonce_digest = process_nonce_digest.into();
-            mapping.adapter_family = adapter_family.into();
-            mapping.adapter_version = adapter_version.into();
+            mapping.process_nonce_digest = process_nonce_digest;
+            mapping
+                .adapter_family
+                .clone_from(&registration.adapter_family);
+            mapping
+                .adapter_version
+                .clone_from(&registration.adapter_version);
             mapping.updated_at = now;
             (
                 mapping.session_id.clone(),
@@ -4607,17 +4617,26 @@ impl AgentMetadataStore {
             )
         } else {
             if self.mappings.len() >= MAX_IDENTITY_MAPPINGS {
-                self.mappings.sort_by_key(|mapping| mapping.updated_at);
-                self.mappings.remove(0);
+                // A quiet live thread still owns its identity, even if every other mapping
+                // has changed more recently. Evicting it would fork the next hook into a new ID.
+                let oldest = self
+                    .mappings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mapping)| !is_live(&mapping.session_id))
+                    .min_by_key(|(_, mapping)| mapping.updated_at)
+                    .map(|(index, _)| index)
+                    .ok_or_else(|| anyhow!("all agent identity mappings are live"))?;
+                self.mappings.remove(oldest);
             }
             let mapping = IdentityMapping {
                 upstream_digest,
                 session_id: preferred_session_id
                     .map(str::to_owned)
                     .unwrap_or_else(random_id),
-                process_nonce_digest: process_nonce_digest.into(),
-                adapter_family: adapter_family.into(),
-                adapter_version: adapter_version.into(),
+                process_nonce_digest,
+                adapter_family: registration.adapter_family.clone(),
+                adapter_version: registration.adapter_version.clone(),
                 _retired_backend_lineage: None,
                 process_generation: 1,
                 snapshot_epoch: nonzero_random_u64(),
@@ -4633,33 +4652,23 @@ impl AgentMetadataStore {
             self.mappings.push(mapping);
             values
         };
+        self.dirty = true;
         Ok(values)
     }
 
-    fn record_observer_adapter_in_memory(&mut self, registration: &NormalizedRegistration) {
-        let digest = self.digest(&registration.upstream_identity);
+    fn update_revision_in_memory(&mut self, snapshot: &AgentSessionSnapshot) {
         if let Some(mapping) = self
             .mappings
             .iter_mut()
-            .find(|m| m.upstream_digest == digest)
+            .find(|mapping| mapping.session_id == snapshot.session_id)
         {
-            mapping
-                .adapter_family
-                .clone_from(&registration.adapter_family);
+            mapping.revision_seed = mapping.revision_seed.max(snapshot.revision);
+            mapping.adapter_family.clone_from(&snapshot.adapter.family);
             mapping
                 .adapter_version
-                .clone_from(&registration.adapter_version);
-        }
-    }
-
-    fn update_revision_in_memory(&mut self, session_id: &str, revision: u64) {
-        if let Some(mapping) = self
-            .mappings
-            .iter_mut()
-            .find(|mapping| mapping.session_id == session_id)
-        {
-            mapping.revision_seed = mapping.revision_seed.max(revision);
+                .clone_from(&snapshot.adapter.version);
             mapping.updated_at = unix_now();
+            self.dirty = true;
         }
     }
 
@@ -4673,6 +4682,7 @@ impl AgentMetadataStore {
         {
             mapping.snapshot_epoch = epoch;
             mapping.updated_at = unix_now();
+            self.dirty = true;
         }
     }
 
@@ -4701,6 +4711,7 @@ impl AgentMetadataStore {
     }
 
     fn upsert_receipt_in_memory(&mut self, receipt: CommandReceipt) {
+        self.dirty = true;
         if let Some(existing) = self
             .receipts
             .iter_mut()
@@ -5482,6 +5493,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_route_lookup_is_shared_until_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct Probe(AtomicUsize);
+
+        impl SharedCodexTuiProbe for Probe {
+            fn unique_tui_for_workspace<'a>(
+                &'a self,
+                _: &'a Path,
+            ) -> ContractFuture<'a, SharedTuiLookup> {
+                Box::pin(async move {
+                    if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                        std::future::pending().await
+                    }
+                    SharedTuiLookup::None
+                })
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let probe = Arc::new(Probe::default());
+        let s = supervisor(&tmp.path().join("metadata.json")).with_shared_tui_probe(probe.clone());
+        let registered = s
+            .register_new(shared_codex_registration("/synthetic/repo"), None)
+            .unwrap();
+        // Drive the registration lookup to the provider and park it there.
+        let mut lookup = Box::pin(s.refresh_route(&registered.session_id));
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        for _ in 0..8 {
+            s.refresh_route(&registered.session_id).await;
+        }
+        s.recover_missing_routes().await;
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+        drop(lookup);
+        s.recover_missing_routes().await;
+        assert_eq!(probe.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_codex_threads_keep_independent_turns_routes_and_lifetimes() {
+        let tmp = tempdir().unwrap();
+        let s = supervisor(&tmp.path().join("metadata.json"))
+            .with_shared_tui_probe(FixedSharedTuiProbe::new(SharedTuiLookup::None));
+        let a = shared_codex_registration("/synthetic/repo-a");
+        let mut b = shared_codex_registration("/synthetic/repo-b");
+        b.upstream_identity = "fixture-upstream-b".into();
+
+        let first = s.register_observer(a.clone()).await.unwrap();
+        let route = install_fixture_route(&s, &first);
+        let working = TurnState::Running {
+            run_id: "codex.turn.a".into(),
+            activity: "responding".into(),
+        };
+        s.note_bridge_turn(&first.session_id, working.clone())
+            .unwrap();
+        let second = s.register_observer(b).await.unwrap();
+        assert_eq!(s.active_count(), 2);
+        assert!(s.ended_session_ids().is_empty());
+        let again = s.register_observer(a).await.unwrap();
+        assert_eq!(again.snapshot_epoch, first.snapshot_epoch);
+        assert_eq!(s.snapshot(&first.session_id).unwrap().turn, working);
+        assert!(s.session_for_route(&route).is_some());
+
+        s.end_observed_session(&second.session_id, second.process_generation);
+        assert_eq!(s.active_count(), 1);
+        assert_eq!(s.ended_session_ids(), HashSet::from([second.session_id]));
+        assert_eq!(s.list().sessions.len(), 1);
+        assert!(s.session_for_route(&route).is_some());
+    }
+
+    #[tokio::test]
+    async fn shared_codex_threads_cannot_claim_one_tab_for_an_arbitrary_conversation() {
+        let tmp = tempdir().unwrap();
+        let s = supervisor(&tmp.path().join("metadata.json"))
+            .with_shared_tui_probe(FixedSharedTuiProbe::new(SharedTuiLookup::None));
+        let a = shared_codex_registration("/synthetic/repo");
+        let mut b = a.clone();
+        b.upstream_identity = "fixture-upstream-b".into();
+        let first = s.register_observer(a).await.unwrap();
+        let second = s.register_observer(b).await.unwrap();
+        install_fixture_route(&s, &first);
+        install_fixture_route(&s, &second);
+        assert!(s.agent_tabs().is_empty());
+        s.end_observed_session(&second.session_id, second.process_generation);
+        assert_eq!(s.agent_tabs().values().next(), Some(&first.session_id));
+    }
+
+    #[tokio::test]
+    async fn a_full_identity_store_evicts_history_before_a_live_thread() {
+        let tmp = tempdir().unwrap();
+        let s = supervisor(&tmp.path().join("metadata.json"))
+            .with_shared_tui_probe(FixedSharedTuiProbe::new(SharedTuiLookup::None));
+        let a = shared_codex_registration("/synthetic/repo");
+        let first = s.register_observer(a.clone()).await.unwrap();
+        {
+            let mut metadata = s.metadata.lock();
+            metadata.mappings[0].updated_at = 1;
+            let mut past = metadata.mappings[0].clone();
+            for index in 1..MAX_IDENTITY_MAPPINGS {
+                past.upstream_digest = metadata.digest(&format!("past-{index}"));
+                past.session_id = random_id();
+                past.updated_at = index as u64 + 1;
+                metadata.mappings.push(past.clone());
+            }
+        }
+        let mut b = a.clone();
+        b.upstream_identity = "fixture-upstream-b".into();
+        // With no history left to reclaim, the bound must hold without sacrificing a live ID.
+        assert!(
+            s.metadata
+                .lock()
+                .register_in_memory(&b, |_| true, None, unix_now())
+                .is_err()
+        );
+        s.register_observer(b).await.unwrap();
+        let refreshed = s.register_observer(a).await.unwrap();
+        assert_eq!(refreshed.session_id, first.session_id);
+        assert_eq!(refreshed.snapshot_epoch, first.snapshot_epoch);
+        assert_eq!(s.active_count(), 2);
+        assert_eq!(s.metadata.lock().mappings.len(), MAX_IDENTITY_MAPPINGS);
+    }
+
+    #[tokio::test]
     async fn shared_codex_routes_only_when_workspace_has_a_unique_live_tui() {
         let tmp = tempdir().unwrap();
         let probe = FixedSharedTuiProbe::new(SharedTuiLookup::None);
@@ -6031,6 +6166,38 @@ mod tests {
         AgentSessionSupervisor::load(path, WorkspaceConfig::with_binary_dirs(Vec::new()))
             .unwrap()
             .with_shared_tui_probe(Arc::new(crate::codex_adapter::CodexSharedTuiProbe))
+    }
+
+    #[tokio::test]
+    async fn observer_heartbeat_skips_identical_metadata_but_retries_a_failed_change() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("metadata.json");
+        let s = supervisor(&path);
+        let mut registration = observer_registration("nonce-a");
+        let registered = s.register_observer(registration.clone()).await.unwrap();
+        let file = fs::File::open(&path).unwrap();
+        s.register_observer(registration.clone()).await.unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            file.metadata().unwrap().ino()
+        );
+
+        // Block the atomic rename, then retry with the same facts now held in memory.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        registration.adapter_version = "1.0.1".into();
+        assert!(s.register_observer(registration.clone()).await.is_err());
+        fs::remove_dir(&path).unwrap();
+        s.register_observer(registration).await.unwrap();
+        let disk: AgentMetadataFile = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.mappings[0].adapter_version, "1.0.1");
+        assert_eq!(disk.mappings[0].session_id, registered.session_id);
+        assert_eq!(
+            disk.mappings[0].revision_seed,
+            s.snapshot(&registered.session_id).unwrap().revision
+        );
     }
 
     /// The `Notification` hook has to move the row the phone shows, or the alert and the session
