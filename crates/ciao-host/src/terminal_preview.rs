@@ -139,7 +139,8 @@ async fn capture_inner(
         } => capture_rex(&context.workspace.rex, session, block, host).await,
         TerminalPreviewTarget::AgentRoute { route_id } => {
             let routes = context.agent_sessions?;
-            match routes.passive_target(route_id).await? {
+            let target = routes.passive_target(route_id).await?;
+            match target {
                 PassiveRouteTarget::TmuxPane { binary, pane_id } => {
                     capture_tmux_target(&binary, &pane_id).await
                 }
@@ -161,10 +162,15 @@ async fn capture_inner(
                     capture_herdr_core(&context.workspace.core, &session, &tab).await
                 }
                 PassiveRouteTarget::Rex {
-                    session,
-                    block,
-                    host,
-                } => capture_rex(&context.workspace.rex, &session, &block, &host).await,
+                    ref session,
+                    ref block,
+                    ref host,
+                } => {
+                    let screen = capture_rex(&context.workspace.rex, session, block, host).await?;
+                    // /new and /resume can replace the visible chat without changing the
+                    // TUI or block. Discard a capture whose association changed mid-read.
+                    (routes.passive_target(route_id).await? == target).then_some(screen)
+                }
             }
         }
     }

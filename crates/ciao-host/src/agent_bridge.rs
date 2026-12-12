@@ -459,14 +459,25 @@ pub(crate) async fn handle_agent_bridge(
         if selected.codec.id() == "codex" {
             adoptions.note_hook_event(&thread_id, agent_process_id);
         }
-        let compatible = selected.registration.compatible;
         let codex_home = if selected.codec.id() == "codex" {
             Some(codex_home_from_registration(&first)?)
         } else {
             None
         };
-        let registered = sessions.register_observer(selected.registration).await?;
-        if selected.codec.id() == "codex" {
+        let codec = selected.codec;
+        let Some((registered, event)) = receive_observation(
+            &mut stream,
+            &sessions,
+            selected,
+            &thread_id,
+            &first,
+            &mut shutdown,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if codec.id() == "codex" {
             crate::codex_history::spawn_binary_evidence_record(
                 adoptions.clone(),
                 agent_process_id,
@@ -474,27 +485,13 @@ pub(crate) async fn handle_agent_bridge(
             );
         }
         log_registration("observer", &adapter_family, &adapter_version, &registered);
-        // Adapters whose transcript is the conversation of record (Claude, Antigravity) backfill
-        // once per process incarnation via their trait hook.
-        selected.codec.on_observer_registered(
-            &sessions,
-            &registered.session_id,
-            &thread_id,
-            registered.process_generation,
-            compatible,
-        );
-        let registered_frame = granting_frame_bound(
-            selected.codec.registered_frame(&registered)?,
-            selected.codec.frame_grant(&first),
-        );
-        write_agent_frame(&mut stream, &registered_frame).await?;
         return handle_transient_agent_event(
             stream,
             sessions,
             adoptions,
             notifier,
-            shutdown,
-            selected.codec,
+            event,
+            codec,
             registered,
             AgentProcessIdentity {
                 thread_id,
@@ -805,33 +802,95 @@ struct AgentProcessIdentity {
     codex_home: Option<std::path::PathBuf>,
 }
 
-#[allow(clippy::too_many_arguments)] // one call site; a params struct would be ceremony
-async fn handle_transient_agent_event(
-    mut stream: UnixStream,
-    sessions: AgentSessionSupervisor,
-    adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
-    notifier: Notifier,
-    mut shutdown: watch::Receiver<bool>,
+/// A disposable hook cannot tell us its event until we grant the frame bound.
+/// For a dialect that needs no session ID in that grant, wait for the decoded
+/// event before admitting a new observer. Even a legacy hook then cannot
+/// resurrect a superseded thread with a delayed SessionEnd.
+async fn receive_observation(
+    stream: &mut UnixStream,
+    sessions: &AgentSessionSupervisor,
+    selected: SelectedAdapter<'_>,
+    thread_id: &str,
+    first: &[u8],
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<(RegisteredAgentSession, NormalizedAdapterEvent)>> {
+    let SelectedAdapter {
+        codec,
+        registration,
+    } = selected;
+    let grant = codec.frame_grant(first);
+    let early_event = if let Some(ready) = codec.event_ready_frame() {
+        let previous = sessions.current_observer(&registration);
+        write_agent_frame(stream, &granting_frame_bound(ready, grant)).await?;
+        let Some(event) = read_observer_event(stream, codec, shutdown).await? else {
+            return Ok(None);
+        };
+        if matches!(event, NormalizedAdapterEvent::SessionEnded) {
+            if let Some(previous) = previous {
+                sessions.end_observed_session(&previous);
+            }
+            acknowledge_observation(stream, codec, None).await?;
+            return Ok(None);
+        }
+        Some(event)
+    } else {
+        None
+    };
+    let compatible = registration.compatible;
+    let registered = sessions.register_observer(registration).await?;
+    // Transcript-backed adapters still start backfill before granting the first event.
+    codec.on_observer_registered(
+        sessions,
+        &registered.session_id,
+        thread_id,
+        registered.process_generation,
+        compatible,
+    );
+    if let Some(event) = early_event {
+        return Ok(Some((registered, event)));
+    }
+    let reply = granting_frame_bound(codec.registered_frame(&registered)?, grant);
+    write_agent_frame(stream, &reply).await?;
+    Ok(read_observer_event(stream, codec, shutdown)
+        .await?
+        .map(|event| (registered, event)))
+}
+
+async fn read_observer_event(
+    stream: &mut UnixStream,
     codec: &dyn AttachedAgentAdapter,
-    registered: RegisteredAgentSession,
-    agent: AgentProcessIdentity,
-) -> Result<()> {
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<NormalizedAdapterEvent>> {
     let body = tokio::select! {
         incoming = timeout(
             HOST_OPERATION_TIMEOUT,
-            read_agent_frame_within(&mut stream, MAX_BRIDGE_FRAME_BYTES),
+            read_agent_frame_within(stream, MAX_BRIDGE_FRAME_BYTES),
         ) => {
             incoming
                 .map_err(|_| anyhow!("agent event timed out"))??
         }
         changed = shutdown.changed() => {
             let _ = changed;
-            return Ok(());
+            return Ok(None);
         }
     };
-    let event = codec
+    codec
         .decode_event(&body)
-        .map_err(|_| anyhow!("agent event was invalid"))?;
+        .map(Some)
+        .map_err(|_| anyhow!("agent event was invalid"))
+}
+
+#[allow(clippy::too_many_arguments)] // one call site; a params struct would be ceremony
+async fn handle_transient_agent_event(
+    mut stream: UnixStream,
+    sessions: AgentSessionSupervisor,
+    adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
+    notifier: Notifier,
+    event: NormalizedAdapterEvent,
+    codec: &dyn AttachedAgentAdapter,
+    registered: RegisteredAgentSession,
+    agent: AgentProcessIdentity,
+) -> Result<()> {
     let mut context = AdapterEventContext {
         sessions: &sessions,
         adoptions: &adoptions,
@@ -850,14 +909,22 @@ async fn handle_transient_agent_event(
         EventOutcome::Continue => {}
         // An observed session has no bridge lifecycle to unwind; its end is recorded directly.
         EventOutcome::End { .. } => {
-            sessions.end_observed_session(&registered.session_id, registered.process_generation);
+            sessions.end_observed_session(&registered);
         }
     }
+    acknowledge_observation(&mut stream, codec, context.additional_context).await
+}
+
+async fn acknowledge_observation(
+    stream: &mut UnixStream,
+    codec: &dyn AttachedAgentAdapter,
+    additional_context: Option<String>,
+) -> Result<()> {
     let acknowledgement = codec
-        .event_applied_frame(context.additional_context.take())
+        .event_applied_frame(additional_context)
         .map_err(|_| anyhow!("agent event acknowledgement mapping failed"))?
         .ok_or_else(|| anyhow!("transient adapter has no event acknowledgement"))?;
-    write_agent_frame(&mut stream, &acknowledgement).await?;
+    write_agent_frame(stream, &acknowledgement).await?;
     Ok(())
 }
 
@@ -963,6 +1030,164 @@ mod tests {
             value["adapter"] = adapter.into();
         }
         serde_json::to_vec(&value).unwrap()
+    }
+
+    fn codex_observer(thread: &str, nonce: &str) -> crate::agent_session::NormalizedRegistration {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "type": "register", "adapter": "codex",
+            "adapter_version": crate::codex_adapter::PINNED_CODEX_VERSION,
+            "mode": "tui_hook", "session_id": thread,
+            "process_nonce": nonce, "process_id": std::process::id(),
+            "workspace_display": "Fixture", "workspace_path": "/synthetic/Fixture"
+        }))
+        .unwrap();
+        CODEX_ADAPTER
+            .decode_registration(&body, Some(std::process::id()))
+            .unwrap()
+    }
+
+    // Drive the real two-frame hook handshake after peer authentication. Stop at
+    // the grant so a new registration can race the outstanding end deterministically.
+    async fn pending_codex_end(
+        sessions: &AgentSessionSupervisor,
+        registration: crate::agent_session::NormalizedRegistration,
+    ) -> (UnixStream, tokio::task::JoinHandle<()>) {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let sessions = sessions.clone();
+        let read = tokio::spawn(async move {
+            let (_tx, mut shutdown) = watch::channel(false);
+            let thread_id = registration.upstream_identity.clone();
+            let selected = SelectedAdapter {
+                codec: &CODEX_ADAPTER,
+                registration,
+            };
+            assert!(
+                receive_observation(
+                    &mut server,
+                    &sessions,
+                    selected,
+                    &thread_id,
+                    &[],
+                    &mut shutdown
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        });
+        let grant: Value =
+            decode_agent_body(&read_agent_frame(&mut client).await.unwrap()).unwrap();
+        assert_eq!(grant["type"], "registered");
+        assert_eq!(grant["frame_bytes"], MAX_BRIDGE_FRAME_BYTES);
+        (client, read)
+    }
+
+    async fn finish_codex_end((mut client, task): (UnixStream, tokio::task::JoinHandle<()>)) {
+        write_agent_frame(
+            &mut client,
+            &serde_json::json!({"v":1, "type":"session_end"}),
+        )
+        .await
+        .unwrap();
+        let reply: Value =
+            decode_agent_body(&read_agent_frame(&mut client).await.unwrap()).unwrap();
+        assert_eq!(reply["type"], "event_applied");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_codex_ends_never_register_or_displace_the_current_thread() {
+        let dir = tempdir().unwrap();
+        let sessions = AgentSessionSupervisor::load(
+            &dir.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap();
+        let a = codex_observer("thread-a", "first-process");
+        let b = codex_observer("thread-b", "first-process");
+        finish_codex_end(pending_codex_end(&sessions, a.clone()).await).await;
+        assert!(
+            sessions
+                .registered_process("thread-a", "first-process")
+                .is_none()
+        );
+        let first = sessions.register_observer(a.clone()).await.unwrap();
+        let inflight = pending_codex_end(&sessions, a.clone()).await;
+        let current = sessions.register_observer(b.clone()).await.unwrap();
+        finish_codex_end(inflight).await;
+        let turn = TurnState::Completed {
+            run_id: Some("run-b".into()),
+        };
+        sessions
+            .note_bridge_turn(&current.session_id, turn.clone())
+            .unwrap();
+        for _ in 0..2 {
+            finish_codex_end(pending_codex_end(&sessions, a.clone()).await).await;
+            assert_eq!(sessions.current_observer(&b).as_ref(), Some(&current));
+            assert_eq!(sessions.list().sessions.len(), 1);
+            assert_eq!(sessions.snapshot(&current.session_id).unwrap().turn, turn);
+            assert!(sessions.ended_session_ids().contains(&first.session_id));
+        }
+        finish_codex_end(pending_codex_end(&sessions, b).await).await;
+        assert!(sessions.list().sessions.is_empty());
+        let resumed = sessions.register_observer(a).await.unwrap();
+        assert_eq!(first.session_id, resumed.session_id);
+        assert!(!sessions.ended_session_ids().contains(&first.session_id));
+    }
+
+    #[tokio::test]
+    async fn shared_codex_end_retires_only_its_live_thread_once() {
+        let dir = tempdir().unwrap();
+        let sessions = AgentSessionSupervisor::load(
+            &dir.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap();
+        let mut a = codex_observer("thread-a", "shared-server");
+        let mut b = codex_observer("thread-b", "shared-server");
+        mark_shared_codex_registration(&mut a).unwrap();
+        mark_shared_codex_registration(&mut b).unwrap();
+        let first = sessions.register_observer(a.clone()).await.unwrap();
+        let sibling = sessions.register_observer(b.clone()).await.unwrap();
+        assert_eq!(sessions.active_count(), 2);
+        for _ in 0..2 {
+            finish_codex_end(pending_codex_end(&sessions, a.clone()).await).await;
+            assert!(sessions.current_observer(&a).is_none());
+            assert_eq!(sessions.current_observer(&b).as_ref(), Some(&sibling));
+            assert_eq!(sessions.active_count(), 1);
+            assert_eq!(sessions.ended_session_ids().len(), 1);
+            assert!(sessions.ended_session_ids().contains(&first.session_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_end_is_bound_to_the_observer_at_the_grant_including_same_pid_resume() {
+        let dir = tempdir().unwrap();
+        let sessions = AgentSessionSupervisor::load(
+            &dir.path().join("metadata.json"),
+            WorkspaceConfig::with_binary_dirs(Vec::new()),
+        )
+        .unwrap();
+        let a = codex_observer("thread-a", "first-process");
+        let first = sessions.register_observer(a.clone()).await.unwrap();
+        let inflight = pending_codex_end(&sessions, a.clone()).await;
+        sessions
+            .register_observer(codex_observer("thread-b", "first-process"))
+            .await
+            .unwrap();
+        let resumed = sessions.register_observer(a.clone()).await.unwrap();
+        assert_eq!(first.process_generation, resumed.process_generation);
+        assert_ne!(first.snapshot_epoch, resumed.snapshot_epoch);
+        finish_codex_end(inflight).await;
+        assert_eq!(sessions.current_observer(&a), Some(resumed));
+        let replacement = codex_observer("thread-a", "second-process");
+        let next = sessions
+            .register_observer(replacement.clone())
+            .await
+            .unwrap();
+        assert!(next.process_generation > first.process_generation);
+        finish_codex_end(pending_codex_end(&sessions, a).await).await;
+        assert_eq!(sessions.current_observer(&replacement), Some(next));
     }
 
     #[test]
@@ -2087,12 +2312,17 @@ mod tests {
                     codex_home: None,
                 };
                 let task = tokio::spawn(async move {
+                    let mut server = server;
+                    let mut shutdown = shutdown;
+                    let event = read_observer_event(&mut server, selected.codec, &mut shutdown)
+                        .await?
+                        .unwrap();
                     handle_transient_agent_event(
                         server,
                         sessions,
                         adoptions,
                         notifier,
-                        shutdown,
+                        event,
                         selected.codec,
                         registered,
                         agent,
@@ -2224,12 +2454,17 @@ mod tests {
                     codex_home: None,
                 };
                 let task = tokio::spawn(async move {
+                    let mut server = server;
+                    let mut shutdown = shutdown;
+                    let event = read_observer_event(&mut server, selected.codec, &mut shutdown)
+                        .await?
+                        .unwrap();
                     handle_transient_agent_event(
                         server,
                         sessions,
                         adoptions,
                         notifier,
-                        shutdown,
+                        event,
                         selected.codec,
                         registered,
                         agent,

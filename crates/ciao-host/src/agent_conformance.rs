@@ -773,6 +773,8 @@ fn contracts() -> [ParityContract; 5] {
             // not a new npm launcher per event or Claude's unqualified last-known fallback.
             // Cache misses never change this row's admission/capability rules. macOS still
             // probes fresh: no kernel image proof here means no cached identity claim.
+            // Codex v1 also accepts a frame grant before observer admission. The same
+            // SessionEnded event can then retire only an existing live incarnation.
             family: "Codex",
             topology: "attached",
             connection: AdapterConnectionKind::TransientEvent,
@@ -1657,6 +1659,11 @@ fn topology_flags_and_service_frames_match_the_ledger() {
             .registered_frame(&session)
             .unwrap_or_else(|error| panic!("{id}: registered frame must encode, got {error}"));
         assert!(registered.is_object(), "{id}: registered frame is a frame");
+        let ready = adapter.event_ready_frame();
+        assert_eq!(ready.is_some(), id == "codex", "{id}: pre-admission grant");
+        if let Some(ready) = ready {
+            assert_eq!(ready, json!({"v":registered["v"], "type":"registered"}));
+        }
         assert_eq!(
             adapter
                 .event_applied_frame(None)

@@ -282,6 +282,44 @@ impl crate::agent_protocol::SharedCodexTuiProbe for CodexSharedTuiProbe {
     ) -> crate::agent_protocol::ContractFuture<'a, crate::agent_protocol::SharedTuiLookup> {
         Box::pin(unique_live_tui_for_workspace(workspace))
     }
+
+    fn reported_thread<'a>(
+        &'a self,
+        pid: u32,
+        command: &'a [serde_json::Value],
+    ) -> crate::agent_protocol::ContractFuture<'a, Option<crate::agent_protocol::CodexResume>> {
+        Box::pin(async move {
+            let binary = crate::codex_history::codex_binary_of(pid).await?;
+            let args = crate::process::arguments(pid).await?;
+            if process_role(&args) != CodexProcessRole::Tui {
+                return None;
+            }
+            reported_thread(binary.to_str()?, &args, command)
+        })
+    }
+}
+
+/// OSC 7577 is untrusted terminal output. Compare the executable byte-for-byte with the
+/// kernel's path. Never resolve a reported path, run the command, or send values to drift.
+fn reported_thread(
+    executable: &str,
+    arguments: &[String],
+    command: &[serde_json::Value],
+) -> Option<crate::agent_protocol::CodexResume> {
+    use crate::agent_protocol::{CodexResume, CodexThreadKey};
+    let [program, verb, id, rest @ ..] = command else {
+        return None;
+    };
+    if program.as_str()? != executable || verb.as_str()? != "resume" {
+        return None;
+    }
+    let key = CodexThreadKey::parse(id.as_str()?)?;
+    match rest {
+        [] if !arguments.iter().any(|arg| arg == "--no-daemon") => Some(CodexResume::Shared(key)),
+        [] => Some(CodexResume::Standalone(key)),
+        [flag] if flag.as_str()? == "--no-daemon" => Some(CodexResume::Standalone(key)),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -558,6 +596,11 @@ impl AttachedAgentAdapter for CodexAttachedAdapter {
         })
     }
 
+    fn event_ready_frame(&self) -> Option<Value> {
+        // The Ciao hook checks v/type and reads only the optional frame grant.
+        Some(serde_json::json!({"v": CODEX_HOOK_PROTOCOL_VERSION, "type": "registered"}))
+    }
+
     fn registered_frame(
         &self,
         session: &RegisteredAgentSession,
@@ -614,6 +657,38 @@ mod tests {
             "workspace_path": "/private/synthetic/Fixture workspace"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn resume_report_accepts_only_the_exact_executable_verb_uuid_and_optional_flag() {
+        use crate::agent_protocol::{CodexResume, CodexThreadKey};
+        let id = "019fbfaf-d4fc-7452-99b7-53b47c5e7e8f";
+        let binary = "/fixture/bin/codex";
+        let key = CodexThreadKey::parse(id).unwrap();
+        let parse =
+            |args: serde_json::Value| reported_thread(binary, &[], args.as_array().unwrap());
+        assert!(
+            matches!(parse(json!([binary, "resume", id])), Some(CodexResume::Shared(k)) if k == key)
+        );
+        assert!(
+            matches!(parse(json!([binary, "resume", id, "--no-daemon"])), Some(CodexResume::Standalone(k)) if k == key)
+        );
+        for malformed in [
+            json!([]),
+            json!(["codex", "resume", id]),
+            json!(["/other/codex", "resume", id]),
+            json!([binary, "exec", id]),
+            json!([binary, "resume", "latest"]),
+            json!([binary, "resume", &id[..35]]),
+            json!([binary, "resume", id.to_uppercase()]),
+            json!([binary, "resume", id.replace('-', "")]),
+            json!([binary, "resume", 7]),
+            json!([binary, "resume", id, "--last"]),
+            json!([binary, "resume", id, "--no-daemon", "x"]),
+            json!([binary, "resume", id, {"extra": true}]),
+        ] {
+            assert!(parse(malformed).is_none());
+        }
     }
 
     #[test]

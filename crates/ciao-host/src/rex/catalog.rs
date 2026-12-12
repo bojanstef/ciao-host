@@ -1,4 +1,4 @@
-//! Rex workspace catalog (`workspace.snapshot.v6` / `v7`, Spec 036 §4).
+//! Rex workspace catalog (`workspace.snapshot.v6`–`v8`, Spec 036 §4).
 //!
 //! Uses one short-lived `cli` control connection, filters to local terminal blocks only,
 //! enforces Spec 021/036 bounds, preserves Rex's window and block order, annotates live agent
@@ -33,17 +33,19 @@ const DETECTION_BUDGET: Duration = Duration::from_millis(1500);
 const BLOCK_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_DETECTION_BLOCKS: usize = 64;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogDetail {
+    Basic,
+    Detection,
+    Programs,
+}
+
 pub(crate) async fn snapshot(
     config: &RexConfig,
     agents: Option<&AgentTabIndex>,
-    include_detection: bool,
+    detail: CatalogDetail,
 ) -> RexSnapshot {
-    match timeout(
-        SNAPSHOT_BUDGET,
-        snapshot_inner(config, agents, include_detection),
-    )
-    .await
-    {
+    match timeout(SNAPSHOT_BUDGET, snapshot_inner(config, agents, detail)).await {
         Ok(result) => result,
         Err(_) => RexSnapshot::Unavailable,
     }
@@ -52,7 +54,7 @@ pub(crate) async fn snapshot(
 async fn snapshot_inner(
     config: &RexConfig,
     agents: Option<&AgentTabIndex>,
-    include_detection: bool,
+    detail: CatalogDetail,
 ) -> RexSnapshot {
     let mut control = match RexControl::connect(config, ClientRole::Cli).await {
         Ok(control) => control,
@@ -61,7 +63,7 @@ async fn snapshot_inner(
         Err(_) => return RexSnapshot::Unavailable,
     };
 
-    let result = read_catalog(&mut control, agents, include_detection).await;
+    let result = read_catalog(&mut control, agents, detail).await;
     control.close().await;
     match result {
         Ok(snap) => snap,
@@ -71,10 +73,10 @@ async fn snapshot_inner(
     }
 }
 
-async fn read_catalog(
+pub(super) async fn read_catalog(
     control: &mut RexControl,
     agents: Option<&AgentTabIndex>,
-    include_detection: bool,
+    detail: CatalogDetail,
 ) -> Result<RexSnapshot, RexError> {
     let status = control
         .call(RexMethod::ServerStatus, None, RPC_TIMEOUT)
@@ -153,8 +155,8 @@ async fn read_catalog(
     let (mut sessions, parse_omitted) = build_catalog(&host_id, &version, &views, agents);
     omitted = omitted.saturating_add(parse_omitted);
 
-    if include_detection {
-        populate_block_detection(control, &version, &mut sessions).await;
+    if detail != CatalogDetail::Basic {
+        populate_block_detection(control, &version, &mut sessions, detail).await;
     }
 
     Ok(RexSnapshot::Available {
@@ -172,6 +174,7 @@ async fn populate_block_detection(
     control: &mut RexControl,
     version: &str,
     sessions: &mut [RexSession],
+    detail: CatalogDetail,
 ) {
     let deadline = Instant::now() + DETECTION_BUDGET;
     let mut probed = 0_usize;
@@ -221,7 +224,7 @@ async fn populate_block_detection(
                     match control
                         .call(
                             RexMethod::TerminalProgramStatus,
-                            Some(payload),
+                            Some(payload.clone()),
                             rem.min(BLOCK_PROBE_TIMEOUT),
                         )
                         .await
@@ -240,9 +243,74 @@ async fn populate_block_detection(
                 let detection = detect_block(proc_val.as_ref(), status_val.as_ref(), Some(version));
                 block.status = detection.status;
                 block.agent = detection.agent;
+                if detail != CatalogDetail::Programs || block.agent.is_none() {
+                    continue;
+                }
+                let Some(proc) = proc_val.as_ref() else {
+                    continue;
+                };
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                if let Ok(title) = control
+                    .call(
+                        RexMethod::TerminalTitle,
+                        Some(payload),
+                        rem.min(BLOCK_PROBE_TIMEOUT),
+                    )
+                    .await
+                {
+                    block.title = live_title(proc, &title);
+                }
+                if block.agent.as_deref() == Some("codex") {
+                    let Ok(id) =
+                        tokio::time::timeout_at(deadline, program_id(&block.id, proc)).await
+                    else {
+                        return;
+                    };
+                    block.program_id = id;
+                }
             }
         }
     }
+}
+
+/// Terminal titles are untrusted display text, including when a prompt changes the title.
+fn live_title(proc: &Value, title: &Value) -> Option<String> {
+    let owner = title.get("owner")?;
+    let identity = (owner.get("pid")?.as_u64()?, owner.get("name")?.as_str()?);
+    if !super::extract_live_processes(proc).contains(&identity) {
+        return None;
+    }
+    let raw = title.get("title")?.as_str()?;
+    let text: String = raw.chars().filter(|c| !matches!(c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )).collect();
+    sanitize_tab_label(&text)
+}
+
+/// One daemon-lifetime equality guard. The process and its start time stay on this host.
+/// A tab selected in the chooser must still be running the same Codex at attach time.
+pub(super) async fn program_id(block: &str, proc: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::LazyLock;
+    static SALT: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
+    let fg = proc.get("foreground")?;
+    let pid = u32::try_from(fg.get("pid")?.as_u64()?).ok()?;
+    if super::process_has_exited(proc)
+        || fg.get("name")?.as_str()? != "codex"
+        || fg.get("user_id")?.as_u64()? != u64::from(nix::unistd::Uid::effective().as_raw())
+    {
+        return None;
+    }
+    let generation = crate::process::terminal_identity(pid).await?;
+    let mut digest = Sha256::new();
+    digest.update(*SALT);
+    digest.update(block.as_bytes());
+    digest.update(pid.to_be_bytes());
+    digest.update(generation.as_bytes());
+    let token = format!("{:x}", digest.finalize());
+    Some(token[..32].to_owned())
 }
 
 /// Pure catalog projection from Rex `session.view` payloads, keeping Rex's order, enforcing
@@ -273,11 +341,10 @@ pub(crate) fn build_catalog(
             .and_then(sanitize_tab_label)
             .unwrap_or_else(|| "session".to_owned());
         let active_window_id = view.get("active_window_id").and_then(Value::as_str);
-        let raw_windows = view
-            .get("windows")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let Some(raw_windows) = view.get("windows").and_then(Value::as_array) else {
+            omitted = omitted.saturating_add(1);
+            continue;
+        };
 
         let mut windows = Vec::new();
         let mut seen_windows = BTreeSet::new();
@@ -302,11 +369,10 @@ pub(crate) fn build_catalog(
                 continue;
             }
             let focused_block_id = win.get("focused_block_id").and_then(Value::as_str);
-            let layers = win
-                .get("layers")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let Some(layers) = win.get("layers").and_then(Value::as_array) else {
+                omitted = omitted.saturating_add(1);
+                continue;
+            };
 
             let mut blocks = Vec::new();
             let mut any_focused = false;
@@ -321,14 +387,17 @@ pub(crate) fn build_catalog(
                 {
                     note_drift("session_view", "unknown_enum", state, Some(version));
                 }
-                let raw_blocks = layer
-                    .get("blocks")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                let Some(raw_blocks) = layer.get("blocks").and_then(Value::as_array) else {
+                    omitted = omitted.saturating_add(1);
+                    continue;
+                };
                 for blk in raw_blocks {
                     let creator = blk.get("creator_name").and_then(Value::as_str);
                     let host = blk.get("host_id").and_then(Value::as_str);
+                    if creator.is_none() || (creator == Some(TERMINAL_CREATOR) && host.is_none()) {
+                        omitted = omitted.saturating_add(1);
+                        continue;
+                    }
                     // Policy filter: local terminal blocks only (Spec 036 §2).
                     if creator != Some(TERMINAL_CREATOR) || host != Some(server_host_id) {
                         continue;
@@ -371,6 +440,8 @@ pub(crate) fn build_catalog(
                         status: None,
                         agent: None,
                         agent_session_id,
+                        title: None,
+                        program_id: None,
                     });
                 }
             }
@@ -427,6 +498,29 @@ mod tests {
 
     fn uuid_n(n: u32) -> String {
         format!("00000000-0000-7000-8000-{n:012x}")
+    }
+
+    #[tokio::test]
+    async fn live_titles_are_display_only_and_program_guards_survive_a_title_change() {
+        let pid = std::process::id();
+        let mut proc = json!({"foreground":{
+            "pid":pid, "name":"codex", "user_id":nix::unistd::Uid::effective().as_raw()
+        }});
+        let mut title = json!({"owner":{"pid":pid,"name":"codex"},"title":"\u{202e}Task\r\n"});
+        let id = program_id("block-a", &proc).await.unwrap();
+        assert!(rex_protocol::valid_program_id(&id));
+        assert_eq!(live_title(&proc, &title).as_deref(), Some("Task"));
+        title["title"] = json!("Action Required");
+        assert_eq!(
+            live_title(&proc, &title).as_deref(),
+            Some("Action Required")
+        );
+        assert_eq!(program_id("block-a", &proc).await, Some(id.clone()));
+        assert_ne!(program_id("block-b", &proc).await, Some(id));
+        title["owner"]["name"] = json!("sh");
+        assert!(live_title(&proc, &title).is_none());
+        proc["last_exit"] = json!({"code":0});
+        assert!(program_id("block-a", &proc).await.is_none());
     }
 
     #[test]

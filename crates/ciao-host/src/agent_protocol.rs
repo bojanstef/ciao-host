@@ -2823,8 +2823,8 @@ pub(crate) enum RouteSource {
     #[default]
     DirectProcess,
     /// Hooks arrived from stock Codex's local shared `codex app-server`; passive terminal
-    /// routing and previews resolve via the unique live interactive Codex TUI whose canonical
-    /// working directory matches the session workspace (ADR 006 amendment 2026-12-06).
+    /// routing needs a separate TUI proof. Rex requires a unique reported thread. Other
+    /// providers use the unique interactive TUI in the canonical workspace.
     SharedCodexWorkspace,
 }
 
@@ -2841,6 +2841,28 @@ pub(crate) enum SharedTuiLookup {
     Unanswered,
 }
 
+/// In-memory comparison key only. Never carry a vendor thread ID on a terminal proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CodexThreadKey([u8; 32]);
+
+impl CodexThreadKey {
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        (id.len() == 36
+            && id.bytes().enumerate().all(|(i, byte)| match i {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+            }))
+        .then(|| Self(Sha256::digest(id.as_bytes()).into()))
+    }
+}
+
+/// Standalone reports count toward ambiguity but never identify a shared server's client.
+pub(crate) enum CodexResume {
+    Shared(CodexThreadKey),
+    Standalone(CodexThreadKey),
+}
+
 /// Read-only probe for finding the unique live interactive Codex TUI in a workspace, injected
 /// into the supervisor so `host.agent_runtime` never depends upward on `host.agent_vendor`.
 pub(crate) trait SharedCodexTuiProbe: Send + Sync + std::fmt::Debug {
@@ -2848,6 +2870,15 @@ pub(crate) trait SharedCodexTuiProbe: Send + Sync + std::fmt::Debug {
         &'a self,
         workspace: &'a std::path::Path,
     ) -> ContractFuture<'a, SharedTuiLookup>;
+
+    /// Read untrusted arguments as data only. No command or environment survives this call.
+    fn reported_thread<'a>(
+        &'a self,
+        _pid: u32,
+        _command: &'a [serde_json::Value],
+    ) -> ContractFuture<'a, Option<CodexResume>> {
+        Box::pin(async { None })
+    }
 }
 
 #[cfg(test)]

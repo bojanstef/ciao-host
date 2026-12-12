@@ -90,6 +90,8 @@ pub(crate) enum RexMethod {
     TerminalFormat,
     TerminalBlobRead,
     TerminalProcess,
+    TerminalTitle,
+    TerminalProgramResumeRecords,
     TerminalProgramStatus,
     TerminalPwd,
 }
@@ -115,6 +117,8 @@ impl RexMethod {
         Self::TerminalFormat,
         Self::TerminalBlobRead,
         Self::TerminalProcess,
+        Self::TerminalTitle,
+        Self::TerminalProgramResumeRecords,
         Self::TerminalProgramStatus,
         Self::TerminalPwd,
     ];
@@ -139,6 +143,10 @@ impl RexMethod {
             Self::TerminalFormat => "com.superlogical.terminal.format",
             Self::TerminalBlobRead => "com.superlogical.terminal.blob_read",
             Self::TerminalProcess => "com.superlogical.terminal.process",
+            Self::TerminalTitle => "com.superlogical.terminal.title",
+            Self::TerminalProgramResumeRecords => {
+                "com.superlogical.terminal.program_resume_records"
+            }
             Self::TerminalProgramStatus => "com.superlogical.terminal.program_status",
             Self::TerminalPwd => "com.superlogical.terminal.pwd",
         }
@@ -536,6 +544,8 @@ mod tests {
             "com.superlogical.terminal.format",
             "com.superlogical.terminal.blob_read",
             "com.superlogical.terminal.process",
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.program_resume_records",
             "com.superlogical.terminal.program_status",
             "com.superlogical.terminal.pwd",
         ]

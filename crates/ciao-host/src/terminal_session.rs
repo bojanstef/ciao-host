@@ -101,9 +101,10 @@ impl TerminalSession {
         session: String,
         block: String,
         host: String,
+        program_id: Option<String>,
         size: Dimensions,
     ) -> Result<Self, PtyError> {
-        RexSession::attach(config, session, block, host, size)
+        RexSession::attach(config, session, block, host, program_id, size)
             .await
             .map(Self::Rex)
     }

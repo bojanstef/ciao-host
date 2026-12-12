@@ -157,6 +157,7 @@ mod tests {
             tab: None,
             block: None,
             host: None,
+            program_id: None,
             dimensions: Dimensions {
                 cols: 100,
                 rows: 30,

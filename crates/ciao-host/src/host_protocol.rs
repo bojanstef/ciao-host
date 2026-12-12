@@ -178,6 +178,7 @@ pub const METHOD_WORKSPACE_SNAPSHOT_V4: &str = "workspace.snapshot.v4";
 pub const METHOD_WORKSPACE_SNAPSHOT_V5: &str = "workspace.snapshot.v5";
 pub const METHOD_WORKSPACE_SNAPSHOT_V6: &str = "workspace.snapshot.v6";
 pub const METHOD_WORKSPACE_SNAPSHOT_V7: &str = "workspace.snapshot.v7";
+pub const METHOD_WORKSPACE_SNAPSHOT_V8: &str = "workspace.snapshot.v8";
 pub const METHOD_WORKSPACE_SNAPSHOT_V3: &str = "workspace.snapshot.v3";
 /// Spec 029 §2 bounds: one entry per agent the host detects, and short `[a-z_]` tokens.
 pub const MAX_AGENT_INTEGRATION_ENTRIES: usize = 8;
@@ -1384,6 +1385,7 @@ impl WorkspaceSnapshotRequest {
                 | METHOD_WORKSPACE_SNAPSHOT_V5
                 | METHOD_WORKSPACE_SNAPSHOT_V6
                 | METHOD_WORKSPACE_SNAPSHOT_V7
+                | METHOD_WORKSPACE_SNAPSHOT_V8
         ) {
             return Err(HostProtocolError::UnsupportedMethod);
         }
@@ -1810,6 +1812,16 @@ pub mod rex_protocol {
         pub agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub agent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub program_id: Option<String>,
+    }
+
+    pub fn valid_program_id(s: &str) -> bool {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 
     pub fn valid_host_id(s: &str) -> bool {
@@ -1882,6 +1894,8 @@ pub mod rex_protocol {
                         if !valid_block_id(&block.id)
                             || !seen_blocks.insert(block.id.as_str())
                             || !valid_tab_label(&block.label)
+                            || !block.title.as_deref().is_none_or(valid_tab_label)
+                            || !block.program_id.as_deref().is_none_or(valid_program_id)
                             || !block.status.as_deref().is_none_or(valid_tab_status)
                             || !block.agent.as_deref().is_none_or(valid_tab_agent)
                             || !block
@@ -3134,7 +3148,8 @@ pub fn decode_rpc_request(body: &[u8]) -> Result<RpcRequest, HostProtocolError> 
         | METHOD_WORKSPACE_SNAPSHOT_V4
         | METHOD_WORKSPACE_SNAPSHOT_V5
         | METHOD_WORKSPACE_SNAPSHOT_V6
-        | METHOD_WORKSPACE_SNAPSHOT_V7 => {
+        | METHOD_WORKSPACE_SNAPSHOT_V7
+        | METHOD_WORKSPACE_SNAPSHOT_V8 => {
             let request: WorkspaceSnapshotRequest =
                 serde_json::from_slice(body).map_err(|_| HostProtocolError::MalformedJson)?;
             request.validate()?;
@@ -3459,6 +3474,9 @@ pub struct TerminalOpen {
     /// Required for `rex.attach`: the local Rex server's `host_id` UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Optional v8 guard on an explicitly chosen Rex program. Never used to find a block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<String>,
     #[serde(flatten)]
     pub dimensions: Dimensions,
 }
@@ -3491,6 +3509,10 @@ impl TerminalOpen {
                     .host
                     .as_deref()
                     .is_some_and(rex_protocol::valid_host_id)
+                || !self
+                    .program_id
+                    .as_deref()
+                    .is_none_or(rex_protocol::valid_program_id)
                 || self.tab.is_some()
             {
                 return Err(HostProtocolError::InvalidTarget);
@@ -3498,7 +3520,7 @@ impl TerminalOpen {
             self.dimensions.validate()?;
             return Ok(target);
         }
-        if self.block.is_some() || self.host.is_some() {
+        if self.block.is_some() || self.host.is_some() || self.program_id.is_some() {
             return Err(HostProtocolError::InvalidTarget);
         }
         match (&self.session, target.requires_session()) {
@@ -4503,6 +4525,7 @@ mod tests {
             tab: None,
             block: None,
             host: None,
+            program_id: None,
             dimensions: dimensions(),
         });
         let opened = TerminalFrame::Opened(opened());
@@ -4726,6 +4749,7 @@ mod tests {
             tab: None,
             block: None,
             host: None,
+            program_id: None,
             dimensions: dimensions(),
         };
         assert!(matches!(
@@ -6304,6 +6328,38 @@ mod tests {
             fixture["snapshot_v7_response"]
         );
 
+        let RpcRequest::WorkspaceSnapshot(v8) =
+            decode_rpc_request(&serde_json::to_vec(&fixture["snapshot_v8_request"]).unwrap())
+                .unwrap()
+        else {
+            panic!("expected v8 request")
+        };
+        assert_eq!(v8.method, METHOD_WORKSPACE_SNAPSHOT_V8);
+        let SnapshotRpcResponse::Snapshot(response) = decode_snapshot_response(
+            &serde_json::to_vec(&fixture["snapshot_v8_response"]).unwrap(),
+        )
+        .unwrap() else {
+            panic!("expected v8 response")
+        };
+        response.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&*response).unwrap(),
+            fixture["snapshot_v8_response"]
+        );
+        let mut selected: TerminalOpen =
+            serde_json::from_value(fixture["selected_attach"].clone()).unwrap();
+        assert_eq!(
+            selected.validated_target().unwrap(),
+            TerminalTarget::RexAttach
+        );
+        assert!(selected.program_id.is_some());
+        selected.program_id = Some("invalid".into());
+        assert!(selected.validate().is_err());
+        let mut bad_id = fixture["snapshot_v8_response"].clone();
+        bad_id["result"]["providers"]["rex"]["sessions"][0]["windows"][1]["blocks"][0]["program_id"] =
+            serde_json::json!("invalid");
+        assert!(decode_snapshot_response(&serde_json::to_vec(&bad_id).unwrap()).is_err());
+
         // Reject invalid status or agent tokens on RexBlock.
         let mut bad_status = v7_resp.clone();
         if let Some(rex_protocol::RexSnapshot::Available { sessions, .. }) =
@@ -6347,6 +6403,7 @@ mod tests {
             tab: None,
             block: open.block.clone(),
             host: None,
+            program_id: None,
             dimensions: dimensions(),
         };
         assert!(bad_shell.validated_target().is_err());

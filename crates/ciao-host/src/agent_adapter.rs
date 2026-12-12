@@ -312,6 +312,12 @@ pub(crate) trait AttachedAgentAdapter: Send + Sync {
 
     fn decode_event(&self, body: &[u8]) -> Result<NormalizedAdapterEvent, AgentProtocolError>;
 
+    /// Transient dialects that only need a frame grant can defer registration
+    /// until the event is known. An end event then needs no admission at all.
+    fn event_ready_frame(&self) -> Option<Value> {
+        None
+    }
+
     fn registered_frame(
         &self,
         session: &RegisteredAgentSession,

@@ -2313,19 +2313,30 @@ async fn ready_phase_rpc(
                 }
                 Ok(guard) => {
                     let capture_began = Instant::now();
-                    let include_rex_detection =
-                        request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V7;
-                    let include_rex = include_rex_detection
-                        || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V6;
+                    use crate::rex::catalog::CatalogDetail;
+                    let rex_detail = match request.method.as_str() {
+                        crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V8 => {
+                            Some(CatalogDetail::Programs)
+                        }
+                        crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V7 => {
+                            Some(CatalogDetail::Detection)
+                        }
+                        crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V6 => {
+                            Some(CatalogDetail::Basic)
+                        }
+                        _ => None,
+                    };
+                    let include_rex = rex_detail.is_some();
                     let include_folders = include_rex
                         || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V5;
                     let v4 = include_folders
                         || request.method == crate::host_protocol::METHOD_WORKSPACE_SNAPSHOT_V4;
                     let v3 = v4 || request.method == METHOD_WORKSPACE_SNAPSHOT_V3;
-                    let agents = request
-                        .params
-                        .tabs
-                        .then(|| state.agent_sessions.agent_tabs());
+                    let agents = if request.params.tabs {
+                        Some(state.agent_sessions.agent_tabs(include_rex).await)
+                    } else {
+                        None
+                    };
                     let capture = capture_snapshot_version(
                         &state.workspace,
                         agents.as_ref(),
@@ -2349,12 +2360,16 @@ async fn ready_phase_rpc(
                             }
                         },
                         async {
-                            if include_rex {
+                            if let Some(detail) = rex_detail {
                                 Some(
                                     crate::rex::catalog::snapshot(
                                         &state.workspace.rex,
                                         agents.as_ref(),
-                                        include_rex_detection && request.params.tabs,
+                                        if request.params.tabs {
+                                            detail
+                                        } else {
+                                            CatalogDetail::Basic
+                                        },
                                     )
                                     .await,
                                 )
@@ -4389,6 +4404,7 @@ fn spawn_terminal_child(
                 session.clone(),
                 block.clone(),
                 host.clone(),
+                None,
                 open.dimensions,
             )),
         });
@@ -4444,6 +4460,7 @@ fn spawn_terminal_child(
                 session,
                 block,
                 host,
+                open.program_id.clone(),
                 open.dimensions,
             ),
         ));
@@ -5851,6 +5868,7 @@ mod tests {
                 tab: None,
                 block: None,
                 host: None,
+                program_id: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,
@@ -7502,6 +7520,7 @@ mod tests {
                 tab: None,
                 block: None,
                 host: None,
+                program_id: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,
@@ -7621,6 +7640,7 @@ mod tests {
                 tab: Some("w0:t1".into()),
                 block: None,
                 host: None,
+                program_id: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,
@@ -7846,6 +7866,7 @@ mod tests {
                 tab: None,
                 block: None,
                 host: None,
+                program_id: None,
                 dimensions: Dimensions {
                     cols: 80,
                     rows: 24,

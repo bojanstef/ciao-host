@@ -116,12 +116,24 @@ pub(crate) struct RexSession {
     output_high_water: Arc<AtomicUsize>,
 }
 
+async fn program_matches(control: &mut RexControl, session: &str, block: &str, id: &str) -> bool {
+    let params = json!({"session_id": session, "block_id": block, "args": {}});
+    let Ok(proc) = control
+        .call(RexMethod::TerminalProcess, Some(params), RPC_TIMEOUT)
+        .await
+    else {
+        return false;
+    };
+    super::catalog::program_id(block, &proc).await.as_deref() == Some(id)
+}
+
 impl RexSession {
     pub(crate) async fn attach(
         config: RexConfig,
         session: String,
         block: String,
         host: String,
+        program_id: Option<String>,
         size: Dimensions,
     ) -> Result<Self, PtyError> {
         // 1. Open control WS as a Viewer (`kind: "app"`, `platform: "ios"`, `name: "Ciao"`).
@@ -138,6 +150,13 @@ impl RexSession {
             }
         };
         let resolved_session = resolved.session_id;
+        if let Some(id) = program_id.as_deref()
+            && (session != resolved_session
+                || !program_matches(&mut control, &session, &block, id).await)
+        {
+            control.close().await;
+            return Err(PtyError::SessionUnavailable);
+        }
 
         // 3. Request a single-use data ticket and open `/api/data`.
         let connect_reply = match control
@@ -275,6 +294,16 @@ impl RexSession {
                 }
             }
         };
+
+        if let Some(id) = program_id.as_deref()
+            && (block_closed_during_open
+                || saw_child_exited.is_some()
+                || !program_matches(&mut control, &session, &block, id).await)
+        {
+            close_ws_clean(data_ws).await;
+            control.close().await;
+            return Err(PtyError::SessionUnavailable);
+        }
 
         let mut first_screen_sanitizer = VtQuerySanitizer::new();
         let mut sanitized_first_screen = first_screen_sanitizer.push(&first_screen);
@@ -1822,8 +1851,10 @@ impl VtQuerySanitizer {
                             .and_then(|s| s.parse::<u32>().ok());
                         buf.push(b';');
                         match code {
-                            // Kitty DnD (OSC 72) and Kitty Clipboard (OSC 5522) always reply via write_pty.
-                            Some(72 | 5522) => {
+                            // Kitty DnD (72) and Clipboard (5522) reply via write_pty.
+                            // Rex already consumed the OSC 7577 resume report. Its command
+                            // and environment have no display role and must stay local.
+                            Some(72 | 5522 | 7577) => {
                                 self.state = SanitizerState::OscDrop {
                                     saw_esc: false,
                                     dropped: buf.len(),
@@ -2564,6 +2595,29 @@ mod tests {
     /// `block_owner_changed`, and (3) clean status-1000 close on both WebSockets on detach.
     #[tokio::test]
     async fn mock_rex_server_enforces_one_write_in_flight_reown_and_clean_close() {
+        exercise_mock_attach(MockProgram::Direct).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MockProgram {
+        Direct,
+        Live,
+        AlreadyExited,
+        ExitsDuringOpen,
+    }
+
+    #[tokio::test]
+    async fn selected_program_must_survive_both_connect_and_initial_capture() {
+        for program in [
+            MockProgram::AlreadyExited,
+            MockProgram::ExitsDuringOpen,
+            MockProgram::Live,
+        ] {
+            exercise_mock_attach(program).await;
+        }
+    }
+
+    async fn exercise_mock_attach(program: MockProgram) {
         use tokio::net::UnixListener;
         use tokio_tungstenite::accept_hdr_async;
         use tokio_tungstenite::tungstenite::handshake::server::{
@@ -2598,6 +2652,15 @@ mod tests {
 
         let (writes_tx, mut writes_rx) = mpsc::unbounded_channel::<String>();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel::<String>();
+        let live = json!({"foreground": {
+            "name":"codex", "pid":std::process::id(),
+            "user_id":nix::unistd::Uid::effective().as_raw()
+        }});
+        let selected = if program == MockProgram::Direct {
+            None
+        } else {
+            Some(super::super::catalog::program_id(BID, &live).await.unwrap())
+        };
 
         let server = tokio::spawn(async move {
             // Accept connection 1: control WS.
@@ -2632,6 +2695,7 @@ mod tests {
             let mut data_task: Option<JoinHandle<()>> = None;
             let mut in_flight_writes = 0_usize;
             let mut own_count = 0_usize;
+            let mut checked = 0;
 
             while let Some(Ok(frame)) = ctrl_ws.next().await {
                 match frame {
@@ -2664,7 +2728,20 @@ mod tests {
                                     }]
                                 }
                             }),
+                            "com.superlogical.terminal.process" => {
+                                assert_eq!(req["payload"]["block_id"], BID);
+                                checked += 1;
+                                if program == MockProgram::AlreadyExited
+                                    || (program == MockProgram::ExitsDuringOpen && checked == 2)
+                                {
+                                    json!({"last_exit":{"code":0}})
+                                } else {
+                                    live.clone()
+                                }
+                            }
                             "data.connect" => {
+                                assert!(program != MockProgram::AlreadyExited);
+                                assert_eq!(checked, usize::from(program != MockProgram::Direct));
                                 let listener_for_data = listener.clone();
                                 data_task = Some(tokio::spawn(async move {
                                     let (data_stream, _) =
@@ -2781,6 +2858,14 @@ mod tests {
             if let Some(t) = data_task {
                 t.await.unwrap();
             }
+            assert_eq!(
+                checked,
+                match program {
+                    MockProgram::Direct => 0,
+                    MockProgram::AlreadyExited => 1,
+                    MockProgram::ExitsDuringOpen | MockProgram::Live => 2,
+                }
+            );
         });
 
         let size = Dimensions {
@@ -2789,15 +2874,25 @@ mod tests {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let mut session = RexSession::attach(
+        let result = RexSession::attach(
             RexConfig::at(sock),
             SID.into(),
             BID.into(),
             HOST.into(),
+            selected,
             size,
         )
-        .await
-        .expect("attach to mock Rex server");
+        .await;
+        if matches!(
+            program,
+            MockProgram::AlreadyExited | MockProgram::ExitsDuringOpen
+        ) {
+            assert!(matches!(result, Err(PtyError::SessionUnavailable)));
+            server.await.unwrap();
+            assert!(writes_rx.try_recv().is_err());
+            return;
+        }
+        let mut session = result.expect("attach to mock Rex server");
 
         let first_screen = session.next_output().await.expect("first screen");
         assert_eq!(first_screen.bytes(), b"prompt$ ");
@@ -2862,6 +2957,15 @@ mod tests {
 
         assert_eq!(sanitize_all_at_once(stream), expected);
         assert_eq!(sanitize_byte_by_byte(stream), expected);
+    }
+
+    #[test]
+    fn sanitizer_drops_resume_reports_between_visible_bytes_even_across_frames() {
+        let stream = b"a\x1b]7577;payload\x07b\x1b]7577;other\x1b\\c\x1b]7577;\x07d";
+        assert_eq!(sanitize_byte_by_byte(stream), b"abcd");
+        let mut sanitizer = VtQuerySanitizer::new();
+        assert_eq!(sanitizer.push(b"x\x1b]7577;incomplete"), b"x");
+        assert!(sanitizer.finish().is_empty());
     }
 
     #[test]

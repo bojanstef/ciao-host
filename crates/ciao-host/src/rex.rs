@@ -1185,7 +1185,7 @@ mod tests {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
             loop {
                 if let RexSnapshot::Available { version, host, .. } =
-                    catalog::snapshot(config, None, false).await
+                    catalog::snapshot(config, None, catalog::CatalogDetail::Basic).await
                 {
                     return (version, host);
                 }
@@ -1223,7 +1223,7 @@ mod tests {
         let config = RexConfig::at(sock.clone());
 
         assert_eq!(
-            catalog::snapshot(&config, None, false).await,
+            catalog::snapshot(&config, None, catalog::CatalogDetail::Basic).await,
             RexSnapshot::NotRunning
         );
 
@@ -1269,7 +1269,8 @@ mod tests {
         let block2 = t1["block"].as_str().unwrap().to_owned();
         assert_ne!(block1, block2);
 
-        let RexSnapshot::Available { sessions, .. } = catalog::snapshot(&config, None, false).await
+        let RexSnapshot::Available { sessions, .. } =
+            catalog::snapshot(&config, None, catalog::CatalogDetail::Basic).await
         else {
             panic!("expected available catalog");
         };
@@ -1320,6 +1321,7 @@ mod tests {
             session_id.clone(),
             block1.clone(),
             host.clone(),
+            None,
             size_open,
         )
         .await
@@ -1392,7 +1394,7 @@ mod tests {
             if let RexSnapshot::Available {
                 sessions: v7_sessions,
                 ..
-            } = catalog::snapshot(&config, None, true).await
+            } = catalog::snapshot(&config, None, catalog::CatalogDetail::Detection).await
                 && let Some(blk) = v7_sessions
                     .iter()
                     .flat_map(|s| s.windows.iter())
@@ -1414,7 +1416,7 @@ mod tests {
         if let RexSnapshot::Available {
             sessions: v6_sessions,
             ..
-        } = catalog::snapshot(&config, None, false).await
+        } = catalog::snapshot(&config, None, catalog::CatalogDetail::Basic).await
         {
             let blk = v6_sessions
                 .iter()
@@ -1441,7 +1443,7 @@ mod tests {
         let RexSnapshot::Available {
             sessions: after_exit_sessions,
             ..
-        } = catalog::snapshot(&config, None, true).await
+        } = catalog::snapshot(&config, None, catalog::CatalogDetail::Detection).await
         else {
             panic!("expected available v7 catalog after exit");
         };
@@ -1592,6 +1594,7 @@ mod tests {
                 session_id.clone(),
                 block2.clone(),
                 host.clone(),
+                None,
                 size_open,
             )
             .await
@@ -1602,7 +1605,7 @@ mod tests {
         // 7. Restart Rex server on the same state-dir -> saved route survives restore!
         server.stop();
         assert_eq!(
-            catalog::snapshot(&config, None, false).await,
+            catalog::snapshot(&config, None, catalog::CatalogDetail::Basic).await,
             RexSnapshot::NotRunning
         );
 
@@ -1612,7 +1615,7 @@ mod tests {
 
         let RexSnapshot::Available {
             sessions: restored, ..
-        } = catalog::snapshot(&config, None, false).await
+        } = catalog::snapshot(&config, None, catalog::CatalogDetail::Basic).await
         else {
             panic!("expected catalog after restart");
         };
@@ -1627,6 +1630,7 @@ mod tests {
             session_id.clone(),
             block1.clone(),
             host.clone(),
+            None,
             size_open,
         )
         .await
@@ -1654,7 +1658,7 @@ mod tests {
         let RexSnapshot::Available {
             sessions: after_last_close,
             ..
-        } = catalog::snapshot(&config, None, false).await
+        } = catalog::snapshot(&config, None, catalog::CatalogDetail::Basic).await
         else {
             panic!("expected available catalog");
         };

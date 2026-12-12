@@ -282,6 +282,19 @@ impl TerminalRouteResolver {
         }
     }
 
+    pub(crate) async fn rex_reports(
+        &self,
+        probe: &dyn crate::agent_protocol::SharedCodexTuiProbe,
+    ) -> Option<crate::rex::route::ResumeIndex> {
+        timeout(
+            Duration::from_millis(1500),
+            crate::rex::route::ResumeIndex::scan(&self.workspace.rex, probe),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Resolves only from the authenticated local bridge PID. tmux wins when providers are
     /// nested so a conversation inside tmux opens its selected tmux pane.
     pub(crate) async fn resolve(&self, bridge_pid: u32) -> Option<AgentRouteProof> {

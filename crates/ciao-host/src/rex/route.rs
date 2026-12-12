@@ -4,11 +4,12 @@
 //! plus kernel PID start-time identity (`process::terminal_identity`). `REX_BLOCK` is used only as
 //! an ordering hint to check the likely block first and never bypasses the ancestry proof.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use serde_json::{Value, json};
 
 use crate::{
+    agent_protocol::{CodexResume, CodexThreadKey, SharedCodexTuiProbe},
     agent_route::RouteCheck,
     host_protocol::rex_protocol,
     process,
@@ -116,6 +117,154 @@ impl Proof {
     pub(crate) async fn label(&self, config: &RexConfig) -> Option<String> {
         block_label(config, &self.session, &self.block, &self.host).await
     }
+}
+
+/// One bounded observation, shared only within a single sweep. A second owner for the
+/// same thread makes that thread unusable for routing, irrespective of catalog order.
+#[derive(Default)]
+pub(crate) struct ResumeIndex(HashMap<CodexThreadKey, ResumeMatch>);
+
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) enum ResumeMatch {
+    Unique(Proof),
+    Conflict,
+}
+
+impl ResumeIndex {
+    pub(crate) fn record(&mut self, report: CodexResume, proof: Proof) {
+        let (key, candidate) = match report {
+            CodexResume::Shared(key) => (key, ResumeMatch::Unique(proof)),
+            CodexResume::Standalone(key) => (key, ResumeMatch::Conflict),
+        };
+        self.0
+            .entry(key)
+            .and_modify(|p| *p = ResumeMatch::Conflict)
+            .or_insert(candidate);
+    }
+
+    pub(crate) fn lookup(&self, key: CodexThreadKey) -> Option<&ResumeMatch> {
+        self.0.get(&key)
+    }
+
+    pub(crate) fn confirms(&self, key: CodexThreadKey, proof: &Proof) -> bool {
+        matches!(self.lookup(key), Some(ResumeMatch::Unique(held)) if held == proof)
+    }
+
+    pub(crate) async fn scan(config: &RexConfig, probe: &dyn SharedCodexTuiProbe) -> Option<Self> {
+        let mut control = match RexControl::connect(config, ClientRole::Cli).await {
+            Ok(control) => control,
+            Err(RexError::NotRunning) => return Some(Self::default()),
+            Err(_) => return None,
+        };
+        let result = Self::read(&mut control, probe).await;
+        control.close().await;
+        result
+    }
+
+    async fn read(control: &mut RexControl, probe: &dyn SharedCodexTuiProbe) -> Option<Self> {
+        let rex_protocol::RexSnapshot::Available {
+            host,
+            sessions,
+            omitted: 0,
+            ..
+        } = super::catalog::read_catalog(control, None, super::catalog::CatalogDetail::Basic)
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        let mut index = Self::default();
+        let mut blocks = Vec::new();
+        for session in sessions {
+            for window in session.windows {
+                for block in window.blocks {
+                    if blocks.len() == MAX_ROUTE_BLOCKS {
+                        return None;
+                    }
+                    blocks.push((session.id.clone(), block.id));
+                }
+            }
+        }
+        for (session, block) in blocks {
+            let params = json!({"session_id": session, "block_id": block, "args": {}});
+            let payload = control
+                .call(
+                    RexMethod::TerminalProgramResumeRecords,
+                    Some(params.clone()),
+                    RPC_TIMEOUT,
+                )
+                .await
+                .ok()?;
+            let records = payload.get("records")?.as_array()?;
+            if !records.iter().any(|r| {
+                r.get("program").and_then(Value::as_str) == Some("codex")
+                    && r.get("source").is_none()
+            }) {
+                continue;
+            }
+            // Multiple reports in a single block, trust-rule rewrites and unknown sources
+            // cannot prove which program is active. Never inspect environment values.
+            let [record] = records.as_slice() else {
+                return None;
+            };
+            let proc = control
+                .call(RexMethod::TerminalProcess, Some(params), RPC_TIMEOUT)
+                .await
+                .ok()?;
+            let Some(pid) = live_report_owner(record, &proc) else {
+                continue;
+            };
+            let child_pid = extract_child_pid(&proc)?;
+            let bridge_identity = process::terminal_identity(pid).await?;
+            let child_identity = process::terminal_identity(child_pid).await?;
+            let Some(report) = probe
+                .reported_thread(pid, record.get("command")?.as_array()?)
+                .await
+            else {
+                continue;
+            };
+            if !process::descends_from(pid, child_pid).await
+                || process::terminal_identity(pid).await? != bridge_identity
+                || process::terminal_identity(child_pid).await? != child_identity
+            {
+                return None;
+            }
+            index.record(
+                report,
+                Proof {
+                    session,
+                    block,
+                    host: host.clone(),
+                    bridge_pid: pid,
+                    bridge_identity,
+                    child_pid,
+                    child_identity,
+                },
+            );
+        }
+        Some(index)
+    }
+}
+
+fn live_report_owner(record: &Value, proc: &Value) -> Option<u32> {
+    let foreground = proc.get("foreground")?;
+    let owner = record.get("owner")?;
+    let pid = u32::try_from(owner.get("pid")?.as_u64()?).ok()?;
+    (pid > 0
+        && i32::try_from(pid).is_ok()
+        && !super::process_has_exited(proc)
+        && record.get("program")?.as_str()? == "codex"
+        && record.get("chosen")?.as_bool()?
+        && record.get("source").is_none()
+        && record.get("reported_command").is_none()
+        && owner.get("name")?.as_str()? == "codex"
+        && foreground.get("pid")?.as_u64()? == u64::from(pid)
+        && foreground.get("name")?.as_str()? == "codex"
+        && foreground.get("user_id")?.as_u64()?
+            == u64::from(nix::unistd::Uid::effective().as_raw())
+        && foreground.get("path")?.as_str()?
+            == record.get("command")?.as_array()?.first()?.as_str()?)
+    .then_some(pid)
 }
 
 async fn find_on_control(
@@ -384,8 +533,77 @@ async fn rex_block_env_hint(pid: u32) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_proof(pid: u32) -> Proof {
+    Proof {
+        session: "session:00000000-0000-7000-8000-000000000001".into(),
+        block: "block:00000000-0000-7000-8000-000000000002".into(),
+        host: "00000000-0000-7000-8000-000000000000".into(),
+        bridge_pid: pid,
+        bridge_identity: "tui-incarnation".into(),
+        child_pid: pid,
+        child_identity: "child-incarnation".into(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_owner_is_a_live_same_user_foreground_codex_and_never_a_detection() {
+        let record = json!({
+            "program": "codex", "chosen": true, "owner": {"name":"codex","pid":42},
+            "command":["/fixture/codex", "resume", "00000000-0000-7000-8000-000000000010"],
+            "untrusted_reason":"no_rule"
+        });
+        let proc = json!({"foreground":{"pid":42,"name":"codex","path":"/fixture/codex",
+            "user_id":nix::unistd::Uid::effective().as_raw()}});
+        assert_eq!(live_report_owner(&record, &proc), Some(42));
+        for (field, value) in [
+            ("source", json!("detected")),
+            ("source", json!("future")),
+            ("reported_command", json!([])),
+            ("chosen", json!(false)),
+            ("program", json!("other")),
+            ("owner", json!({"name":"codex","pid":43})),
+            ("owner", json!({"name":"sh","pid":42})),
+        ] {
+            let mut invalid = record.clone();
+            invalid[field] = value;
+            assert!(live_report_owner(&invalid, &proc).is_none());
+        }
+        for (field, value) in [
+            ("name", json!("sh")),
+            ("pid", json!(43)),
+            ("user_id", json!(u64::MAX)),
+            ("path", json!("/different/codex")),
+        ] {
+            let mut invalid = proc.clone();
+            invalid["foreground"][field] = value;
+            assert!(live_report_owner(&record, &invalid).is_none());
+        }
+        let mut exited = proc;
+        exited["last_exit"] = json!({"code":0});
+        assert!(live_report_owner(&record, &exited).is_none());
+    }
+
+    #[test]
+    fn duplicate_reports_are_conflicts_even_when_one_owner_is_standalone() {
+        let key = CodexThreadKey::parse("00000000-0000-7000-8000-000000000010").unwrap();
+        let other = CodexThreadKey::parse("00000000-0000-7000-8000-000000000011").unwrap();
+        for last in [CodexResume::Shared(key), CodexResume::Standalone(key)] {
+            let mut index = ResumeIndex::default();
+            let proof = fixture_proof(42);
+            index.record(CodexResume::Shared(key), proof.clone());
+            assert!(index.confirms(key, &proof));
+            assert_eq!(index.lookup(other), None);
+            let mut second = fixture_proof(43);
+            second.block = "block:00000000-0000-7000-8000-000000000003".into();
+            index.record(last, second);
+            index.record(CodexResume::Shared(key), proof);
+            assert_eq!(index.lookup(key), Some(&ResumeMatch::Conflict));
+        }
+    }
 
     #[tokio::test]
     async fn check_separates_unanswered_from_disproved() {

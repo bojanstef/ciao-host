@@ -27,13 +27,14 @@ use crate::{
         AGENT_PROTOCOL_VERSION, AgentAdapterMetadata, AgentCapabilities, AgentCommand,
         AgentDeltaChange, AgentModelOption, AgentProtocolError, AgentServerFrame,
         AgentSessionDelta, AgentSessionDescriptor, AgentSessionList, AgentSessionSnapshot,
-        CommandCapabilities, CommandReceipt, ContractFuture, DriftNote, MAX_COMMAND_RECEIPTS,
-        MAX_PENDING_INTERACTIONS, MAX_RECENT_PROMPT_BYTES, MAX_RETAINED_TEXT_BYTES,
-        MAX_TIMELINE_PAGE_BYTES, MAX_TIMELINE_PAGE_ENTRIES, NotificationFacts, Observation,
-        PendingInteraction, RouteSource, SharedCodexTuiProbe, SharedTuiLookup,
-        TRUNCATION_BODY_AVAILABLE, TerminalFallback, TimelineBody, TimelineEntry, TimelinePage,
-        TimelineWindow, Truncation, TurnState, bounded_session_list, encoded_frame_len,
-        fit_entry_alone, fit_entry_to_frame, fit_snapshot_to_frame, valid_opaque_id, valid_token,
+        CodexThreadKey, CommandCapabilities, CommandReceipt, ContractFuture, DriftNote,
+        MAX_COMMAND_RECEIPTS, MAX_PENDING_INTERACTIONS, MAX_RECENT_PROMPT_BYTES,
+        MAX_RETAINED_TEXT_BYTES, MAX_TIMELINE_PAGE_BYTES, MAX_TIMELINE_PAGE_ENTRIES,
+        NotificationFacts, Observation, PendingInteraction, RouteSource, SharedCodexTuiProbe,
+        SharedTuiLookup, TRUNCATION_BODY_AVAILABLE, TerminalFallback, TimelineBody, TimelineEntry,
+        TimelinePage, TimelineWindow, Truncation, TurnState, bounded_session_list,
+        encoded_frame_len, fit_entry_alone, fit_entry_to_frame, fit_snapshot_to_frame,
+        valid_opaque_id, valid_token,
     },
     agent_route::{
         AgentRouteProof, AgentSighting, AgentTerminalPlan, RouteCheck, RouteContinuity,
@@ -306,6 +307,7 @@ struct SessionFence {
     process_id: u32,
     route_source: RouteSource,
     workspace_path: Option<String>,
+    shared_thread: Option<CodexThreadKey>,
 }
 
 impl SessionFence {
@@ -320,10 +322,81 @@ impl SessionFence {
             process_id: session.process_id,
             route_source: session.route_source,
             workspace_path: session.workspace_path.clone(),
+            shared_thread: if session.route_source == RouteSource::SharedCodexWorkspace
+                && session.compatible
+            {
+                CodexThreadKey::parse(&session.upstream_identity)
+            } else {
+                None
+            },
         }
     }
+
+    /// Only an authenticated standalone PID can establish a Rex route by ancestry alone.
+    fn permits_pid_proof(&self, proof: &AgentRouteProof) -> bool {
+        self.route_source == RouteSource::DirectProcess || !matches!(proof, AgentRouteProof::Rex(_))
+    }
+
     fn matches(&self, session: &LiveSession) -> bool {
         *self == Self::capture(session)
+    }
+}
+
+/// Scoped to a single recovery or validation pass. An open or preview always starts fresh.
+#[derive(Default)]
+struct SharedRouteScan {
+    reports: tokio::sync::OnceCell<Option<crate::rex::route::ResumeIndex>>,
+    workspaces: HashMap<String, SharedTuiLookup>,
+}
+
+impl SharedRouteScan {
+    async fn reports(
+        &self,
+        supervisor: &AgentSessionSupervisor,
+    ) -> Option<&crate::rex::route::ResumeIndex> {
+        self.reports
+            .get_or_init(|| {
+                supervisor
+                    .routes
+                    .rex_reports(supervisor.shared_tui_probe.as_ref())
+            })
+            .await
+            .as_ref()
+    }
+
+    async fn workspace(
+        &mut self,
+        supervisor: &AgentSessionSupervisor,
+        fence: &SessionFence,
+    ) -> SharedTuiLookup {
+        let Some(path) = fence.workspace_path.as_deref() else {
+            return SharedTuiLookup::None;
+        };
+        if let Some(result) = self.workspaces.get(path) {
+            return *result;
+        }
+        let result = supervisor
+            .shared_tui_probe
+            .unique_tui_for_workspace(Path::new(path))
+            .await;
+        self.workspaces.insert(path.to_owned(), result);
+        result
+    }
+
+    async fn check_rex(
+        &self,
+        supervisor: &AgentSessionSupervisor,
+        fence: &SessionFence,
+        proof: &crate::rex::route::Proof,
+    ) -> RouteCheck {
+        let Some(key) = fence.shared_thread else {
+            return RouteCheck::Disproved;
+        };
+        match self.reports(supervisor).await {
+            None => RouteCheck::Unanswered,
+            Some(index) if index.confirms(key, proof) => RouteCheck::Current,
+            Some(_) => RouteCheck::Disproved,
+        }
     }
 }
 
@@ -2370,28 +2443,55 @@ impl AgentSessionSupervisor {
         }
     }
 
-    pub(crate) fn end_observed_session(&self, session_id: &str, process_generation: u64) {
+    /// Capture the *current* observer before waiting for the event frame. An end-only
+    /// connection must never create, refresh or supersede a registration. The nonce
+    /// includes the authenticated producer's PID and start fingerprint.
+    pub(crate) fn current_observer(
+        &self,
+        registration: &NormalizedRegistration,
+    ) -> Option<RegisteredAgentSession> {
+        let inner = self.inner.lock();
+        let (id, generation, epoch) = self
+            .metadata
+            .lock()
+            .mapping_for_process(&registration.upstream_identity, &registration.process_nonce)?;
+        let session = inner.sessions.get(&id)?;
+        (session.adapter_active
+            && session.bridge_sender.is_none()
+            && session.process_id == registration.process_id
+            && session.route_source == registration.route_source
+            && session.snapshot.topology == registration.topology
+            && session.snapshot.adapter.family == registration.adapter_family
+            && session.snapshot.process_generation == generation
+            && session.snapshot.snapshot_epoch == epoch)
+            .then(|| SessionFence::capture(session).registered)
+    }
+
+    pub(crate) fn end_observed_session(&self, registered: &RegisteredAgentSession) {
+        let session_id = &registered.session_id;
         let mut inner = self.inner.lock();
-        let (route_id, source) = {
+        let (route_id, retire) = {
             let Some(session) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            if session.bridge_sender.is_some()
-                || session.snapshot.process_generation != process_generation
+            if !session.adapter_active
+                || session.bridge_sender.is_some()
+                || session.snapshot.process_generation != registered.process_generation
+                || session.bridge_disconnect_token != registered.disconnect_token
             {
                 return;
             }
             session.adapter_active = false;
             let route_id = session.route_id.take();
             downgrade_session(session, "session_ended");
-            (route_id, session.route_source)
+            (route_id, session.snapshot.adapter.family == "Codex")
         };
         if let Some(route_id) = route_id {
             inner.routes.remove(&route_id);
         }
-        // A shared server can outlive every TUI. Reclaim the ended thread now, while
-        // retaining its stopped verdict for Live Activities just as on process exit.
-        if source == RouteSource::SharedCodexWorkspace {
+        // Either Codex producer can outlive an individual thread. Preserve the
+        // stopped verdict and metadata for resume, never an ended Codex row.
+        if retire {
             inner.sessions.remove(session_id);
         }
         record_ended_verdict(&mut inner.ended, session_id);
@@ -2470,19 +2570,25 @@ impl AgentSessionSupervisor {
         {
             return None;
         }
-        if self.routes.check(&record.proof).await != RouteCheck::Current {
+        // A fresh Rex report scan has already checked this block, both process
+        // incarnations and their ancestry. Capture checks again after reading the screen.
+        let checked_rex = fence.route_source == RouteSource::SharedCodexWorkspace
+            && matches!(record.proof, AgentRouteProof::Rex(_));
+        if !checked_rex
+            && (self.routes.check(&record.proof).await != RouteCheck::Current
+                || !self
+                    .verify_shared_route_at_use(route_id, &record, &fence)
+                    .await
+                || !self.route_record_is_current(route_id, &record))
+        {
             return None;
         }
         if !self
-            .verify_shared_route_at_use(route_id, &record, &fence)
-            .await
-            || !self.route_record_is_current(route_id, &record)
-            || !self
-                .inner
-                .lock()
-                .sessions
-                .get(&record.session_id)
-                .is_some_and(|s| fence.matches(s))
+            .inner
+            .lock()
+            .sessions
+            .get(&record.session_id)
+            .is_some_and(|s| fence.matches(s))
         {
             return None;
         }
@@ -2632,8 +2738,7 @@ impl AgentSessionSupervisor {
                 })
     }
 
-    /// Re-verifies at open/preview time that a shared-daemon Codex session's workspace still has
-    /// exactly one live interactive Codex TUI and that it matches the held route's PID.
+    /// A held route needs fresh evidence from the same source at open and preview time.
     async fn verify_shared_route_at_use(
         &self,
         route_id: &str,
@@ -2643,15 +2748,15 @@ impl AgentSessionSupervisor {
         if fence.route_source != RouteSource::SharedCodexWorkspace {
             return true;
         }
-        let Some(workspace) = fence.workspace_path.as_deref() else {
-            self.downgrade_if_current(route_id, fence, "route_invalidated");
-            return false;
-        };
-        match self
-            .shared_tui_probe
-            .unique_tui_for_workspace(Path::new(workspace))
-            .await
-        {
+        let mut scan = SharedRouteScan::default();
+        if let AgentRouteProof::Rex(proof) = &record.proof {
+            let verdict = scan.check_rex(self, fence, proof).await;
+            if verdict == RouteCheck::Disproved {
+                self.downgrade_if_current(route_id, fence, "route_invalidated");
+            }
+            return verdict == RouteCheck::Current;
+        }
+        match scan.workspace(self, fence).await {
             SharedTuiLookup::Unique(pid) if pid == record.proof.bridge_pid() => true,
             SharedTuiLookup::Ambiguous => {
                 self.downgrade_if_current(route_id, fence, "codex_shared_cwd_ambiguous");
@@ -2777,34 +2882,39 @@ impl AgentSessionSupervisor {
                 })
                 .collect()
         };
-        // Scan each distinct shared Codex workspace at most once per sweep.
-        let mut shared_workspaces: HashMap<String, SharedTuiLookup> = HashMap::new();
-        for (_, _, fence) in &records {
-            if fence.route_source == RouteSource::SharedCodexWorkspace
-                && let Some(workspace) = fence.workspace_path.as_deref()
-                && !shared_workspaces.contains_key(workspace)
-            {
-                let lookup = self
-                    .shared_tui_probe
-                    .unique_tui_for_workspace(Path::new(workspace))
-                    .await;
-                shared_workspaces.insert(workspace.to_owned(), lookup);
-            }
-        }
+        let mut scan = SharedRouteScan::default();
         let mut checks = JoinSet::new();
         for (route_id, record, fence) in records {
             let target_pid = match fence.route_source {
                 RouteSource::DirectProcess => fence.process_id,
                 RouteSource::SharedCodexWorkspace => {
-                    let lookup = fence
-                        .workspace_path
-                        .as_deref()
-                        .and_then(|ws| shared_workspaces.get(ws).copied())
-                        .unwrap_or(SharedTuiLookup::None);
-                    match lookup {
+                    if let AgentRouteProof::Rex(proof) = &record.proof {
+                        match scan.check_rex(self, &fence, proof).await {
+                            RouteCheck::Current => {
+                                self.inner.lock().unanswered_routes.remove(&route_id);
+                            }
+                            RouteCheck::Disproved => {
+                                self.downgrade_if_current(&route_id, &fence, "route_invalidated")
+                            }
+                            RouteCheck::Unanswered => {
+                                if !self.unanswered_window_open(&route_id, &fence) {
+                                    self.downgrade_if_current(
+                                        &route_id,
+                                        &fence,
+                                        "route_unanswered",
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    match scan.workspace(self, &fence).await {
                         SharedTuiLookup::Unique(pid) if pid == record.proof.bridge_pid() => pid,
                         SharedTuiLookup::Unique(new_pid) => {
-                            match resolve(new_pid).await {
+                            match resolve(new_pid)
+                                .await
+                                .filter(|p| fence.permits_pid_proof(p))
+                            {
                                 Some(proof) => {
                                     self.replace_route_if_current(&route_id, &fence, proof);
                                 }
@@ -2859,7 +2969,10 @@ impl AgentSessionSupervisor {
                 RouteCheck::Disproved => {
                     // Re-resolve now rather than publish `unavailable` and wait for recovery:
                     // an Orca relaunch disproves every held proof while every pane lives on.
-                    match resolve(target_pid).await {
+                    match resolve(target_pid)
+                        .await
+                        .filter(|p| fence.permits_pid_proof(p))
+                    {
                         Some(proof) => self.replace_route_if_current(&route_id, &fence, proof),
                         None => self.downgrade_if_current(&route_id, &fence, "route_invalidated"),
                     }
@@ -2890,8 +3003,9 @@ impl AgentSessionSupervisor {
                 .map(|(session_id, _)| session_id.clone())
                 .collect()
         };
+        let mut scan = SharedRouteScan::default();
         for session_id in candidates {
-            self.refresh_route(&session_id).await;
+            self.refresh_route_in(&session_id, &mut scan).await;
         }
     }
 
@@ -2900,15 +3014,43 @@ impl AgentSessionSupervisor {
     /// thing that lets a terminal attached from the Hosts tab offer the controls a terminal
     /// opened at an agent route already offers.
     ///
-    /// Read off `routes`, which `revalidate_live_routes` clears of a disproved route at once and
-    /// of an unanswered one after `ROUTE_UNANSWERED_WINDOW`. So a pane can stay annotated for
-    /// that window while its provider cannot answer. Opening it still requires fresh proof.
-    /// Missing and conflicting proofs both leave the tab unannotated. A shared server can
-    /// have several conversations in one workspace, and a tmux window can have several panes.
-    pub(crate) fn agent_tabs(&self) -> AgentTabIndex {
+    /// A shared Codex TUI can switch threads while the same process stays alive. Before
+    /// merging Home rows, confirm its report again, even within the unanswered grace period.
+    /// An incomplete answer leaves the terminal independently accessible.
+    pub(crate) async fn agent_tabs(&self, include_rex: bool) -> AgentTabIndex {
+        let needs_reports = include_rex
+            && self.inner.lock().routes.values().any(|record| {
+                record.route_source == RouteSource::SharedCodexWorkspace
+                    && matches!(record.proof, AgentRouteProof::Rex(_))
+            });
+        let reports = if needs_reports {
+            self.routes
+                .rex_reports(self.shared_tui_probe.as_ref())
+                .await
+        } else {
+            None
+        };
         let inner = self.inner.lock();
         let mut owners = HashMap::new();
         for route in inner.routes.values() {
+            if let AgentRouteProof::Rex(proof) = &route.proof {
+                if !include_rex {
+                    continue;
+                }
+                if route.route_source == RouteSource::SharedCodexWorkspace
+                    && !inner
+                        .sessions
+                        .get(&route.session_id)
+                        .and_then(|s| SessionFence::capture(s).shared_thread)
+                        .is_some_and(|key| {
+                            reports
+                                .as_ref()
+                                .is_some_and(|index| index.confirms(key, proof))
+                        })
+                {
+                    continue;
+                }
+            }
             if let Some(key) = route.proof.tab_key() {
                 owners
                     .entry(key)
@@ -2929,16 +3071,25 @@ impl AgentSessionSupervisor {
     }
 
     async fn refresh_route(&self, session_id: &str) {
+        self.refresh_route_in(session_id, &mut SharedRouteScan::default())
+            .await;
+    }
+
+    async fn refresh_route_in(&self, session_id: &str, scan: &mut SharedRouteScan) {
         let routes = self.routes.clone();
-        self.refresh_route_with(session_id, |pid| {
+        self.refresh_route_with(session_id, scan, |pid| {
             let routes = routes.clone();
             async move { routes.resolve(pid).await }
         })
         .await;
     }
 
-    async fn refresh_route_with<R, RFut>(&self, session_id: &str, resolve: R)
-    where
+    async fn refresh_route_with<R, RFut>(
+        &self,
+        session_id: &str,
+        scan: &mut SharedRouteScan,
+        resolve: R,
+    ) where
         R: FnOnce(u32) -> RFut,
         RFut: std::future::Future<Output = Option<AgentRouteProof>>,
     {
@@ -2967,23 +3118,30 @@ impl AgentSessionSupervisor {
                 "durable_context_unavailable",
             ),
             RouteSource::SharedCodexWorkspace => {
-                let Some(workspace) = route_fence.workspace_path.as_deref() else {
+                if let Some(key) = route_fence.shared_thread
+                    && let Some(index) = scan.reports(self).await
+                    && let Some(candidate) = index.lookup(key)
+                {
                     self.commit_route_refresh_with_reason(
                         session_id,
                         &route_fence,
                         expected_route.as_deref(),
-                        None,
-                        "durable_context_unavailable",
+                        match candidate {
+                            crate::rex::route::ResumeMatch::Unique(proof) => {
+                                Some(AgentRouteProof::Rex(proof.clone()))
+                            }
+                            crate::rex::route::ResumeMatch::Conflict => None,
+                        },
+                        "codex_rex_unconfirmed",
                     );
                     return;
-                };
-                match self
-                    .shared_tui_probe
-                    .unique_tui_for_workspace(Path::new(workspace))
-                    .await
-                {
+                }
+                match scan.workspace(self, &route_fence).await {
                     SharedTuiLookup::Unique(tui_pid) => {
-                        (resolve(tui_pid).await, "durable_context_unavailable")
+                        let proof = resolve(tui_pid)
+                            .await
+                            .filter(|p| route_fence.permits_pid_proof(p));
+                        (proof, "durable_context_unavailable")
                     }
                     SharedTuiLookup::Ambiguous => (None, "codex_shared_cwd_ambiguous"),
                     SharedTuiLookup::None => (None, "durable_context_unavailable"),
@@ -5557,7 +5715,7 @@ mod tests {
         assert_eq!(s.snapshot(&first.session_id).unwrap().turn, working);
         assert!(s.session_for_route(&route).is_some());
 
-        s.end_observed_session(&second.session_id, second.process_generation);
+        s.end_observed_session(&second);
         assert_eq!(s.active_count(), 1);
         assert_eq!(s.ended_session_ids(), HashSet::from([second.session_id]));
         assert_eq!(s.list().sessions.len(), 1);
@@ -5576,9 +5734,12 @@ mod tests {
         let second = s.register_observer(b).await.unwrap();
         install_fixture_route(&s, &first);
         install_fixture_route(&s, &second);
-        assert!(s.agent_tabs().is_empty());
-        s.end_observed_session(&second.session_id, second.process_generation);
-        assert_eq!(s.agent_tabs().values().next(), Some(&first.session_id));
+        assert!(s.agent_tabs(true).await.is_empty());
+        s.end_observed_session(&second);
+        assert_eq!(
+            s.agent_tabs(true).await.values().next(),
+            Some(&first.session_id)
+        );
     }
 
     #[tokio::test]
@@ -5617,6 +5778,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_codex_rex_requires_a_registered_unique_report_even_in_a_unique_directory() {
+        use crate::{
+            agent_protocol::CodexResume,
+            rex::route::{ResumeIndex, fixture_proof},
+        };
+        let tmp = tempdir().unwrap();
+        let mut config = WorkspaceConfig::with_binary_dirs(Vec::new());
+        config.rex = crate::rex::RexConfig::at(tmp.path().join("absent.sock"));
+        let probe = FixedSharedTuiProbe::new(SharedTuiLookup::Unique(42));
+        let s = AgentSessionSupervisor::load(&tmp.path().join("metadata.json"), config)
+            .unwrap()
+            .with_shared_tui_probe(probe.clone());
+        let mut reg = shared_codex_registration("/synthetic/worktree");
+        reg.upstream_identity = "00000000-0000-7000-8000-000000000010".into();
+        let key = CodexThreadKey::parse(&reg.upstream_identity).unwrap();
+        let registered = s.register_new(reg, None).unwrap();
+        let id = &registered.session_id;
+        let proof = fixture_proof(42);
+        let mut index = ResumeIndex::default();
+        index.record(
+            CodexResume::Shared(
+                CodexThreadKey::parse("00000000-0000-7000-8000-000000000011").unwrap(),
+            ),
+            proof.clone(),
+        );
+        let mut scan = SharedRouteScan::default();
+        assert!(scan.reports.set(Some(index)).is_ok());
+        s.refresh_route_with(id, &mut scan, |_| async {
+            Some(AgentRouteProof::Rex(proof.clone()))
+        })
+        .await;
+        assert!(s.snapshot(id).unwrap().terminal_fallback.route_id.is_none());
+        probe.set(SharedTuiLookup::Ambiguous);
+        for preview in [false, true] {
+            let mut index = ResumeIndex::default();
+            index.record(CodexResume::Shared(key), proof.clone());
+            let mut scan = SharedRouteScan::default();
+            assert!(scan.reports.set(Some(index)).is_ok());
+            s.refresh_route_with(id, &mut scan, |_| async {
+                panic!("a report needs no directory")
+            })
+            .await;
+            let route = s.snapshot(id).unwrap().terminal_fallback.route_id.unwrap();
+            assert_eq!(
+                s.inner.lock().routes[&route].proof,
+                AgentRouteProof::Rex(proof.clone())
+            );
+            assert!(s.agent_tabs(true).await.is_empty());
+            // The synthetic report existed only during the lookup. The absent provider
+            // at use must withdraw the route before opening or even previewing a block.
+            if preview {
+                assert!(s.preview_target_for_route(&route).await.is_none());
+            } else {
+                assert!(
+                    s.terminal_plan_with(&route, id, registered.process_generation, |_| async {
+                        panic!("stale report must fail before attach")
+                    })
+                    .await
+                    .is_none()
+                );
+            }
+            assert!(s.session_for_route(&route).is_none());
+        }
+        let mut index = ResumeIndex::default();
+        index.record(CodexResume::Shared(key), proof);
+        index.record(CodexResume::Shared(key), fixture_proof(64));
+        let mut scan = SharedRouteScan::default();
+        assert!(scan.reports.set(Some(index)).is_ok());
+        s.refresh_route_with(id, &mut scan, |_| async {
+            panic!("ambiguous reports must not fall back")
+        })
+        .await;
+        let fallback = s.snapshot(id).unwrap().terminal_fallback;
+        assert!(fallback.route_id.is_none());
+        assert_eq!(
+            fallback.availability_reason.as_deref(),
+            Some("codex_rex_unconfirmed")
+        );
+    }
+
+    #[tokio::test]
     async fn shared_codex_routes_only_when_workspace_has_a_unique_live_tui() {
         let tmp = tempdir().unwrap();
         let probe = FixedSharedTuiProbe::new(SharedTuiLookup::None);
@@ -5631,9 +5873,13 @@ mod tests {
             .unwrap();
 
         // 0 live TUIs -> settled unavailable without calling provider resolver.
-        s.refresh_route_with(&registered.session_id, |_| async {
-            panic!("provider resolver must not be called when no unique TUI exists");
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |_| async {
+                panic!("provider resolver must not be called when no unique TUI exists");
+            },
+        )
         .await;
         let snap = s.snapshot(&registered.session_id).unwrap();
         assert_eq!(snap.terminal_fallback.continuity, "unavailable");
@@ -5644,9 +5890,13 @@ mod tests {
 
         // 2 live TUIs -> ambiguous refusal.
         probe.set(SharedTuiLookup::Ambiguous);
-        s.refresh_route_with(&registered.session_id, |_| async {
-            panic!("provider resolver must not be called when workspace is ambiguous");
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |_| async {
+                panic!("provider resolver must not be called when workspace is ambiguous");
+            },
+        )
         .await;
         let snap = s.snapshot(&registered.session_id).unwrap();
         assert_eq!(snap.terminal_fallback.continuity, "unavailable");
@@ -5658,10 +5908,14 @@ mod tests {
         // 1 unique live TUI -> resolves against that TUI's PID (not the app-server PID).
         let tui_pid = std::process::id().saturating_add(10);
         probe.set(SharedTuiLookup::Unique(tui_pid));
-        s.refresh_route_with(&registered.session_id, |pid| async move {
-            assert_eq!(pid, tui_pid);
-            Some(core_proof_for(pid, "codex-tab"))
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |pid| async move {
+                assert_eq!(pid, tui_pid);
+                Some(core_proof_for(pid, "codex-tab"))
+            },
+        )
         .await;
         let snap = s.snapshot(&registered.session_id).unwrap();
         assert_eq!(snap.terminal_fallback.continuity, "workspace_only");
@@ -5682,9 +5936,11 @@ mod tests {
         let registered = s
             .register_new(shared_codex_registration("/synthetic/repo-b"), None)
             .unwrap();
-        s.refresh_route_with(&registered.session_id, |pid| async move {
-            Some(core_proof_for(pid, "tab-1"))
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |pid| async move { Some(core_proof_for(pid, "tab-1")) },
+        )
         .await;
         let route = s
             .snapshot(&registered.session_id)
@@ -5713,9 +5969,11 @@ mod tests {
 
         // Second TUI closes -> unique again -> route recovers; then sweep catches new ambiguity.
         probe.set(SharedTuiLookup::Unique(tui_pid));
-        s.refresh_route_with(&registered.session_id, |pid| async move {
-            Some(core_proof_for(pid, "tab-1"))
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |pid| async move { Some(core_proof_for(pid, "tab-1")) },
+        )
         .await;
         assert!(
             s.snapshot(&registered.session_id)
@@ -5750,9 +6008,11 @@ mod tests {
         let registered = s
             .register_new(shared_codex_registration("/synthetic/repo-c"), None)
             .unwrap();
-        s.refresh_route_with(&registered.session_id, |pid| async move {
-            Some(core_proof_for(pid, "old-tab"))
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |pid| async move { Some(core_proof_for(pid, "old-tab")) },
+        )
         .await;
         let old_route = s
             .snapshot(&registered.session_id)
@@ -5797,9 +6057,11 @@ mod tests {
         let registered = s
             .register_new(shared_codex_registration("/synthetic/repo-d"), None)
             .unwrap();
-        s.refresh_route_with(&registered.session_id, |pid| async move {
-            Some(core_proof_for(pid, "tab-d"))
-        })
+        s.refresh_route_with(
+            &registered.session_id,
+            &mut SharedRouteScan::default(),
+            |pid| async move { Some(core_proof_for(pid, "tab-d")) },
+        )
         .await;
         let route = s
             .snapshot(&registered.session_id)
@@ -6742,7 +7004,7 @@ mod tests {
         assert!(supervisor.ended_session_ids().is_empty());
 
         // The vendor announcing the end is a verdict as well, while the row stays listed.
-        supervisor.end_observed_session(&returned.session_id, returned.process_generation);
+        supervisor.end_observed_session(&returned);
         assert!(
             supervisor
                 .ended_session_ids()
@@ -6919,7 +7181,7 @@ mod tests {
         assert_eq!(after.timeline_window.entries.len(), 1);
         assert_eq!(supervisor.active_count(), 1);
 
-        supervisor.end_observed_session(&second.session_id, second.process_generation);
+        supervisor.end_observed_session(&second);
         assert_eq!(supervisor.active_count(), 0);
         let ended = supervisor.snapshot(&second.session_id).unwrap();
         assert_eq!(ended.observation.coverage, "stale");
