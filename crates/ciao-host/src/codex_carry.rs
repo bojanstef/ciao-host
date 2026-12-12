@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 
 use crate::agent_protocol::{VendorVersionState, classify_vendor_version};
 
-pub(crate) const VERDICT_FILE_NAME: &str = "codex-carry.json";
+const VERDICT_FILE_NAME: &str = "codex-carry.json";
 // Revision 2 includes native thread creation in the required client methods.
 const VERDICT_FILE_VERSION: u8 = 2;
 const MAX_VERDICT_BYTES: u64 = 16 * 1024;
@@ -582,51 +582,75 @@ impl Drop for ScratchDir {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BinaryIdentity {
-    pub(crate) path: String,
-    pub(crate) size: u64,
-    pub(crate) mtime: u64,
-    pub(crate) sha256: String,
+struct BinaryIdentity {
+    path: String,
+    size: u64,
+    mtime: u64,
+    sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CarryVerdict {
-    pub(crate) v: u8,
+struct CarryVerdict {
+    v: u8,
     /// The vendor version this verdict judged.
-    pub(crate) version: String,
-    pub(crate) binary: BinaryIdentity,
+    version: String,
+    binary: BinaryIdentity,
     /// Whether every read-set field matched the embedded pin extract.
-    pub(crate) carried: bool,
+    carried: bool,
     /// The pins-file names of the read-set fields that differed, when any did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) changed: Vec<String>,
+    changed: Vec<String>,
     /// The fresh extract's whole-protocol digest, for the human reading the file.
-    pub(crate) schema_digest: String,
-    pub(crate) checked_at: u64,
+    schema_digest: String,
+    checked_at: u64,
 }
 
 fn verdict_path(run_dir: &Path) -> PathBuf {
     run_dir.join(VERDICT_FILE_NAME)
 }
 
-/// Loads a persisted verdict, tolerantly: missing, oversized, malformed, or wrong-version
-/// files read as no verdict at all.
-pub(crate) fn load_verdict(run_dir: &Path) -> Option<CarryVerdict> {
+/// A standalone TUI and a shared server may update independently. Keep the latest
+/// verdict for each installation in one bounded file. Existing single-verdict files
+/// are still valid. An unreadable cache is always a miss.
+fn load_verdicts(run_dir: &Path) -> Vec<CarryVerdict> {
     let path = verdict_path(run_dir);
-    let metadata = std::fs::metadata(&path).ok()?;
-    if metadata.len() > MAX_VERDICT_BYTES {
-        return None;
-    }
-    let verdict: CarryVerdict = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-    (verdict.v == VERDICT_FILE_VERSION).then_some(verdict)
+    let Some(bytes) = std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.len() <= MAX_VERDICT_BYTES)
+        .and_then(|_| std::fs::read(path).ok())
+    else {
+        return Vec::new();
+    };
+    let mut verdicts = serde_json::from_slice::<Vec<CarryVerdict>>(&bytes)
+        .or_else(|_| serde_json::from_slice(&bytes).map(|one| vec![one]))
+        .unwrap_or_default();
+    verdicts.retain(|v| v.v == VERDICT_FILE_VERSION);
+    verdicts
+}
+
+fn verdict_for(run_dir: &Path, version: &str, binary: &Path) -> Option<CarryVerdict> {
+    load_verdicts(run_dir)
+        .into_iter()
+        .find(|v| verdict_covers(v, version, binary))
 }
 
 fn store_verdict(run_dir: &Path, verdict: &CarryVerdict) {
-    if let Ok(bytes) = serde_json::to_vec(verdict)
-        && let Err(error) = crate::storage::atomic_write_private(&verdict_path(run_dir), &bytes)
-    {
-        tracing::debug!(error = %error, "codex carry verdict write failed");
+    let mut entries = load_verdicts(run_dir);
+    entries.retain(|v| v.binary.path != verdict.binary.path);
+    entries.insert(0, verdict.clone());
+    while !entries.is_empty() {
+        let Ok(bytes) = serde_json::to_vec(&entries) else {
+            return;
+        };
+        if bytes.len() as u64 <= MAX_VERDICT_BYTES {
+            if let Err(error) = crate::storage::atomic_write_private(&verdict_path(run_dir), &bytes)
+            {
+                tracing::debug!(error = %error, "codex carry verdict write failed");
+            }
+            return;
+        }
+        entries.pop();
     }
 }
 
@@ -644,7 +668,7 @@ fn binary_stat(path: &Path) -> Option<(u64, u64)> {
 /// Whether a stored verdict still describes this binary: same recorded path, same size, same
 /// mtime. The SHA-256 in the file is provenance for the stat pair, the same memoization shape
 /// the managed digest gate uses — a swapped binary misses on stat and is re-verified in full.
-pub(crate) fn verdict_covers(verdict: &CarryVerdict, version: &str, binary: &Path) -> bool {
+fn verdict_covers(verdict: &CarryVerdict, version: &str, binary: &Path) -> bool {
     if verdict.version != version || verdict.binary.path != binary.to_string_lossy() {
         return false;
     }
@@ -671,10 +695,8 @@ pub(crate) fn state_for(
     };
     // The verdict names the executable used to produce the evidence.
     let binary = resolve_on_path(binary).unwrap_or_else(|| binary.to_owned());
-    match load_verdict(run_dir) {
-        Some(verdict) if verdict_covers(&verdict, version, &binary) && verdict.carried => {
-            VendorVersionState::Carried
-        }
+    match verdict_for(run_dir, version, &binary) {
+        Some(verdict) if verdict.carried => VendorVersionState::Carried,
         _ => classified,
     }
 }
@@ -695,12 +717,12 @@ pub(crate) fn carry_eligible(version: &str) -> bool {
 struct Bound {
     paths: crate::storage::CiaoPaths,
     checks_enabled: bool,
-    /// Unix-seconds of the last attempted check per version, so a failing extraction is
-    /// retried on a later sighting rather than in a loop.
-    attempts: HashMap<String, u64>,
-    in_flight: bool,
+    /// Each producer gets its own backoff. A failed check of an old installation
+    /// cannot delay verification of a replacement at another path.
+    attempts: HashMap<(PathBuf, String), u64>,
 }
 
+static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static BOUND: LazyLock<Mutex<Option<Bound>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Points this process at its Ciao paths. The daemon passes `checks_enabled: true` and gains
@@ -714,13 +736,12 @@ pub(crate) fn bind(paths: &crate::storage::CiaoPaths, checks_enabled: bool) {
         paths: paths.clone(),
         checks_enabled,
         attempts: HashMap::new(),
-        in_flight: false,
     });
 }
 
-/// Whether a sighted version's evidence has been carried on this machine. The read the shared
-/// registration shell and the hook gate consult; unbound processes answer no.
-pub(crate) fn is_carried(version: &str) -> bool {
+/// Check the same evidence in the hook and the daemon's registration gate.
+/// Unbound processes have no proof.
+pub(crate) fn is_carried(version: &str, process_id: u32) -> bool {
     let bound = match BOUND.lock() {
         Ok(bound) => bound,
         Err(poisoned) => poisoned.into_inner(),
@@ -728,76 +749,58 @@ pub(crate) fn is_carried(version: &str) -> bool {
     let Some(bound) = bound.as_ref() else {
         return false;
     };
+    // A CLI on PATH and a long-lived server may run different releases, or even
+    // different builds of the same release. Neither can borrow the other's verdict.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let binary = crate::process::installed_executable(process_id);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let binary = crate::codex_integration::codex_binary(&bound.paths);
     state_for(version, &bound.paths.run_dir, binary.as_deref()) == VendorVersionState::Carried
 }
 
-/// First contact, from the daemon's registration path: an eligible unproven version schedules
-/// one bounded background verification. Non-blocking, deduplicated, backed off; no-op in any
-/// process that did not opt into checks.
-pub(crate) fn note_sighting(version: &str) {
+/// Called in the daemon's background task after producer authentication. The hook
+/// registering now stays refused until a verdict covers its actual executable.
+pub(crate) async fn admit_sighting(version: &str, binary: &Path) -> bool {
     if !carry_eligible(version) {
-        return;
+        return false;
     }
-    let (paths, version) = {
+    let paths = {
         let mut bound = match BOUND.lock() {
             Ok(bound) => bound,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let Some(bound) = bound.as_mut() else { return };
-        if !bound.checks_enabled || bound.in_flight {
-            return;
+        let Some(bound) = bound.as_mut() else {
+            return false;
+        };
+        if !bound.checks_enabled {
+            return false;
+        }
+        if let Some(verdict) = verdict_for(&bound.paths.run_dir, version, binary) {
+            return verdict.carried;
         }
         let now = unix_now();
-        if let Some(binary) = crate::codex_integration::codex_binary(&bound.paths)
-            && let Some(verdict) = load_verdict(&bound.paths.run_dir)
-            && verdict_covers(&verdict, version, &binary)
-        {
-            return; // already judged, either way
-        }
-        if bound
+        bound
             .attempts
-            .get(version)
-            .is_some_and(|at| now.saturating_sub(*at) < RECHECK_BACKOFF.as_secs())
-        {
-            return;
+            .retain(|_, at| now.saturating_sub(*at) < RECHECK_BACKOFF.as_secs());
+        let key = (binary.to_owned(), version.to_owned());
+        if bound.attempts.contains_key(&key) {
+            return false;
         }
-        bound.attempts.insert(version.to_owned(), now);
-        bound.in_flight = true;
-        (bound.paths.clone(), version.to_owned())
+        bound.attempts.insert(key, now);
+        bound.paths.clone()
     };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        clear_in_flight();
-        return;
-    };
-    handle.spawn(async move {
-        let outcome = verify_now(&paths, &version).await;
-        clear_in_flight();
-        match outcome {
-            Ok(true) => tracing::info!(%version, "codex verified compatible; evidence carried"),
-            Ok(false) => tracing::info!(%version, "codex schema changed in the read-set; version stays refused"),
-            Err(error) => tracing::debug!(%version, error = %error, "codex carry check failed"),
+    // Keep the verification budget at one process. A second installation's first
+    // contact waits here in the background instead of being dropped.
+    let _serial = CHECK.lock().await;
+    let outcome = verify_binary(&paths, version, binary.to_owned()).await;
+    match &outcome {
+        Ok(true) => tracing::info!(%version, "codex verified compatible; evidence carried"),
+        Ok(false) => {
+            tracing::info!(%version, "codex schema changed in the read-set; version stays refused")
         }
-    });
-}
-
-fn clear_in_flight() {
-    let mut bound = match BOUND.lock() {
-        Ok(bound) => bound,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(bound) = bound.as_mut() {
-        bound.in_flight = false;
+        Err(error) => tracing::debug!(%version, error = %error, "codex carry check failed"),
     }
-}
-
-/// The whole walk: locate, hash, extract, distill, compare, persist, tally. Returns whether
-/// the evidence carried. Used directly (awaited) by the CLI install/status paths and spawned
-/// by `note_sighting`.
-pub(crate) async fn verify_now(paths: &crate::storage::CiaoPaths, version: &str) -> Result<bool> {
-    let binary = crate::codex_integration::codex_binary(paths)
-        .ok_or_else(|| anyhow!("codex binary not found"))?;
-    verify_binary(paths, version, binary).await
+    matches!(outcome, Ok(true))
 }
 
 async fn verify_binary(
@@ -1080,8 +1083,13 @@ mod tests {
             schema_digest: "ab".repeat(32),
             checked_at: 1,
         };
-        store_verdict(directory.path(), &verdict);
-        assert_eq!(load_verdict(directory.path()), Some(verdict.clone()));
+        // A previous host stored a single object.
+        std::fs::write(
+            verdict_path(directory.path()),
+            serde_json::to_vec(&verdict).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_verdicts(directory.path()), vec![verdict.clone()]);
         assert!(verdict_covers(&verdict, &later, &binary));
         assert!(
             !verdict_covers(&verdict, &even_later, &binary),
@@ -1107,6 +1115,33 @@ mod tests {
             "the classifier answers first"
         );
 
+        // An independently updated app-server and a standalone TUI may both be
+        // producing hooks. Checking one must not evict proof for the other's SessionEnd.
+        let server = directory.path().join("server").join("codex");
+        std::fs::create_dir(server.parent().unwrap()).unwrap();
+        std::fs::copy(&binary, &server).unwrap();
+        assert_eq!(
+            state_for(&later, directory.path(), Some(&server)),
+            VendorVersionState::Unsupported
+        );
+        let mut second = verdict.clone();
+        second.binary.path = server.to_string_lossy().into_owned();
+        second.binary.mtime = binary_stat(&server).unwrap().1;
+        second.version = even_later.clone();
+        store_verdict(directory.path(), &second);
+        assert_eq!(
+            state_for(&even_later, directory.path(), Some(&server)),
+            VendorVersionState::Carried
+        );
+        assert_eq!(
+            state_for(&later, directory.path(), Some(&binary)),
+            VendorVersionState::Carried
+        );
+        assert_eq!(
+            state_for(&later, directory.path(), Some(&server)),
+            VendorVersionState::Unsupported
+        );
+
         // The binary moves under the verdict: stat misses, the carry lapses, nothing is
         // admitted on stale evidence.
         std::fs::write(&binary, b"synthetic codex, replaced").unwrap();
@@ -1117,9 +1152,8 @@ mod tests {
         );
 
         std::fs::write(directory.path().join(VERDICT_FILE_NAME), b"not json").unwrap();
-        assert_eq!(
-            load_verdict(directory.path()),
-            None,
+        assert!(
+            load_verdicts(directory.path()).is_empty(),
             "corrupt reads as absent"
         );
     }
@@ -1128,18 +1162,21 @@ mod tests {
     /// persist — the walk a first contact runs, here at the pinned version where the verdict
     /// must be "carried, nothing changed". Opt-in with the rest of the real-binary suite.
     #[tokio::test]
-    async fn verify_now_walks_the_whole_pipeline_against_the_real_binary() {
+    async fn verification_walks_the_whole_pipeline_against_the_real_binary() {
         if std::env::var_os("CIAO_TEST_CODEX_CLI").is_none() {
             return;
         }
         let home = tempfile::tempdir().unwrap();
         let paths = crate::storage::CiaoPaths::for_home(home.path());
         std::fs::create_dir_all(&paths.run_dir).unwrap();
-        let carried = verify_now(&paths, crate::codex_adapter::PINNED_CODEX_VERSION)
+        let binary = crate::codex_integration::codex_binary(&paths).expect("installed Codex");
+        let carried = verify_binary(&paths, crate::codex_adapter::PINNED_CODEX_VERSION, binary)
             .await
             .expect("the walk runs");
         assert!(carried, "the pinned binary matches its own extract");
-        let verdict = load_verdict(&paths.run_dir).expect("the verdict persisted");
+        let verdict = load_verdicts(&paths.run_dir)
+            .pop()
+            .expect("the verdict persisted");
         assert!(verdict.carried);
         assert!(verdict.changed.is_empty());
         assert_eq!(verdict.binary.sha256.len(), 64);

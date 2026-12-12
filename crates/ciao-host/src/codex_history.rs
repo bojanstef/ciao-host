@@ -226,35 +226,30 @@ pub(crate) async fn read_observed_history(
     }
 }
 
-/// Records the exact Codex binary running as `process_id` into `codex-runtime.json`,
-/// so `ciao peers start` can locate the user's Codex binary even before a first turn triggers
-/// a full history backfill.
+/// Only an authenticated producer may trigger a schema check. The previously recorded
+/// binary can belong to an older server, even when it is still present on disk.
 pub(crate) fn spawn_binary_evidence_record(
     adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
     process_id: u32,
+    version: String,
 ) {
     tokio::spawn(async move {
-        if let Some(binary) = codex_binary_of(process_id).await {
+        if let Some(binary) = codex_binary_of(process_id).await
+            && (crate::codex_integration::codex_version_supported(&version)
+                || crate::codex_carry::admit_sighting(&version, &binary).await)
+        {
             adoptions.record_binary_evidence(binary);
         }
     });
 }
 
-/// The exact binary the observed session is running, taken from the process itself.
-///
-/// Not a `PATH` lookup: the daemon's environment comes from a service manager and need not
-/// contain the user's tool installs at all. Reading it from the process also means the
-/// app-server is the same build as the TUI, which is what the version pin is for.
-///
-/// Linux asks the kernel which image is mapped rather than trusting argv[0]: a TUI started as
-/// plain `codex` at a shell carries a relative argv[0], and this lookup refused it (grounded
-/// 2026-09-08, 12 of 12 reads), which cost that session its history and this machine its
-/// discovery evidence. macOS uses bounded kernel argv, preserving executable paths containing
-/// spaces rather than splitting the flattened presentation returned by ps.
-async fn codex_binary_of(process_id: u32) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    let binary = crate::process::installed_executable(process_id).await?;
-    #[cfg(not(target_os = "linux"))]
+/// Resolve the producer for version checks and history reads. The launcher, a shared
+/// server and a previous registration can all name different installations. The kernel
+/// supplies the path even when argv[0] is relative or an alias.
+pub(crate) async fn codex_binary_of(process_id: u32) -> Option<PathBuf> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let binary = crate::process::installed_executable(process_id)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let binary = PathBuf::from(crate::process::arguments(process_id).await?.first()?);
     (binary.is_absolute() && crate::codex_adapter::executable_is_codex(binary.to_str()?))
         .then_some(binary)
@@ -1019,6 +1014,27 @@ pub(crate) mod tests {
         assert!(!claim("fixture-codex-session", 1));
         // A restarted TUI is a new generation and a new conversation to fill in.
         assert!(claim("fixture-codex-session", 2));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_hook_producer_image_is_independent_of_the_launcher_and_argv_zero() {
+        use std::os::unix::process::CommandExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let binary = home.path().join("codex");
+        std::fs::copy("/bin/sleep", &binary).unwrap();
+        let mut child = std::process::Command::new(&binary)
+            .arg0("/different/installation/codex")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let resolved = codex_binary_of(child.id()).await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(resolved, Some(binary.canonicalize().unwrap()));
+        assert_eq!(codex_binary_of(child.id()).await, None);
+        assert_eq!(codex_binary_of(std::process::id()).await, None);
     }
 
     /// A shell starts `codex` with a relative argv[0]; the grounded lookup refused exactly that

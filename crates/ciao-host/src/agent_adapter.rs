@@ -564,11 +564,10 @@ pub(crate) struct AttachedHookDialect {
     pub(crate) adapter: &'static str,
     pub(crate) family: &'static str,
     pub(crate) pinned_version: &'static str,
-    /// The dialect's prover, when one exists (Spec 017 §4.3): asked only after the classifier
-    /// refuses, and answering `true` means independently gathered evidence covers this exact
-    /// version — the state becomes `carried` rather than `unsupported`. Codex points this at
-    /// its schema-extract verdict; Claude has nothing to interrogate and leaves it `None`.
-    pub(crate) carry: Option<fn(&str) -> bool>,
+    /// An optional prover for a later minor that the classifier refused (Spec 017 §4.3).
+    /// A `carried` verdict must cover both the version and the producer PID's executable.
+    /// Codex checks its schema verdict here. Claude leaves this empty.
+    pub(crate) carry: Option<fn(&str, u32) -> bool>,
     pub(crate) protocol_version: u8,
     /// Observation reason when a supported build registers.
     pub(crate) partial_reason: &'static str,
@@ -645,7 +644,7 @@ impl AttachedHookRegister {
                 dialect.pinned_version,
             )
             && let Some(carry) = dialect.carry
-            && carry(&self.adapter_version)
+            && carry(&self.adapter_version, self.process_id)
         {
             state = crate::agent_protocol::VendorVersionState::Carried;
         }

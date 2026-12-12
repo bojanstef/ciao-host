@@ -97,17 +97,18 @@ async fn observe(paths: &CiaoPaths, event: &mut String) -> Result<()> {
         crate::process::kernel_executable(process_id)
             .ok_or_else(|| anyhow!("Codex executable reference is unavailable"))?,
     );
-    // macOS has no kernel-bound image reference here. Keep its existing fresh probe rather
-    // than cache an install path that may no longer describe the running TUI after an update.
+    // A stock app-server can update independently of the CLI on PATH. On macOS the
+    // kernel gives us its path, but no stable image reference, so always probe afresh.
     #[cfg(not(target_os = "linux"))]
     let image: Option<std::path::PathBuf> = None;
-    let adapter_version = version_from_sources(
-        paths,
-        image.as_deref(),
-        std::path::Path::new("codex"),
-        probe_codex_version,
-    )
-    .await?;
+    #[cfg(target_os = "macos")]
+    let launcher = crate::codex_history::codex_binary_of(process_id)
+        .await
+        .ok_or_else(|| anyhow!("Codex executable path is unavailable"))?;
+    #[cfg(not(target_os = "macos"))]
+    let launcher = std::path::PathBuf::from("codex");
+    let adapter_version =
+        version_from_sources(paths, image.as_deref(), &launcher, probe_codex_version).await?;
     let facts = HookRuntimeFacts {
         observed_us,
         process_id,
@@ -318,9 +319,14 @@ fn map_hook_input(value: &Value, facts: &HookRuntimeFacts) -> Result<Option<Hook
     // composed rule as the daemon's registration path.
     let supported = classify_vendor_version(&facts.adapter_version, PINNED_CODEX_VERSION)
         .admitted()
-        || crate::codex_carry::is_carried(&facts.adapter_version);
+        || crate::codex_carry::is_carried(&facts.adapter_version, facts.process_id);
 
     let (event, turn) = if !supported {
+        // SessionEnd can be the only hook for an empty chat. Until this build
+        // is verified, neither end a session nor create one with a heartbeat.
+        if event_name == "SessionEnd" {
+            return Ok(None);
+        }
         // An untested build registers so the person can see why nothing is happening, and says
         // nothing else: a payload whose shape has not been re-established is not evidence.
         (
@@ -971,8 +977,7 @@ pub(crate) mod tests {
             let dispatch = map_hook_input(&payload, &facts()).unwrap().unwrap();
             assert_eq!(dispatch.turn, expected, "{event}");
         }
-        // Candidate metadata does not authorize admission or even novelty tallying: a minor past
-        // the pin registers a heartbeat and says nothing else, whatever event it names.
+        // An unknown event on an unverified minor can produce only a heartbeat.
         let mut candidate = facts();
         candidate.adapter_version = crate::agent_protocol::one_minor_past(PINNED_CODEX_VERSION);
         let dispatch = map_hook_input(&common("ScopeConformanceFutureHook"), &candidate)
@@ -1150,14 +1155,15 @@ pub(crate) mod tests {
 
     #[test]
     fn an_unsupported_version_reports_only_its_own_unsupportedness() {
-        // One minor past the pin. Like its sibling in codex_adapter.rs, this literal has to move
-        // with every minor bump or it silently starts asserting the supported path.
         let mut unsupported = facts();
-        unsupported.adapter_version = "0.148.0".into();
+        unsupported.adapter_version = crate::agent_protocol::one_minor_past(PINNED_CODEX_VERSION);
         let mut prompt = turn(common("UserPromptSubmit"));
         prompt["prompt"] = json!("Synthetic prompt.");
         let mapped = map_hook_input(&prompt, &unsupported).unwrap().unwrap();
-        assert_eq!(mapped.registration.adapter_version, "0.148.0");
+        assert_eq!(
+            mapped.registration.adapter_version,
+            unsupported.adapter_version
+        );
         assert!(matches!(
             mapped.event,
             CodexHookEventFrame::Heartbeat { .. }
@@ -1169,6 +1175,18 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("Synthetic prompt.")
         );
+    }
+
+    #[test]
+    fn an_exit_only_hook_cannot_create_a_new_unsupported_session() {
+        let mut unsupported = facts();
+        unsupported.adapter_version = crate::agent_protocol::one_minor_past(PINNED_CODEX_VERSION);
+        let end = common("SessionEnd");
+        assert!(map_hook_input(&end, &unsupported).unwrap().is_none());
+        assert!(matches!(
+            map_hook_input(&end, &facts()).unwrap().unwrap().event,
+            CodexHookEventFrame::SessionEnd { .. }
+        ));
     }
 
     #[test]

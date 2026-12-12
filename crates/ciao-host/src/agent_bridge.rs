@@ -466,8 +466,12 @@ pub(crate) async fn handle_agent_bridge(
             None
         };
         let registered = sessions.register_observer(selected.registration).await?;
-        if selected.codec.id() == "codex" && compatible {
-            crate::codex_history::spawn_binary_evidence_record(adoptions.clone(), agent_process_id);
+        if selected.codec.id() == "codex" {
+            crate::codex_history::spawn_binary_evidence_record(
+                adoptions.clone(),
+                agent_process_id,
+                adapter_version.clone(),
+            );
         }
         log_registration("observer", &adapter_family, &adapter_version, &registered);
         // Adapters whose transcript is the conversation of record (Claude, Antigravity) backfill

@@ -65,6 +65,22 @@ pub fn same_user_process_ids() -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// Kernel-reported executable path, independent of argv[0] and the caller's PATH.
+/// The path can change on disk, so it is not a handle to the running image.
+#[cfg(target_os = "macos")]
+pub fn executable_path(pid: u32) -> Option<std::path::PathBuf> {
+    use nix::libc;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    let mut buffer = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is writable for its full length and proc_pidpath retains no pointer.
+    let size = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let bytes = buffer.get(..usize::try_from(size).ok()?)?;
+    let path = Path::new(OsStr::from_bytes(bytes));
+    (bytes.len() < buffer.len() && path.is_absolute()).then(|| path.to_owned())
+}
+
 /// Returns original argv only. The bounded kernel buffer also contains environment data; parsing
 /// stops at argc and never returns, logs, or includes that remainder in an error.
 #[cfg(target_os = "macos")]

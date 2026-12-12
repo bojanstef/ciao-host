@@ -509,12 +509,7 @@ impl AttachedAgentAdapter for CodexAttachedAdapter {
         }
         let register: AttachedHookRegister =
             serde_json::from_value(value).map_err(|_| AgentProtocolError::MalformedJson)?;
-        let normalized = register.normalize(peer_process_id, &DIALECT)?;
-        // First contact (Spec 017 §4.3): an eligible unproven version schedules one bounded
-        // background verification; hooks re-register on every event, so a verdict written now
-        // admits the very next one. No-op outside the daemon and once judged.
-        crate::codex_carry::note_sighting(&normalized.adapter_version);
-        Ok(normalized)
+        register.normalize(peer_process_id, &DIALECT)
     }
 
     /// This dialect's whole inbound vocabulary. An arm added here without a conformance ledger
@@ -1022,7 +1017,7 @@ mod tests {
     #[test]
     fn a_proven_version_registers_carried_through_the_shared_shell() {
         const PROVEN: AttachedHookDialect = AttachedHookDialect {
-            carry: Some(|_version| true),
+            carry: Some(|_version, pid| pid == std::process::id()),
             ..DIALECT
         };
         let register: AttachedHookRegister =
@@ -1035,18 +1030,15 @@ mod tests {
             "carried observes exactly as grounded does"
         );
 
-        const REFUTED: AttachedHookDialect = AttachedHookDialect {
-            carry: Some(|_version| false),
-            ..DIALECT
-        };
-        let register: AttachedHookRegister =
+        let mut register: AttachedHookRegister =
             serde_json::from_slice(&registration(&one_minor_past(PINNED_CODEX_VERSION))).unwrap();
-        let normalized = register.normalize(Some(7), &REFUTED).unwrap();
+        register.process_id += 1;
+        let normalized = register.normalize(Some(7), &PROVEN).unwrap();
         assert!(!normalized.compatible);
         assert_eq!(normalized.version_state, "unsupported");
 
         const MAJOR_PROOF_IS_IGNORED: AttachedHookDialect = AttachedHookDialect {
-            carry: Some(|_version| true),
+            carry: Some(|_version, _pid| true),
             ..DIALECT
         };
         let register: AttachedHookRegister =

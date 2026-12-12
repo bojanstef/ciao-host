@@ -457,28 +457,11 @@ pub(crate) fn installed_codex_version(paths: &CiaoPaths) -> Result<Option<String
     Ok(Some(parse_codex_version_output(&output)?))
 }
 
-/// The Codex binary this machine runs, for every process that has to name it: the daemon, a
-/// hook, the CLI.
-///
-/// The binary a live registration proved comes first — `codex-runtime.json` (Spec 013 §8),
-/// recorded by the daemon from the observed process and refreshed on every session's first
-/// turn. It is the exact native image the user's Codex runs, so it spawns standalone; and being
-/// one path for every process, the carry verdict the daemon writes covers what the hook gate
-/// and `ciao agent status` resolve. Nothing else answers under launchd, whose `PATH` is
-/// `/usr/bin:/bin:/usr/sbin:/sbin`: a mise-, npm-, nvm- or Homebrew-installed `codex` is not
-/// on it, and enumerating install roots would not have helped — the file found there is a Node
-/// launcher that dies with `env: node: No such file or directory` (exit 127, grounded
-/// 2026-09-18), so a later 0.x minor stayed refused on every such machine: `codex carry check
-/// failed … codex binary not found`, three versions running.
-///
-/// Then `PATH`, then the per-user location the npm install writes to — a daemon started by a
-/// service manager frequently has neither the user's `PATH` nor a reason to care, and reporting
-/// a correctly installed Codex as absent is a false negative in the first place anyone looks.
-///
-/// ponytail: a machine whose record still names an older install (a retained Node version
-/// after a switch) verifies that one, which `extract_installed` refuses as answering the wrong
-/// version; the record refreshes on the new session's first turn and the retry lands after
-/// `RECHECK_BACKOFF`. A bounded stall, not the permanent refusal this replaces.
+/// Resolve Codex for callers without a live producer, including CLI installation and
+/// status. A service manager's PATH can omit the user's tool installs or expose only
+/// a Node launcher without its runtime. Prefer the native binary recorded from an
+/// authenticated, admitted session. Hook checks use the producer itself even when
+/// the previous installation is still present on disk.
 pub(crate) fn codex_binary(paths: &CiaoPaths) -> Option<PathBuf> {
     resolve_codex_binary(paths, env::var_os("PATH").as_deref())
 }
