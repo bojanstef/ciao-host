@@ -384,12 +384,63 @@ async fn process_looks_like_tui(pid: u32, adapter: &str) -> bool {
     codec.is_interactive_process(pid).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchOwner {
+    Fraktal,
+    OtherOrUnknown,
+}
+
+impl LaunchOwner {
+    fn of(pid: u32) -> Self {
+        crate::process::signed_ancestor(pid, Self::from_identifier).unwrap_or(Self::OtherOrUnknown)
+    }
+
+    fn for_codex(self, role: crate::codex_adapter::CodexProcessRole) -> Self {
+        // A listener's parent is not evidence about any individual client.
+        if role == crate::codex_adapter::CodexProcessRole::LocalAppServer {
+            Self::OtherOrUnknown
+        } else {
+            self
+        }
+    }
+
+    fn from_identifier(id: &str) -> Option<Self> {
+        match id {
+            // The desktop app and its independently running terminal host
+            // share a signing identifier. A provider can also outlive its UI.
+            "app.fraktal.desktop" | "fraktal-provider-exec" => Some(Self::Fraktal),
+            // The nearest terminal owner wins even if another app started Rex.
+            "com.superlogical.rex.server" => Some(Self::OtherOrUnknown),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) async fn handle_agent_bridge(
+    stream: UnixStream,
+    sessions: AgentSessionSupervisor,
+    adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
+    notifier: Notifier,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    serve_bridge(
+        stream,
+        sessions,
+        adoptions,
+        notifier,
+        shutdown,
+        LaunchOwner::of,
+    )
+    .await
+}
+
+async fn serve_bridge(
     mut stream: UnixStream,
     sessions: AgentSessionSupervisor,
     adoptions: std::sync::Arc<crate::codex_adopted::AdoptionRegistry>,
     notifier: Notifier,
     mut shutdown: watch::Receiver<bool>,
+    locate: fn(u32) -> LaunchOwner,
 ) -> Result<()> {
     let credentials = stream.peer_cred().context("inspect agent bridge peer")?;
     if credentials.uid() != nix::unistd::Uid::effective().as_raw() {
@@ -412,30 +463,38 @@ pub(crate) async fn handle_agent_bridge(
     if !process_descends_from(peer_pid, selected.registration.process_id).await {
         bail!("agent bridge peer is not descended from its claimed process");
     }
-    let interactive = !selected.codec.requires_tui_process()
-        || process_looks_like_tui(producer_process_id, selected.codec.id()).await;
-    if !interactive {
-        // The refusal is still the foreign-hook watch's signal (Spec 013 §5): this event is
-        // same-uid and descent-proven, and a non-TUI Codex process — an app-server, ours or
-        // anyone's — writing an adopted thread is exactly the writer the descriptor check
-        // cannot see. Ciao's own adopted child matches its recorded pid and does not yield.
-        if selected.codec.id() == "codex" {
-            adoptions.note_hook_event(
-                &selected.registration.upstream_identity,
-                selected.registration.process_id,
-            );
-        }
-        if selected.codec.id() != "codex" {
-            bail!("agent bridge process is not an attached interactive TUI");
-        }
-        if !crate::codex_adapter::process_is_local_app_server(producer_process_id).await {
-            bail!("Codex event producer is not an interactive TUI or local app-server");
-        }
-        mark_shared_codex_registration(&mut selected.registration)?;
-        tracing::debug!(
-            producer_pid = producer_process_id,
-            "shared Codex app-server hook producer authenticated"
+    let owner = locate(producer_process_id);
+    if selected.codec.id() == "codex" {
+        use crate::codex_adapter::CodexProcessRole;
+        // Even a headless or excluded writer must release an adopted thread.
+        adoptions.note_hook_event(
+            &selected.registration.upstream_identity,
+            producer_process_id,
         );
+        let role = crate::codex_adapter::inspect_role(producer_process_id).await;
+        if owner.for_codex(role) == LaunchOwner::Fraktal {
+            return Ok(());
+        }
+        match role {
+            CodexProcessRole::Tui => {}
+            CodexProcessRole::LocalAppServer | CodexProcessRole::StdioAppServer => {
+                mark_shared_codex_registration(&mut selected.registration)?;
+            }
+            _ => bail!("Codex event producer is not an interactive TUI or local app-server"),
+        }
+    } else if owner == LaunchOwner::Fraktal {
+        if selected.codec.connection_kind() == AdapterConnectionKind::PersistentBridge {
+            write_agent_frame(
+                &mut stream,
+                &selected.codec.shutdown_frame("excluded_launch")?,
+            )
+            .await?;
+        }
+        return Ok(());
+    } else if selected.codec.requires_tui_process()
+        && !process_looks_like_tui(producer_process_id, selected.codec.id()).await
+    {
+        bail!("agent bridge process is not an attached interactive TUI");
     }
     let process_start = process_start_fingerprint(selected.registration.process_id)
         .await
@@ -452,13 +511,6 @@ pub(crate) async fn handle_agent_bridge(
     if selected.codec.connection_kind() == AdapterConnectionKind::TransientEvent {
         let thread_id = selected.registration.upstream_identity.clone();
         let agent_process_id = producer_process_id;
-        // The foreign-hook watch (Spec 013 §5): every Codex hook event names its thread and
-        // its process, and an adopted thread hearing from a process that is not Ciao's own
-        // child has a foreign writer — the registry yields the adoption. Our own child's
-        // events match its pid and pass through.
-        if selected.codec.id() == "codex" {
-            adoptions.note_hook_event(&thread_id, agent_process_id);
-        }
         let codex_home = if selected.codec.id() == "codex" {
             Some(codex_home_from_registration(&first)?)
         } else {
@@ -706,7 +758,7 @@ pub(crate) async fn readopt_attached(
             continue;
         };
         let mut sightings = adapter.discover_live_sightings().await;
-        // Shared observations recover independently on the one-second status cadence.
+        // Shared app-server observations require a fresh hook.
         sightings.extend(sessions.herdr_agent_sightings(adapter.id()).await);
         let mut seen = std::collections::HashSet::new();
         for sighting in sightings {
@@ -720,8 +772,15 @@ pub(crate) async fn readopt_attached(
             let Some(process_start) = process_start_fingerprint(sighting.process_id).await else {
                 continue;
             };
-            if let Some(registered) =
-                readopt_one(sessions, adoptions, adapter, &sighting, &process_start).await
+            if let Some(registered) = readopt_one(
+                sessions,
+                adoptions,
+                adapter,
+                &sighting,
+                &process_start,
+                LaunchOwner::of(sighting.process_id),
+            )
+            .await
             {
                 readopted.push(registered);
             }
@@ -742,7 +801,13 @@ async fn readopt_one(
     adapter: &dyn AttachedAgentAdapter,
     sighting: &AgentSighting,
     process_start: &str,
+    owner: LaunchOwner,
 ) -> Option<RegisteredAgentSession> {
+    // Old metadata can predate launch isolation. Leave it untouched and
+    // recheck the live process before any history or route work.
+    if owner == LaunchOwner::Fraktal {
+        return None;
+    }
     let hook_nonce = adapter.hook_process_nonce(sighting.process_id)?;
     let nonce = authenticated_process_nonce(&hook_nonce, sighting.process_id, process_start);
     let (family, adapter_version) =
@@ -991,6 +1056,106 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn launch_identity_is_exact_and_a_listener_does_not_identify_its_clients() {
+        use crate::codex_adapter::CodexProcessRole::*;
+        use LaunchOwner::*;
+        for id in ["app.fraktal.desktop", "fraktal-provider-exec"] {
+            let owner = LaunchOwner::from_identifier(id).unwrap();
+            assert_eq!(owner.for_codex(Tui), Fraktal);
+            assert_eq!(owner.for_codex(StdioAppServer), Fraktal);
+            assert_eq!(owner.for_codex(LocalAppServer), OtherOrUnknown);
+        }
+        for id in [
+            "Fraktal",
+            "app.fraktal.desktop.other",
+            "orca",
+            "ORCA_PANE_KEY",
+        ] {
+            assert_eq!(LaunchOwner::from_identifier(id), None);
+        }
+        assert_eq!(
+            [
+                "shell",
+                "com.superlogical.rex.server",
+                "app.fraktal.desktop"
+            ]
+            .into_iter()
+            .find_map(LaunchOwner::from_identifier),
+            Some(OtherOrUnknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn excluded_launch_never_grants_an_event_or_snapshot_on_any_adapter() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("agent-metadata.json");
+        let sessions =
+            AgentSessionSupervisor::load(&path, WorkspaceConfig::with_binary_dirs(vec![])).unwrap();
+        let metadata = std::fs::read(&path).ok();
+        let adoptions = std::sync::Arc::new(crate::codex_adopted::AdoptionRegistry::default());
+        let mut yield_rx = adoptions.watch_foreign_test_writer("fixture-upstream-session");
+        let notifier = Notifier::new(
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::storage::PairedDeviceStore::load(temp.path().join("paired.json")).unwrap(),
+            )),
+            "fixture".into(),
+        );
+        let (_shutdown, shutdown) = watch::channel(false);
+        for adapter in PRODUCTION_ADAPTERS {
+            let persistent = adapter.connection_kind() == AdapterConnectionKind::PersistentBridge;
+            let mut frame: Value =
+                serde_json::from_slice(&pi_registration(Some(adapter.id()))).unwrap();
+            if adapter.id() != "pi" {
+                frame.as_object_mut().unwrap().remove("commands");
+                frame["workspace_path"] = "/synthetic/fraktal".into();
+                frame["adapter_version"] = match adapter.id() {
+                    "codex" => crate::codex_adapter::PINNED_CODEX_VERSION,
+                    "claude" => PINNED_CLAUDE_VERSION,
+                    "agy" => crate::agy_adapter::PINNED_AGY_VERSION,
+                    "opencode" => crate::opencode_adapter::PINNED_OPENCODE_VERSION,
+                    _ => unreachable!(),
+                }
+                .into();
+            }
+            if adapter.id() == "opencode" {
+                frame["frame_bytes"] = MAX_BRIDGE_FRAME_BYTES.into();
+                frame["whereabouts"] = true.into();
+            }
+            if !persistent {
+                frame["mode"] = "tui_hook".into();
+            }
+            let (server, mut client) = UnixStream::pair().unwrap();
+            write_agent_frame(&mut client, &frame).await.unwrap();
+            serve_bridge(
+                server,
+                sessions.clone(),
+                adoptions.clone(),
+                notifier.clone(),
+                shutdown.clone(),
+                |_| LaunchOwner::Fraktal,
+            )
+            .await
+            .unwrap();
+            if persistent {
+                let reply: Value =
+                    decode_agent_body(&read_agent_frame(&mut client).await.unwrap()).unwrap();
+                assert_eq!(
+                    reply,
+                    serde_json::json!({"type":"shutdown","v":1,"reason_code":"excluded_launch"})
+                );
+            }
+            assert!(read_agent_frame(&mut client).await.is_err());
+            assert!(sessions.list().sessions.is_empty());
+            assert!(sessions.agent_tabs(true).await.is_empty());
+            assert_eq!(std::fs::read(&path).ok(), metadata);
+        }
+        assert_eq!(
+            yield_rx.try_recv().unwrap(),
+            crate::codex_adopted::ReleaseReason::ForeignWriter
+        );
+    }
 
     /// The `_` arm used to hand any future dialect Claude's argument heuristic, so a fifth
     /// adapter would have inherited a TUI test written for someone else's flags. Refusal is
@@ -1320,9 +1485,16 @@ mod tests {
             let after = load();
             assert_eq!(after.active_count(), 0, "{id}: a restart starts empty");
             assert!(
-                readopt_one(&after, &adoptions, adapter, &sighting, "start-b")
-                    .await
-                    .is_none(),
+                readopt_one(
+                    &after,
+                    &adoptions,
+                    adapter,
+                    &sighting,
+                    "start-b",
+                    LaunchOwner::OtherOrUnknown
+                )
+                .await
+                .is_none(),
                 "{id}: the same pid started again is a different process"
             );
             let stranger = AgentSighting {
@@ -1330,9 +1502,16 @@ mod tests {
                 ..sighting.clone()
             };
             assert!(
-                readopt_one(&after, &adoptions, adapter, &stranger, "start-a")
-                    .await
-                    .is_none(),
+                readopt_one(
+                    &after,
+                    &adoptions,
+                    adapter,
+                    &stranger,
+                    "start-a",
+                    LaunchOwner::OtherOrUnknown
+                )
+                .await
+                .is_none(),
                 "{id}: an ID this daemon never mapped"
             );
             let other: &dyn AttachedAgentAdapter = if id == "claude" {
@@ -1341,16 +1520,46 @@ mod tests {
                 &CLAUDE_ADAPTER
             };
             assert!(
-                readopt_one(&after, &adoptions, other, &sighting, "start-a")
-                    .await
-                    .is_none(),
+                readopt_one(
+                    &after,
+                    &adoptions,
+                    other,
+                    &sighting,
+                    "start-a",
+                    LaunchOwner::OtherOrUnknown
+                )
+                .await
+                .is_none(),
                 "{id}: another dialect cannot claim this process"
             );
             assert_eq!(after.active_count(), 0);
 
-            let readopted = readopt_one(&after, &adoptions, adapter, &sighting, "start-a")
+            // Even an exact PID, nonce and historical mapping cannot admit
+            // a launch excluded under the current policy.
+            assert!(
+                readopt_one(
+                    &after,
+                    &adoptions,
+                    adapter,
+                    &sighting,
+                    "start-a",
+                    LaunchOwner::Fraktal
+                )
                 .await
-                .unwrap_or_else(|| panic!("{id}: the process the metadata knows comes back"));
+                .is_none()
+            );
+            assert!(after.list().sessions.is_empty());
+
+            let readopted = readopt_one(
+                &after,
+                &adoptions,
+                adapter,
+                &sighting,
+                "start-a",
+                LaunchOwner::OtherOrUnknown,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{id}: the process the metadata knows comes back"));
             assert_eq!(readopted.session_id, first.session_id, "{id}");
             assert_eq!(
                 readopted.process_generation, first.process_generation,

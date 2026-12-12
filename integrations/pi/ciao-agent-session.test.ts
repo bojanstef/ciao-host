@@ -621,7 +621,7 @@ describe("whole messages, sized for the daemon they reach", () => {
 /// A stand-in daemon on a Unix socket that can go away and come back on the same path, the way a
 /// `ciao update` or `ciao setup` restart does. It grants the bridge bound to any register that
 /// asks, as a current daemon does.
-async function restartableDaemon(socketPath: string) {
+async function restartableDaemon(socketPath: string, excluded = false) {
 	const registrations: Record<string, unknown>[] = [];
 	const snapshotEnds: Record<string, unknown>[] = [];
 	const sockets = new Set<net.Socket>();
@@ -636,6 +636,10 @@ async function restartableDaemon(socketPath: string) {
 					if (frame.type === "snapshot_end") snapshotEnds.push(frame);
 					if (frame.type !== "register") return;
 					registrations.push(frame);
+					if (excluded) {
+						socket.end(encodeBridgeFrame({ v: 1, type: "shutdown", reason_code: "excluded_launch" }));
+						return;
+					}
 					socket.write(
 						encodeBridgeFrame({
 							v: 1,
@@ -673,6 +677,22 @@ function piContext(branch: unknown[] = []) {
 		},
 	} as any;
 }
+
+test("an excluded launch stops before snapshot and does not reconnect", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-pi-excluded-"));
+	const socketPath = path.join(root, "agent.sock");
+	const daemon = await restartableDaemon(socketPath, true);
+	const bridge = new CiaoAgentBridge({} as any, socketPath);
+	resources.push(async () => {
+		bridge.stop(true);
+		await daemon.stop();
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	bridge.start(piContext());
+	await eventually(() => bridge.status() === "inactive");
+	expect(daemon.registrations).toHaveLength(1);
+	expect(daemon.snapshotEnds).toHaveLength(0);
+});
 
 test("a daemon restart does not cost the extension its grant", async () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "ciao-pi-restart-"));

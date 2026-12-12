@@ -297,6 +297,20 @@ function fakeApi(
 	return { api, synthetic, calls };
 }
 
+test("an excluded launch stops before snapshot and does not reconnect", async () => {
+	const daemon = await fakeDaemon();
+	const sessionID = "ses_dce052b09ffejNoENRJmxfs0GL";
+	const { api } = fakeApi(sessionID, FIXTURE.messages.native);
+	const bridge = new SessionBridge(api, sessionID, daemon.socketPath);
+	resources.push(() => bridge.stop("process_exit"));
+	bridge.start();
+	await eventually(() => daemon.ofType("register").length === 1);
+	daemon.send({ v: 1, type: "shutdown", reason_code: "excluded_launch" });
+	await eventually(() => bridge.stopped);
+	expect(bridge.reconnectTimer).toBeUndefined();
+	expect(daemon.frames.map((frame) => frame.type)).toEqual(["register"]);
+});
+
 test("the bridge registers read-only, snapshots the store, reports turns, relays a note, and says goodbye", async () => {
 	const daemon = await fakeDaemon();
 	const sessionID = "ses_dce052b09ffejNoENRJmxfs0GL";

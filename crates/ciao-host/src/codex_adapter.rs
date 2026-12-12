@@ -118,6 +118,7 @@ pub(crate) struct CodexAttachedAdapter;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexProcessRole {
     Tui,
+    StdioAppServer,
     LocalAppServer,
     Other,
     Unknown,
@@ -241,7 +242,22 @@ pub(crate) fn process_role(arguments: &[String]) -> CodexProcessRole {
             return Unknown;
         }
         match argument.as_str() {
-            "app-server" => return LocalAppServer,
+            // Only positively identified stdio launches belong to a single
+            // launcher. A listener (or unfamiliar syntax) can serve other apps.
+            "app-server" => {
+                return match (arguments.next(), arguments.next(), arguments.next()) {
+                    (None, None, None) => StdioAppServer,
+                    (Some(flag), None, None)
+                        if matches!(flag.as_str(), "--stdio" | "--listen=stdio://") =>
+                    {
+                        StdioAppServer
+                    }
+                    (Some(flag), Some(url), None) if flag == "--listen" && url == "stdio://" => {
+                        StdioAppServer
+                    }
+                    _ => LocalAppServer,
+                };
+            }
             "resume" | "fork" | "agents" => interactive_subcommand = true,
             "exec" | "e" | "review" | "login" | "logout" | "mcp" | "plugin" | "remote-control"
             | "app" | "completion" | "update" | "doctor" | "sandbox" | "debug" | "apply" | "a"
@@ -254,18 +270,11 @@ pub(crate) fn process_role(arguments: &[String]) -> CodexProcessRole {
     Tui
 }
 
-pub(crate) async fn process_is_interactive(pid: u32) -> bool {
+pub(crate) async fn inspect_role(pid: u32) -> CodexProcessRole {
     crate::process::arguments(pid)
         .await
-        .as_ref()
-        .is_some_and(|args| process_role(args) == CodexProcessRole::Tui)
-}
-
-pub(crate) async fn process_is_local_app_server(pid: u32) -> bool {
-    crate::process::arguments(pid)
-        .await
-        .as_ref()
-        .is_some_and(|args| process_role(args) == CodexProcessRole::LocalAppServer)
+        .as_deref()
+        .map_or(CodexProcessRole::Unknown, process_role)
 }
 
 /// Bounded ceiling on same-user `codex` processes scanned when resolving a shared-daemon session's
@@ -504,7 +513,7 @@ impl AttachedAgentAdapter for CodexAttachedAdapter {
     }
 
     fn is_interactive_process(&self, pid: u32) -> HarnessFuture<'_, bool> {
-        Box::pin(process_is_interactive(pid))
+        Box::pin(async move { inspect_role(pid).await == CodexProcessRole::Tui })
     }
 
     fn discover_live_sightings(&self) -> HarnessFuture<'_, Vec<AgentSighting>> {
@@ -700,21 +709,34 @@ mod tests {
                 LocalAppServer,
             ),
             (
+                vec!["codex", "app-server", "--listen=unix://"],
+                LocalAppServer,
+            ),
+            (
+                vec!["codex", "app-server", "--new-transport"],
+                LocalAppServer,
+            ),
+            (
+                vec!["codex", "app-server", "--listen", "stdio://"],
+                StdioAppServer,
+            ),
+            (vec!["codex", "app-server", "--stdio"], StdioAppServer),
+            (
                 vec![
                     "codex",
                     "-c",
                     "developer_instructions=review app-server",
                     "app-server",
                 ],
-                LocalAppServer,
+                StdioAppServer,
             ),
             (
                 vec!["codex", "--config=model=app-server", "app-server"],
-                LocalAppServer,
+                StdioAppServer,
             ),
             (
                 vec!["codex", "-cmodel=app-server", "app-server"],
-                LocalAppServer,
+                StdioAppServer,
             ),
             (vec!["codex"], Tui),
             (

@@ -1105,6 +1105,14 @@ export class SessionBridge {
 			this.socket?.destroy();
 			return;
 		}
+		// The daemon excluded this launch before registration. Do not retry
+		// on every successful socket connection or send a history snapshot.
+		if (!this.registered && value.type === "shutdown" && value.reason_code === "excluded_launch"
+			&& strictKeys(value, ["v", "type", "reason_code"])) {
+			this.socket?.destroy();
+			this.stop("session_switched");
+			return;
+		}
 		if (value.type === "registered") {
 			const granted = "frame_bytes" in value;
 			const answers = "whereabouts" in value;

@@ -30,6 +30,18 @@ pub(crate) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const MAX_VERSION_PROBE_BYTES: usize = 4 * 1024;
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Classify a running process by the nearest recognized code signing identifier.
+/// Platforms without kernel signing information supply no evidence.
+pub(crate) fn signed_ancestor<T>(pid: u32, classify: impl Fn(&str) -> Option<T>) -> Option<T> {
+    #[cfg(target_os = "macos")]
+    return ciao_native_process::signed_ancestor(pid, MAX_PROCESS_ANCESTRY, classify);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, classify);
+        None
+    }
+}
+
 pub(crate) fn ps_binary() -> Option<&'static Path> {
     [Path::new("/bin/ps"), Path::new("/usr/bin/ps")]
         .into_iter()

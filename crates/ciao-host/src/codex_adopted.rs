@@ -191,6 +191,16 @@ struct AdoptionHandle {
 }
 
 impl AdoptionRegistry {
+    #[cfg(test)]
+    pub(crate) fn watch_foreign_test_writer(
+        &self,
+        thread_id: &str,
+    ) -> mpsc::Receiver<ReleaseReason> {
+        let (tx, rx) = mpsc::channel(1);
+        self.claim(thread_id, "held", None, tx).unwrap();
+        rx
+    }
+
     fn claim(
         &self,
         thread_id: &str,

@@ -36,6 +36,12 @@ This downloads and runs an installer; read [the script](scripts/install.sh) firs
 
 The host is free software, **MIT OR Apache-2.0**. In the app, pairing, watching, notifications and interrupting are free. Native message sends and interaction answers get 20 free actions, then require Pro; model/effort/permission-mode changes are not metered. Subscription introductory offers depend on Apple eligibility. See the app for current local pricing; host licensing is separate from app purchases.
 
+### Launch ownership on macOS
+
+Ciao skips attached agents it can trace to Fraktal’s signed app or terminal and provider helpers. This includes commands typed in a Fraktal shell. Ciao checks the live process again during recovery. The same project or conversation can still appear when opened outside Fraktal. This requires no change to hooks, approvals, history or Orca pairing.
+
+A shared Codex listener can serve multiple applications. Its hooks alone cannot identify the terminal that owns a thread, so those observations can still appear. Missing or ambiguous ancestry also leaves normal admission in place. A separate live Rex tab remains accessible even when Codex sends no thread report.
+
 ## Orca terminals
 
 On a host running Orca, Ciao lists local Git projects and ordinary folder projects under **Hosts → Orca workspaces** and in **New Session**. Expand the workspace and tab to open a split pane. Git projects also offer worktree creation and removal. The app negotiates `workspace.snapshot.v5` for folder support and falls back to v4 for Git projects on older hosts. The host reads Orca’s private runtime metadata from the standard desktop profile, headless `orcad`’s `~/.orca` directory, or an absolute `ORCA_USER_DATA_PATH` / `ORCA_USER_DATA` override set for the Ciao daemon. Discovery and management use the authenticated local Unix socket.

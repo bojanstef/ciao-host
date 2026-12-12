@@ -184,6 +184,11 @@ pub fn native_identity(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn unique_id(pid: nix::libc::pid_t) -> Option<u64> {
+    Some(lineage(pid)?.0)
+}
+
+#[cfg(target_os = "macos")]
+fn lineage(pid: nix::libc::pid_t) -> Option<(u64, u64)> {
     // XNU proc_uniqidentifierinfo (PROC_PIDUNIQIDENTIFIERINFO, flavor 17).
     #[repr(C)]
     #[derive(Default)]
@@ -206,7 +211,91 @@ fn unique_id(pid: nix::libc::pid_t) -> Option<u64> {
     // proc_pidinfo writes at most size bytes and retains no pointer to the stack buffer.
     let read =
         unsafe { nix::libc::proc_pidinfo(pid, 17, 1, std::ptr::from_mut(&mut info).cast(), size) };
-    (read == size).then_some(info.unique_id)
+    (read == size && info.unique_id != 0).then_some((info.unique_id, info.parent_unique_id))
+}
+
+/// Find the nearest recognized signer in the running, same-user process tree. Check
+/// kernel parent identities across every hop, including through unsigned shells.
+/// Neither executable paths on disk nor a reused PID can supply the signature.
+#[cfg(target_os = "macos")]
+pub fn signed_ancestor<T>(
+    pid: u32,
+    max_depth: usize,
+    classify: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    use nix::libc;
+
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let mut pid = libc::pid_t::try_from(pid).ok()?;
+    let mut expected = None;
+    for _ in 0..max_depth {
+        if pid <= 1 {
+            return None;
+        }
+        let (id, parent) = lineage(pid)?;
+        if expected.is_some_and(|prior| prior != id) {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        // SAFETY: proc_pidinfo fills the complete C structure on a full-sized read.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        // SAFETY: a short or failed read returned above.
+        let info = unsafe { info.assume_init() };
+        if info.pbi_uid != uid || info.pbi_pid != pid as u32 {
+            return None;
+        }
+        let found = signing_identifier(pid).as_deref().and_then(&classify);
+        if lineage(pid)? != (id, parent) {
+            return None;
+        }
+        if found.is_some() {
+            return found;
+        }
+        expected = Some(parent);
+        pid = libc::pid_t::try_from(info.pbi_ppid).ok()?;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn signing_identifier(pid: nix::libc::pid_t) -> Option<String> {
+    use nix::libc;
+    unsafe extern "C" {
+        fn csops(pid: libc::pid_t, op: u32, buf: *mut libc::c_void, len: usize) -> libc::c_int;
+    }
+    // XNU codesign.h. Exclude ad hoc signatures, including binaries merely
+    // renamed or locally re-signed with a matching identifier.
+    const CS_OPS_STATUS: u32 = 0;
+    const CS_OPS_IDENTITY: u32 = 11;
+    const CS_VALID: u32 = 1;
+    const CS_ADHOC: u32 = 2;
+    let mut flags = 0u32;
+    let mut blob = [0u8; 256];
+    // SAFETY: both query-only operations take writable buffers of the indicated sizes.
+    unsafe {
+        if csops(pid, CS_OPS_STATUS, std::ptr::from_mut(&mut flags).cast(), 4) != 0
+            || flags & (CS_VALID | CS_ADHOC) != CS_VALID
+            || csops(pid, CS_OPS_IDENTITY, blob.as_mut_ptr().cast(), blob.len()) != 0
+        {
+            return None;
+        }
+    }
+    // CS_GenericBlob has a big-endian length including its header and trailing NUL.
+    let len = u32::from_be_bytes(blob[4..8].try_into().ok()?) as usize;
+    let name = std::ffi::CStr::from_bytes_with_nul(blob.get(8..len)?).ok()?;
+    Some(name.to_str().ok()?.to_owned())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -395,6 +484,40 @@ mod tests {
                 .len(),
             63
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signed_lineage_uses_kernel_identity_through_a_live_child_only() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // Block each shell on its open stdin until the test finishes inspection.
+        let mut parent = Command::new("/bin/bash")
+            .env_clear()
+            .args(["-c", "/bin/bash -c 'echo $$; read line'; exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pid = String::new();
+        BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut pid)
+            .unwrap();
+        let pid = pid.trim().parse().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let result = signed_ancestor(pid, 2, |id| {
+            if id == "com.apple.bash" {
+                seen.set(seen.get() + 1);
+            }
+            (seen.get() == 2).then_some(())
+        });
+        drop(parent.stdin.take());
+        parent.wait().unwrap();
+        assert_ne!(pid, parent.id());
+        assert_eq!(result, Some(()));
+        assert_eq!(signed_ancestor(pid, 2, |_| Some(())), None);
+        assert_eq!(signed_ancestor(0, 2, |_| Some(())), None);
     }
 
     #[cfg(target_os = "macos")]
