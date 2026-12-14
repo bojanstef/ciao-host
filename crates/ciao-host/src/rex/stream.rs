@@ -45,7 +45,7 @@ use crate::{
 use super::{
     DATA_REF_TERMINAL, RexConfig, RexError, SUBPROTOCOL_DATA, connect_socket,
     control::{ClientRole, ControlMessage, RexControl, RexMethod, parse_bounded_json},
-    note_drift, note_drift_by, resolve_block,
+    note_drift, note_drift_by, program_matches, resolve_block,
 };
 
 const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -116,17 +116,6 @@ pub(crate) struct RexSession {
     output_high_water: Arc<AtomicUsize>,
 }
 
-async fn program_matches(control: &mut RexControl, session: &str, block: &str, id: &str) -> bool {
-    let params = json!({"session_id": session, "block_id": block, "args": {}});
-    let Ok(proc) = control
-        .call(RexMethod::TerminalProcess, Some(params), RPC_TIMEOUT)
-        .await
-    else {
-        return false;
-    };
-    super::catalog::program_id(block, &proc).await.as_deref() == Some(id)
-}
-
 impl RexSession {
     pub(crate) async fn attach(
         config: RexConfig,
@@ -152,7 +141,7 @@ impl RexSession {
         let resolved_session = resolved.session_id;
         if let Some(id) = program_id.as_deref()
             && (session != resolved_session
-                || !program_matches(&mut control, &session, &block, id).await)
+                || !program_matches(&mut control, &session, &block, id, RPC_TIMEOUT).await)
         {
             control.close().await;
             return Err(PtyError::SessionUnavailable);
@@ -298,7 +287,7 @@ impl RexSession {
         if let Some(id) = program_id.as_deref()
             && (block_closed_during_open
                 || saw_child_exited.is_some()
-                || !program_matches(&mut control, &session, &block, id).await)
+                || !program_matches(&mut control, &session, &block, id, RPC_TIMEOUT).await)
         {
             close_ws_clean(data_ws).await;
             control.close().await;
@@ -2595,7 +2584,7 @@ mod tests {
     /// `block_owner_changed`, and (3) clean status-1000 close on both WebSockets on detach.
     #[tokio::test]
     async fn mock_rex_server_enforces_one_write_in_flight_reown_and_clean_close() {
-        exercise_mock_attach(MockProgram::Direct).await;
+        exercise_mock(MockOperation::Attach, MockProgram::Direct).await;
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2606,6 +2595,12 @@ mod tests {
         ExitsDuringOpen,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MockOperation {
+        Attach,
+        Preview,
+    }
+
     #[tokio::test]
     async fn selected_program_must_survive_both_connect_and_initial_capture() {
         for program in [
@@ -2613,11 +2608,23 @@ mod tests {
             MockProgram::ExitsDuringOpen,
             MockProgram::Live,
         ] {
-            exercise_mock_attach(program).await;
+            exercise_mock(MockOperation::Attach, program).await;
         }
     }
 
-    async fn exercise_mock_attach(program: MockProgram) {
+    #[tokio::test]
+    async fn preview_rejects_a_program_that_exited_before_or_during_capture() {
+        for program in [
+            MockProgram::Direct,
+            MockProgram::AlreadyExited,
+            MockProgram::ExitsDuringOpen,
+            MockProgram::Live,
+        ] {
+            exercise_mock(MockOperation::Preview, program).await;
+        }
+    }
+
+    async fn exercise_mock(operation: MockOperation, program: MockProgram) {
         use tokio::net::UnixListener;
         use tokio_tungstenite::accept_hdr_async;
         use tokio_tungstenite::tungstenite::handshake::server::{
@@ -2740,6 +2747,7 @@ mod tests {
                                 }
                             }
                             "data.connect" => {
+                                assert!(operation == MockOperation::Attach);
                                 assert!(program != MockProgram::AlreadyExited);
                                 assert_eq!(checked, usize::from(program != MockProgram::Direct));
                                 let listener_for_data = listener.clone();
@@ -2791,7 +2799,11 @@ mod tests {
                                 json!({"blocks": [{"block_id": BID, "owner": "client:ciao"}]})
                             }
                             "com.superlogical.terminal.resize" => json!({}),
-                            "com.superlogical.terminal.format" => json!({"content": "prompt$ "}),
+                            "com.superlogical.terminal.format" => {
+                                assert!(program != MockProgram::AlreadyExited);
+                                assert_eq!(checked, usize::from(program != MockProgram::Direct));
+                                json!({"content": "prompt$ "})
+                            }
                             "com.superlogical.terminal.write" => {
                                 in_flight_writes += 1;
                                 assert_eq!(
@@ -2858,6 +2870,9 @@ mod tests {
             if let Some(t) = data_task {
                 t.await.unwrap();
             }
+            if operation == MockOperation::Preview {
+                assert_eq!(own_count, 0);
+            }
             assert_eq!(
                 checked,
                 match program {
@@ -2867,6 +2882,21 @@ mod tests {
                 }
             );
         });
+
+        if operation == MockOperation::Preview {
+            let result =
+                super::super::preview(&RexConfig::at(sock), SID, BID, HOST, selected.as_deref())
+                    .await;
+            server.await.unwrap();
+            match program {
+                MockProgram::Live | MockProgram::Direct => assert!(result.is_some()),
+                MockProgram::AlreadyExited | MockProgram::ExitsDuringOpen => {
+                    assert!(result.is_none())
+                }
+            }
+            assert!(writes_rx.try_recv().is_err());
+            return;
+        }
 
         let size = Dimensions {
             cols: 80,

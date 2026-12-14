@@ -40,7 +40,7 @@ The host is free software, **MIT OR Apache-2.0**. In the app, pairing, watching,
 
 Ciao skips attached agents it can trace to Fraktal’s signed app or terminal and provider helpers. This includes commands typed in a Fraktal shell. Ciao checks the live process again during recovery. The same project or conversation can still appear when opened outside Fraktal. This requires no change to hooks, approvals, history or Orca pairing.
 
-A shared Codex listener can serve multiple applications. Its hooks alone cannot identify the terminal that owns a thread, so those observations can still appear. Missing or ambiguous ancestry also leaves normal admission in place. A separate live Rex tab remains accessible even when Codex sends no thread report.
+A shared Codex listener can serve multiple applications. Ciao observes its authenticated hooks even when it cannot identify a client. A shared thread appears in the terminal directory only while it has a verified terminal route. A live Rex tab remains accessible even when Codex sends no thread report.
 
 ## Orca terminals
 
@@ -60,9 +60,11 @@ Live viewing uses Orca’s encrypted WebSocket on loopback. Detaching closes the
 
 ## Rex terminals
 
-On a host running a personal Rex server (API revision 31 or newer), Ciao lists local Rex sessions, tabs and split panes under **Hosts**, surfaces live detected agents and program status (OSC 7501 `program_status` verified against live `process` ownership, with `process` fallback) under **Agents**, and supports creating, renaming and closing sessions and tabs from the app. The app negotiates `workspace.snapshot.v7` for live Rex agent and status detection and falls back to `workspace.snapshot.v6` / `v5` on older hosts.
+On a host running a personal Rex server (API revision 31 or newer), Ciao lists local Rex sessions, tabs and split panes under **Hosts**, surfaces live detected agents and program status (OSC 7501 `program_status` verified against live `process` ownership, with `process` fallback) under **Agents**, and supports creating, renaming and closing sessions and tabs from the app. The app requests `workspace.snapshot.v8` for live titles and program identity and falls back to earlier snapshots on older hosts.
 
-Ciao connects directly to the effective user's personal Rex Unix socket (`~/Library/Application Support/Rex/server.sock` on macOS; `/run/user/<uid>/rex/server.sock` or `~/.local/state/rex/run/server.sock` on Linux) using Rex's published control and terminal data WebSocket protocols (`rex.control.v1` and `rex.data.terminal.v1`). It ignores Rex environment overrides, refuses sockets not owned by the daemon's user, never invokes the `rex` CLI, never autostarts or stops the server, and exposes local terminal blocks only. Each attached viewer claims pane ownership while open so the terminal tracks the phone's size; closing the viewer returns ownership and size to the previous viewer while keeping the Rex session running. Attached Claude Code, Codex and Pi conversations running inside a local Rex terminal block resolve to that exact block by process ancestry and kernel start-time proof.
+Ciao connects directly to the effective user's personal Rex Unix socket (`~/Library/Application Support/Rex/server.sock` on macOS; `/run/user/<uid>/rex/server.sock` or `~/.local/state/rex/run/server.sock` on Linux) using Rex's published control and terminal data WebSocket protocols (`rex.control.v1` and `rex.data.terminal.v1`). It ignores Rex environment overrides, refuses sockets not owned by the daemon's user, never invokes the `rex` CLI, never autostarts or stops the server, and exposes local terminal blocks only. Each attached viewer claims pane ownership while open so the terminal tracks the phone's size; closing the viewer returns ownership and size to the previous viewer while keeping the Rex session running. Attached Claude Code, standalone Codex and Pi conversations resolve by process ancestry and kernel start time.
+
+For shared Codex, only a unique thread report from the live client can join a conversation to its Rex tab. Otherwise **Agents** shows the running tab by title and status. When a program ID is available, Ciao checks it before and after capturing a preview or opening a terminal. After `/exit`, the tab's shell remains available under **Hosts**. The shared server can keep a thread loaded without leaving an extra row in **Agents**.
 
 ## What can read what?
 

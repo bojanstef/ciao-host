@@ -1068,6 +1068,12 @@ pub enum TerminalPreviewTarget {
         session: String,
         block: String,
         host: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "rex_protocol::present_program_id"
+        )]
+        program_id: Option<String>,
     },
     #[serde(rename = "agent_route")]
     AgentRoute { route_id: String },
@@ -1094,10 +1100,14 @@ impl TerminalPreviewTarget {
                 session,
                 block,
                 host,
+                program_id,
             } => {
                 rex_protocol::valid_session_id(session)
                     && rex_protocol::valid_block_id(block)
                     && rex_protocol::valid_host_id(host)
+                    && program_id
+                        .as_deref()
+                        .is_none_or(rex_protocol::valid_program_id)
             }
             Self::AgentRoute { route_id } => valid_session_name(route_id),
         };
@@ -1816,6 +1826,14 @@ pub mod rex_protocol {
         pub title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub program_id: Option<String>,
+    }
+
+    /// An omitted guard requests the block itself. An explicit null must never
+    /// turn a guarded preview or attach into an unguarded one.
+    pub(super) fn present_program_id<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        String::deserialize(deserializer).map(Some)
     }
 
     pub fn valid_program_id(s: &str) -> bool {
@@ -3474,8 +3492,12 @@ pub struct TerminalOpen {
     /// Required for `rex.attach`: the local Rex server's `host_id` UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Optional v8 guard on an explicitly chosen Rex program. Never used to find a block.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional v8 guard on a Rex program. Never used to find a block.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "rex_protocol::present_program_id"
+    )]
     pub program_id: Option<String>,
     #[serde(flatten)]
     pub dimensions: Dimensions,
@@ -6216,6 +6238,7 @@ mod tests {
             "orca_request",
             "core_request",
             "rex_request",
+            "rex_program_request",
         ] {
             let raw = &fixture[key];
             let bytes = serde_json::to_vec(raw).unwrap();
@@ -6224,6 +6247,15 @@ mod tests {
             };
             decoded.validate().unwrap();
             assert_eq!(serde_json::to_value(&decoded).unwrap(), *raw, "{key}");
+        }
+
+        for invalid in [Value::Null, json!(42), json!("invalid")] {
+            let mut target = fixture["rex_program_request"]["params"]["target"].clone();
+            target["program_id"] = invalid;
+            assert!(
+                !serde_json::from_value::<TerminalPreviewTarget>(target)
+                    .is_ok_and(|t| t.validate().is_ok())
+            );
         }
 
         for key in [
@@ -6353,6 +6385,9 @@ mod tests {
             TerminalTarget::RexAttach
         );
         assert!(selected.program_id.is_some());
+        let mut null_guard = fixture["selected_attach"].clone();
+        null_guard["program_id"] = Value::Null;
+        assert!(serde_json::from_value::<TerminalOpen>(null_guard).is_err());
         selected.program_id = Some("invalid".into());
         assert!(selected.validate().is_err());
         let mut bad_id = fixture["snapshot_v8_response"].clone();

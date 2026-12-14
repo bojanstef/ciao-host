@@ -290,7 +290,7 @@ fn live_title(proc: &Value, title: &Value) -> Option<String> {
 }
 
 /// One daemon-lifetime equality guard. The process and its start time stay on this host.
-/// A tab selected in the chooser must still be running the same Codex at attach time.
+/// A detected tab must still be running the same Codex at preview and attach time.
 pub(super) async fn program_id(block: &str, proc: &Value) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::sync::LazyLock;

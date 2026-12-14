@@ -1090,12 +1090,8 @@ async fn monitor_agent_routes(state: Arc<RuntimeState>) {
     while provider_recovery.join_next().await.is_some() {}
 }
 
-/// Snapshots the session list and projects Spec 018's bounded facts, so notification delivery
-/// receives one owned value rather than the owners themselves.
-///
-/// Composition belongs here because this is the layer that already holds both. `list()` and
-/// `summaries()` each take and release their own lock and return owned rows, so nothing is held
-/// while the notifier seals, posts, or backs off.
+/// Snapshot the sessions watched by Spec 018 independently of terminal discovery.
+/// No lock is held while the notifier seals, posts, or backs off.
 ///
 /// The interest check is what keeps a per-second sweep from projecting for nobody. It is a hint:
 /// delivery re-reads the registrations itself, so losing the race in either direction costs at
@@ -1105,7 +1101,7 @@ fn refresh_live_activities(state: &RuntimeState) {
         return;
     }
     let overview = LiveActivityOverview::project(
-        state.agent_sessions.list().sessions,
+        state.agent_sessions.live_activity_sessions(),
         &state.agent_sessions.ended_session_ids(),
     );
     state.notifier.refresh_live_activities(

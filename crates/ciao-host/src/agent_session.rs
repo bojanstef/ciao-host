@@ -445,6 +445,16 @@ struct LiveSession {
 }
 
 impl LiveSession {
+    /// The shared app-server keeps threads loaded after their clients leave. Only a
+    /// proven route puts one in the terminal directory. Unbound terminals come from
+    /// the provider catalog, while the observer stays available for hooks and resume.
+    fn belongs_in_directory(&self) -> bool {
+        match self.route_source {
+            RouteSource::DirectProcess => true,
+            RouteSource::SharedCodexWorkspace => self.route_id.is_some(),
+        }
+    }
+
     fn visible_turn(&self) -> TurnState {
         if self.adapter_active && !self.snapshot.pending_interactions.is_empty() {
             return TurnState::AwaitingInteraction {
@@ -1839,11 +1849,23 @@ impl AgentSessionSupervisor {
     }
 
     pub(crate) fn list(&self) -> AgentSessionList {
-        self.list_with_readers(read_transcript_prompt, read_vendor_title)
+        self.list_with_readers(
+            LiveSession::belongs_in_directory,
+            read_transcript_prompt,
+            read_vendor_title,
+        )
+    }
+
+    /// A Live Activity already watches a particular session. Its turn and end
+    /// verdict come from the observer even while it has no terminal route.
+    pub(crate) fn live_activity_sessions(&self) -> Vec<AgentSessionDescriptor> {
+        self.list_with_readers(|_| true, read_transcript_prompt, |_| None)
+            .sessions
     }
 
     fn list_with_readers(
         &self,
+        include: impl Fn(&LiveSession) -> bool,
         read_prompt: impl Fn(&str) -> Option<String>,
         read_title: impl Fn(&TitleSource) -> Option<String>,
     ) -> AgentSessionList {
@@ -1854,6 +1876,7 @@ impl AgentSessionSupervisor {
             .lock()
             .sessions
             .values()
+            .filter(|session| include(session))
             .map(descriptor_for)
             .collect();
         let descriptors = rows
@@ -4956,6 +4979,7 @@ mod tests {
         let original_turn = registration.turn.clone();
         let registered = supervisor.register_new(registration, None).unwrap();
         let listed = supervisor.list_with_readers(
+            LiveSession::belongs_in_directory,
             |upstream| {
                 assert_eq!(upstream, "fixture-upstream-a");
                 assert!(
@@ -5015,6 +5039,7 @@ mod tests {
         }
         let asked = Mutex::new(Vec::new());
         let listed = supervisor.list_with_readers(
+            LiveSession::belongs_in_directory,
             |_| None,
             |source| {
                 asked.lock().push(source.clone());
@@ -5691,6 +5716,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_server_is_not_a_terminal_and_losing_a_tab_is_not_a_session_end() {
+        let tmp = tempdir().unwrap();
+        let s = supervisor(&tmp.path().join("metadata.json"));
+        let mut shared = shared_codex_registration("/synthetic/repo");
+        shared.upstream_identity = "00000000-0000-7000-8000-000000000010".into();
+        let mut standalone = shared.clone();
+        standalone.route_source = RouteSource::DirectProcess;
+        standalone.process_id += 1;
+        standalone.process_nonce = "standalone".into();
+        standalone.upstream_identity = "00000000-0000-7000-8000-000000000011".into();
+        let direct = s.register_new(standalone, None).unwrap();
+        let registered = s.register_new(shared, None).unwrap();
+        let id = &registered.session_id;
+        let listed = || {
+            let list = s.list();
+            assert_eq!(list.omitted_sessions, 0);
+            list.sessions
+                .into_iter()
+                .map(|row| row.session_id)
+                .collect::<HashSet<_>>()
+        };
+        let direct_only = HashSet::from([direct.session_id.clone()]);
+        let both = HashSet::from([direct.session_id, id.clone()]);
+        assert_eq!(listed(), direct_only);
+        let fence = SessionFence::capture(&s.inner.lock().sessions[id]);
+        let proof = AgentRouteProof::Rex(crate::rex::route::fixture_proof(42));
+        s.commit_route_refresh(id, &fence, None, Some(proof.clone()));
+        assert_eq!(listed(), both);
+
+        // The client exited, but the server can keep the thread loaded or another
+        // client can resume it. Neither case grants a route to the remaining tab.
+        let route = s.snapshot(id).unwrap().terminal_fallback.route_id.unwrap();
+        s.downgrade_if_current(&route, &fence, "route_invalidated");
+        assert_eq!(listed(), direct_only);
+        assert!(s.snapshot(id).is_some());
+        assert!(
+            s.live_activity_sessions()
+                .iter()
+                .any(|session| &session.session_id == id)
+        );
+        assert!(!s.ended_session_ids().contains(id));
+        s.commit_route_refresh(id, &fence, None, Some(proof));
+        s.downgrade_if_current(&route, &fence, "route_invalidated");
+        assert_eq!(listed(), both);
+
+        s.end_observed_session(&registered);
+        assert_eq!(listed(), direct_only);
+        assert!(
+            !s.live_activity_sessions()
+                .iter()
+                .any(|session| &session.session_id == id)
+        );
+        assert!(s.ended_session_ids().contains(id));
+    }
+
+    #[tokio::test]
     async fn shared_codex_threads_keep_independent_turns_routes_and_lifetimes() {
         let tmp = tempdir().unwrap();
         let s = supervisor(&tmp.path().join("metadata.json"))
@@ -5810,6 +5891,7 @@ mod tests {
         })
         .await;
         assert!(s.snapshot(id).unwrap().terminal_fallback.route_id.is_none());
+        assert!(s.list().sessions.is_empty());
         probe.set(SharedTuiLookup::Ambiguous);
         for preview in [false, true] {
             let mut index = ResumeIndex::default();
@@ -5825,6 +5907,7 @@ mod tests {
                 s.inner.lock().routes[&route].proof,
                 AgentRouteProof::Rex(proof.clone())
             );
+            assert_eq!(s.list().sessions[0].session_id, *id);
             assert!(s.agent_tabs(true).await.is_empty());
             // The synthetic report existed only during the lookup. The absent provider
             // at use must withdraw the route before opening or even previewing a block.
@@ -5840,6 +5923,8 @@ mod tests {
                 );
             }
             assert!(s.session_for_route(&route).is_none());
+            assert!(s.list().sessions.is_empty());
+            assert!(s.snapshot(id).is_some());
         }
         let mut index = ResumeIndex::default();
         index.record(CodexResume::Shared(key), proof);
@@ -5852,6 +5937,7 @@ mod tests {
         .await;
         let fallback = s.snapshot(id).unwrap().terminal_fallback;
         assert!(fallback.route_id.is_none());
+        assert!(s.list().sessions.is_empty());
         assert_eq!(
             fallback.availability_reason.as_deref(),
             Some("codex_rex_unconfirmed")

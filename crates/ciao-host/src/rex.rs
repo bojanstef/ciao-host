@@ -703,6 +703,23 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+async fn program_matches(
+    control: &mut RexControl,
+    session: &str,
+    block: &str,
+    id: &str,
+    timeout: Duration,
+) -> bool {
+    let params = json!({"session_id": session, "block_id": block, "args": {}});
+    let Ok(proc) = control
+        .call(RexMethod::TerminalProcess, Some(params), timeout)
+        .await
+    else {
+        return false;
+    };
+    catalog::program_id(block, &proc).await.as_deref() == Some(id)
+}
+
 /// Passive, non-focusing, non-owning Home preview using `com.superlogical.terminal.format`
 /// (`text`, `trim`) (Spec 036 §8).
 pub(crate) async fn preview(
@@ -710,9 +727,10 @@ pub(crate) async fn preview(
     session: &str,
     block: &str,
     host: &str,
+    program_id: Option<&str>,
 ) -> Option<(u16, u16, Vec<u8>)> {
     let mut control = RexControl::connect(config, ClientRole::Cli).await.ok()?;
-    let result = preview_on_control(&mut control, session, block, host).await;
+    let result = preview_on_control(&mut control, session, block, host, program_id).await;
     control.close().await;
     result
 }
@@ -722,10 +740,17 @@ async fn preview_on_control(
     session: &str,
     block: &str,
     host: &str,
+    program_id: Option<&str>,
 ) -> Option<(u16, u16, Vec<u8>)> {
     let resolved = resolve_block(control, host, session, block, false)
         .await
         .ok()?;
+    if let Some(id) = program_id
+        && (resolved.session_id != session
+            || !program_matches(control, session, block, id, SHORT_CALL_TIMEOUT).await)
+    {
+        return None;
+    }
     let reply = control
         .call(
             RexMethod::TerminalFormat,
@@ -814,6 +839,13 @@ async fn preview_on_control(
     } else {
         content
     };
+
+    // A new program can take the same block while format or a blob read is in flight.
+    if let Some(id) = program_id
+        && !program_matches(control, session, block, id, SHORT_CALL_TIMEOUT).await
+    {
+        return None;
+    }
 
     let mut lines: Vec<&str> = tail_text
         .split('\n')
@@ -1371,7 +1403,7 @@ mod tests {
         let _ = read_until(&mut viewer, "RESIZED=20 70").await;
 
         // 4. Preview & pane_facts.
-        let prev = preview(&config, &session_id, &block1, &host)
+        let prev = preview(&config, &session_id, &block1, &host, None)
             .await
             .expect("preview available");
         assert!(!prev.2.is_empty());

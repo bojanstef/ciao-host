@@ -136,7 +136,17 @@ async fn capture_inner(
             session,
             block,
             host,
-        } => capture_rex(&context.workspace.rex, session, block, host).await,
+            program_id,
+        } => {
+            capture_rex(
+                &context.workspace.rex,
+                session,
+                block,
+                host,
+                program_id.as_deref(),
+            )
+            .await
+        }
         TerminalPreviewTarget::AgentRoute { route_id } => {
             let routes = context.agent_sessions?;
             let target = routes.passive_target(route_id).await?;
@@ -166,7 +176,8 @@ async fn capture_inner(
                     ref block,
                     ref host,
                 } => {
-                    let screen = capture_rex(&context.workspace.rex, session, block, host).await?;
+                    let screen =
+                        capture_rex(&context.workspace.rex, session, block, host, None).await?;
                     // /new and /resume can replace the visible chat without changing the
                     // TUI or block. Discard a capture whose association changed mid-read.
                     (routes.passive_target(route_id).await? == target).then_some(screen)
@@ -469,8 +480,9 @@ async fn capture_rex(
     session: &str,
     block: &str,
     host: &str,
+    program_id: Option<&str>,
 ) -> Option<CapturedScreen> {
-    let (cols, rows, bytes) = crate::rex::preview(config, session, block, host).await?;
+    let (cols, rows, bytes) = crate::rex::preview(config, session, block, host, program_id).await?;
     Some(CapturedScreen { cols, rows, bytes })
 }
 

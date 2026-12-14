@@ -69,6 +69,22 @@
       }
     }
   },
+  "rex_program_request": {
+    "v": 1,
+    "type": "request",
+    "request_id": "BAUGBwgJCgsMDQ4PEBESEw",
+    "method": "terminal.preview.v1",
+    "params": {
+      "id": "rex-2",
+      "target": {
+        "kind": "rex.attach",
+        "session": "session:00000000-0000-7000-8000-000000000001",
+        "block": "block:00000000-0000-7000-8000-000000000003",
+        "host": "00000000-0000-7000-8000-000000000000",
+        "program_id": "11111111111111111111111111111111"
+      }
+    }
+  },
   "live_response": {
     "v": 1,
     "type": "response",
